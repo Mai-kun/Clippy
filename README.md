@@ -94,7 +94,7 @@ Next to `Clippy.exe` you'll find `config.example.json` — a commented sample of
 
 The clips folder is protected from filling your drive: **Clips Storage Limit** in the tray or `MaxClipsFolderSizeGB` in the config.
 
-After every saved clip the folder size is checked: once the total exceeds the quota, the oldest clips are deleted FIFO. Only `*.mp4` files are ever touched — stray files are never removed. By default the quota is off (`0`).
+After every saved clip (and at startup) the clips are added up: once the total exceeds the quota, the oldest ones are permanently deleted, FIFO. Only clips made by Clippy are counted and deleted, recognised by their names (`clip_2026-10-10_21-14-33.mp4`, possibly with a `-2` at the end, plus the formats of older versions). Any other file in the folder, your own `*.mp4` videos included, is never touched, and neither is a clip you have renamed. By default the quota is off (`0`).
 
 Clips are saved **strictly** on hotkey press. On exit (Exit in the tray menu) Clippy saves nothing extra and releases its resources immediately.
 

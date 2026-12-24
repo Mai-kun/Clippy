@@ -118,9 +118,9 @@ public sealed class ClippyConfig
     /// <remarks>
     /// Clips accumulate silently, which is exactly the kind of thing a user does not notice until the
     /// disk is full and something unrelated fails. When this is above zero, the oldest clips are deleted
-    /// after every save and again at startup, oldest first, until the folder fits. Only *.mp4 is counted
-    /// and only *.mp4 is deleted: the folder may hold other files, and silently removing a user's
-    /// unrelated downloads to satisfy a video quota would be unforgivable.
+    /// after every save and again at startup, oldest first, until they fit. Only the clips this app
+    /// wrote are counted and deleted, recognised by their names: the folder may hold other files,
+    /// videos included, and silently removing those to satisfy a quota would be unforgivable.
     ///
     /// The permitted values are 0, 10, 20, 30 and 50. Anything else is replaced by 0, so a typo means
     /// "no limit" rather than "one gigabyte", which would delete clips without the user having asked
