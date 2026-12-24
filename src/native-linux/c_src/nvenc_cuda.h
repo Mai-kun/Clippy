@@ -14,6 +14,7 @@ int nvenc_cuda_create(int width, int height, int fps, int bitrate_bps, int is_he
 
 int nvenc_cuda_get_sequence_params(void* ctx, const uint8_t** out_params, uint32_t* out_size);
 
+// frame_data NULL encodes the picture of the previous call again: it is still in the input buffer.
 int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int force_keyframe,
                       const uint8_t** out_bitstream, uint32_t* out_size, int* out_is_keyframe);
 

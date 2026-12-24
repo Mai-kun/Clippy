@@ -1,12 +1,14 @@
 #define _GNU_SOURCE
 #include "pipewire_video.h"
 #include "nvenc_cuda.h"
+#include "frame_pacing.h"
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/param/video/raw-utils.h>
 #include <spa/buffer/buffer.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -17,6 +19,7 @@ typedef struct {
     struct pw_core* core;
     struct pw_stream* stream;
     struct spa_hook stream_listener;
+    struct spa_source* keepalive_timer;
 
     void* nvenc;
     int width;
@@ -24,12 +27,48 @@ typedef struct {
     int fps;
     double min_frame_interval;
     double last_frame_time;
+    FramePacing pacing;
 
     clippy_video_packet_cb callback;
     void* user_data;
 
     int active;
 } PipeWireVideoStream;
+
+static double monotonic_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+}
+
+// Encodes one picture and hands it over. pixels NULL repeats the previous one.
+static void encode_picture(PipeWireVideoStream* s, const uint8_t* pixels, uint32_t stride, double cur_time) {
+    const uint8_t* bitstream = NULL;
+    uint32_t bitstream_len = 0;
+    int is_keyframe = 0;
+
+    int res = nvenc_cuda_encode(s->nvenc, pixels, stride, frame_pacing_idr_due(&s->pacing, cur_time),
+                               &bitstream, &bitstream_len, &is_keyframe);
+    if (res != 0) return;
+
+    if (bitstream_len > 0) {
+        frame_pacing_encoded(&s->pacing, cur_time, is_keyframe);
+        if (s->callback) s->callback(s->user_data, bitstream, bitstream_len, is_keyframe, cur_time);
+    }
+    nvenc_cuda_unlock_bitstream(s->nvenc);
+}
+
+// Runs on the loop thread, like on_video_process, so the two never encode at the same time and the
+// clock they read only goes forward. last_frame_time stays untouched: it throttles what the
+// compositor sends, and the first change after a pause must not be dropped for following a repeat.
+static void on_keepalive(void* data, uint64_t expirations) {
+    (void)expirations;
+    PipeWireVideoStream* s = (PipeWireVideoStream*)data;
+    if (!s->active) return;
+
+    double cur_time = monotonic_seconds();
+    if (frame_pacing_keepalive_due(&s->pacing, cur_time)) encode_picture(s, NULL, 0, cur_time);
+}
 
 static void on_video_process(void* data) {
     PipeWireVideoStream* s = (PipeWireVideoStream*)data;
@@ -44,9 +83,7 @@ static void on_video_process(void* data) {
         return;
     }
 
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    double cur_time = (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+    double cur_time = monotonic_seconds();
 
     // Throttle to target FPS
     if (s->last_frame_time > 0.0 && (cur_time - s->last_frame_time) < s->min_frame_interval) {
@@ -74,16 +111,7 @@ static void on_video_process(void* data) {
         if (stride == 0) stride = s->width * 4;
         uint32_t offset = buf->datas[0].chunk->offset;
 
-        const uint8_t* bitstream = NULL;
-        uint32_t bitstream_len = 0;
-        int is_keyframe = 0;
-
-        int res = nvenc_cuda_encode(s->nvenc, data_ptr + offset, stride, 0,
-                                   &bitstream, &bitstream_len, &is_keyframe);
-        if (res == 0 && bitstream_len > 0 && s->callback) {
-            s->callback(s->user_data, bitstream, bitstream_len, is_keyframe, cur_time);
-            nvenc_cuda_unlock_bitstream(s->nvenc);
-        }
+        encode_picture(s, data_ptr + offset, stride, cur_time);
 
         if (mapped) {
             munmap(data_ptr, map_size);
@@ -237,6 +265,13 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
         return -9;
     }
 
+    // Four checks a second: a still screen gets its repeat 1.0 to 1.25 s after the last picture.
+    s->keepalive_timer = pw_loop_add_timer(pw_thread_loop_get_loop(s->loop), on_keepalive, s);
+    if (s->keepalive_timer) {
+        struct timespec period = { .tv_sec = 0, .tv_nsec = 250000000 };
+        pw_loop_update_timer(pw_thread_loop_get_loop(s->loop), s->keepalive_timer, &period, &period, false);
+    }
+
     s->active = 1;
     pw_thread_loop_unlock(s->loop);
 
@@ -257,6 +292,10 @@ void clippy_pipewire_video_stop(void* stream) {
     if (s->loop) {
         pw_thread_loop_lock(s->loop);
         s->active = 0;
+        if (s->keepalive_timer) {
+            pw_loop_destroy_source(pw_thread_loop_get_loop(s->loop), s->keepalive_timer);
+            s->keepalive_timer = NULL;
+        }
         if (s->stream) {
             pw_stream_destroy(s->stream);
             s->stream = NULL;

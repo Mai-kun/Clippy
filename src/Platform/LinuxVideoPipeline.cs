@@ -382,12 +382,16 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             {
                 unsafe
                 {
-                    var seqSpan = new ReadOnlySpan<byte>((void*)seqPtr, (int)seqSize);
-                    nativeParser.Append(seqSpan, 0, (nal, isIdr, time) =>
+                    // Its own parser: the loop thread may already be feeding pictures to nativeParser.
+                    void Store(ReadOnlySpan<byte> nal, bool isIdr, double time)
                     {
                         if (IsParameterSet(nal, IsHevc))
                             StoreParameterSet(nal);
-                    });
+                    }
+                    var seqSpan = new ReadOnlySpan<byte>((void*)seqPtr, (int)seqSize);
+                    var sequenceParser = new AnnexBParser(IsHevc);
+                    sequenceParser.Append(seqSpan, 0, Store);
+                    sequenceParser.Flush(0, Store);
                 }
             }
 
@@ -422,22 +426,28 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
         unsafe
         {
+            // Every packet is a whole access unit, so its last NAL ends with the packet. Without the
+            // flush the picture would wait for the next packet's start code and take that packet's
+            // time -- on a still screen, a second late.
             var span = new ReadOnlySpan<byte>((void*)data, (int)len);
-            nativeParser?.Append(span, arrival, (nal, isIdr, captureSeconds) =>
-            {
-                if (IsParameterSet(nal, IsHevc))
-                {
-                    StoreParameterSet(nal);
-                    return;
-                }
-
-                var time = Math.Max(captureSeconds, nativeLastStamp + 0.001);
-                nativeLastStamp = time;
-
-                startRing.Push(nal, time, isIdr);
-                Interlocked.Increment(ref accessUnits);
-            });
+            nativeParser?.Append(span, arrival, PushNativeNal);
+            nativeParser?.Flush(arrival, PushNativeNal);
         }
+    }
+
+    private void PushNativeNal(ReadOnlySpan<byte> nal, bool isIdr, double captureSeconds)
+    {
+        if (IsParameterSet(nal, IsHevc))
+        {
+            StoreParameterSet(nal);
+            return;
+        }
+
+        var time = Math.Max(captureSeconds, nativeLastStamp + 0.001);
+        nativeLastStamp = time;
+
+        startRing.Push(nal, time, isIdr);
+        Interlocked.Increment(ref accessUnits);
     }
 
     /// <summary>
