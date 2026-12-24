@@ -27,7 +27,8 @@ internal static unsafe partial class NvencNative
 
     [LibraryImport(Library)]
     private static partial int Nvenc_EncodeTexture(void* context, void* texture, long timestamp100ns,
-                                                   byte* output, int maxOutSize, int* isKeyframe);
+                                                   byte* output, int maxOutSize, int* isKeyframe,
+                                                   int forceIdr);
 
     [LibraryImport(Library)]
     private static partial void Nvenc_Close(void* context);
@@ -54,8 +55,9 @@ internal static unsafe partial class NvencNative
         => Nvenc_Open(device, width, height, fps, bitrate, hevc ? 1 : 0, context);
 
     internal static int Encode(void* context, void* texture, long timestamp100ns,
-                               byte* output, int maxOutSize, int* isKeyframe)
-        => Nvenc_EncodeTexture(context, texture, timestamp100ns, output, maxOutSize, isKeyframe);
+                               byte* output, int maxOutSize, int* isKeyframe, bool forceIdr)
+        => Nvenc_EncodeTexture(context, texture, timestamp100ns, output, maxOutSize, isKeyframe,
+                               forceIdr ? 1 : 0);
 
     internal static void Close(void* context) => Nvenc_Close(context);
 
@@ -88,6 +90,9 @@ internal static unsafe class NvencNativeSpike
     private const int Fps = 30;
     private const int Frames = 30;
     private const int Bitrate = 8_000_000;
+
+    /// <summary>Halfway through the 30-picture GOP, where the driver would never place an IDR itself.</summary>
+    private const int ForcedIdrFrame = 15;
 
     public static int Run()
     {
@@ -130,6 +135,7 @@ internal static unsafe class NvencNativeSpike
 
         var outBuf = new byte[8 * 1024 * 1024];
         int totalBytes = 0, framesOut = 0, keyframes = 0, emptyFrames = 0;
+        bool forcedIdrHonoured = false;
 
         // Reused across frames: a per-frame allocation here would put GC pauses in the middle of the
         // timing the encoder is being measured on.
@@ -146,7 +152,8 @@ internal static unsafe class NvencNativeSpike
             fixed (byte* dst = outBuf)
             {
                 long ts = (long)i * 10_000_000L / Fps;    // 100ns units
-                written = NvencNative.Encode(ctx, (void*)texture.NativePointer, ts, dst, outBuf.Length, &isKey);
+                written = NvencNative.Encode(ctx, (void*)texture.NativePointer, ts, dst, outBuf.Length, &isKey,
+                                             forceIdr: i == ForcedIdrFrame);
             }
 
             if (written < 0)
@@ -160,6 +167,7 @@ internal static unsafe class NvencNativeSpike
             framesOut++;
             totalBytes += written;
             if (isKey != 0) keyframes++;
+            if (i == ForcedIdrFrame) forcedIdrHonoured = isKey != 0;
 
             if (i == 0)
             {
@@ -190,13 +198,14 @@ internal static unsafe class NvencNativeSpike
         Console.WriteLine();
         Console.WriteLine($"frames in       {Frames}");
         Console.WriteLine($"frames out      {framesOut}   (empty: {emptyFrames})");
-        Console.WriteLine($"keyframes       {keyframes}");
+        Console.WriteLine($"keyframes       {keyframes}   (forced at frame {ForcedIdrFrame}: {(forcedIdrHonoured ? "yes" : "NO")})");
         Console.WriteLine($"bytes encoded   {totalBytes:N0}   (mean {totalBytes / Math.Max(1, framesOut):N0} per frame)");
         Console.WriteLine($"bitrate actual  {totalBytes * 8.0 / Frames:F0} bit/s");
         Console.WriteLine($"NAL units       {nalCount}   (VCL: {sliceNalCount})");
 
         Console.WriteLine();
-        bool pass = framesOut == Frames && nalCount > 0 && sliceNalCount > 0 && keyframes >= 1;
+        // Exactly two: the opening IDR and the forced one, which also restarts the driver's own period.
+        bool pass = framesOut == Frames && nalCount > 0 && sliceNalCount > 0 && keyframes == 2 && forcedIdrHonoured;
         Console.WriteLine(pass
             ? $"[PASS] {framesOut}/{Frames} frames encoded, {nalCount} NAL units parsed by AnnexBParser"
             : "[FAIL] see the counts above");

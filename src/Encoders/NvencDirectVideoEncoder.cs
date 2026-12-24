@@ -36,7 +36,25 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
     private bool parametersPrepended;      // so they go in once, not on every IDR
     private int captureTimeCount;
     private int accessUnitCount;
+    private double newestCaptureSeconds;
+    private double lastIdrSeconds = double.NegativeInfinity;
     private bool disposed;
+
+    /// <summary>
+    /// The longest stretch of capture time without a keyframe.
+    /// </summary>
+    /// <remarks>
+    /// The native session places an IDR every 60 pictures, which is one a second in a 60 fps game but
+    /// one in minutes on a still screen, where Windows.Graphics.Capture delivers almost nothing. An
+    /// export can only start on an IDR, so without this it would lose the head of the clip, or find no
+    /// keyframe in the window at all and refuse to write.
+    /// <para>
+    /// Two seconds rather than one: above 30 fps the native period always comes first, so this costs
+    /// games nothing. Below that every IDR eats into a budget that is granted per picture, and on a
+    /// still screen a shorter interval visibly softens the image.
+    /// </para>
+    /// </remarks>
+    private const double MaxIdrIntervalSeconds = 2.0;
 
     // Dynamically sized according to frame resolution, avoiding a static 16 MB allocation.
     // Reused across frames to eliminate per-frame GC pauses.
@@ -202,10 +220,16 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
         // The capture time is read, not consumed, here: the parser hands the same value to every NAL
         // of the access unit, and it is the VCL NAL on the way out that dequeues for the ring.
         double captureSeconds;
+        // This frame's own time. Not the Peek below: the parser holds the last NAL back until the next
+        // one arrives, so the head of the queue still belongs to the previous frame.
+        double frameSeconds;
         lock (stateLock)
         {
             captureSeconds = captureTimes.Count > 0 ? captureTimes.Peek() : 0.0;
+            frameSeconds = newestCaptureSeconds;
         }
+
+        var forceIdr = frameSeconds - lastIdrSeconds >= MaxIdrIntervalSeconds;
 
         int isKey = 0;
         int written;
@@ -215,7 +239,7 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
             {
                 long ts = (long)(captureSeconds * 10_000_000.0);
                 written = NvencNative.Encode(context, (void*)texture.NativePointer, ts,
-                                             dst, frameBytes.Length, &isKey);
+                                             dst, frameBytes.Length, &isKey, forceIdr);
             }
 
             if (written == 0 && NvencNative.ErrorText.Contains("does not fit") && frameBytes.Length < 16 * 1024 * 1024)
@@ -238,6 +262,9 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
             Console.WriteLine("[nvenc-direct] the encoder produced no bytes for a frame.");
             return;
         }
+
+        if (isKey != 0)
+            lastIdrSeconds = frameSeconds;
 
         // The parameter sets go in ahead of the first keyframe so the ring holds a stream that can
         // stand on its own. Only once: repeating them before every IDR would grow the file for no
@@ -292,6 +319,7 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
             if (n < 10)
                 Console.WriteLine($"[vq] in  #{n} ts={captureClockSeconds:F4} depth={captureTimes.Count}");
             captureTimes.Enqueue(captureClockSeconds);
+            newestCaptureSeconds = captureClockSeconds;
         }
     }
 
