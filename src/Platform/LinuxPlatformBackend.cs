@@ -241,7 +241,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // --export-at exports while the recording is still running, same as on Windows.
             if (options.ExportAt is { } at)
             {
-                midExportTimer = new Timer(_ => GuardedExport(options.ExportDuration ?? 10),
+                midExportTimer = new Timer(_ => HandleTrigger((options.ExportDuration ?? 10) <= config.ShortClipSeconds
+                        ? LinuxHotkeyService.Trigger.Short
+                        : LinuxHotkeyService.Trigger.Long),
                     null, TimeSpan.FromSeconds(at), Timeout.InfiniteTimeSpan);
             }
 
@@ -426,7 +428,16 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             return "OK stopping";
         }
 
-        var seconds = trigger == LinuxHotkeyService.Trigger.Short ? config.ShortClipSeconds : config.LongClipSeconds;
+        return RunExport(trigger == LinuxHotkeyService.Trigger.Short ? config.ShortClipSeconds : config.LongClipSeconds);
+    }
+
+    /// <summary>
+    /// One export under the export gate, answered as "OK path" or "ERR reason". Nothing may escape
+    /// it: the X11, evdev, portal and timer triggers run on plain threads, where a full disk or a
+    /// vanished clips folder would otherwise end the recorder along with the replay it holds.
+    /// </summary>
+    private string RunExport(double seconds)
+    {
         lock (exportGate)
         {
             if (exporting)
@@ -439,26 +450,16 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             var path = ExportClip(seconds);
             return path is null ? "ERR export failed, see the console" : $"OK {path}";
         }
-        finally
-        {
-            lock (exportGate)
-                exporting = false;
-        }
-    }
-
-    /// <summary>Runs an export from a timer callback, where an escaping exception would kill the process.</summary>
-    private void GuardedExport(double seconds)
-    {
-        try
-        {
-            HandleTrigger(seconds <= config.ShortClipSeconds
-                ? LinuxHotkeyService.Trigger.Short
-                : LinuxHotkeyService.Trigger.Long);
-        }
         catch (Exception ex)
         {
             Console.WriteLine($"Export failed: {ex.GetType().Name}: {ex.Message}");
             ReleaseExportMemory();
+            return $"ERR export failed: {ex.Message.ReplaceLineEndings(" ")}";
+        }
+        finally
+        {
+            lock (exportGate)
+                exporting = false;
         }
     }
 
@@ -493,6 +494,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                 return null;
             }
         }
+
+        // The folder made at startup may have been deleted or unmounted since.
+        Directory.CreateDirectory(outputDirectory);
 
         // A 3-minute clip is a few hundred MB, and a half-written mp4 is worse than no clip.
         try
@@ -632,7 +636,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             writer.AddAudioSample(finalAudio[i], finalAudioTimes[i]);
 
         var path = PlatformClipPath.ClipPath(outputDirectory, DateTime.Now);
-        writer.BuildToFile(path);
+        try
+        {
+            writer.BuildToFile(path);
+        }
+        catch
+        {
+            // ClipPath only hands out free names, so whatever is there now is the half this export
+            // managed to write: unplayable, and counted against the clips quota if it stayed.
+            try { File.Delete(path); } catch (Exception) { /* the error that matters is on its way */ }
+            throw;
+        }
         Console.WriteLine($"Export: wrote {path} ({writer.SampleCount} samples)");
 
         var clipSeconds = ActualClipSeconds(alignment);
@@ -642,18 +656,26 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         // working-set trim EmptyWorkingSet does there.
         ReleaseExportMemory();
 
-        // Only after the bytes are on disk: a sound before this point would promise a clip that
-        // does not exist yet.
-        if (config.PlaySoundNotification)
-            LinuxNotifications.PlayExportSaved(config.CustomSoundPath, Path.GetTempPath());
+        try
+        {
+            // Only after the bytes are on disk: a sound before this point would promise a clip that
+            // does not exist yet.
+            if (config.PlaySoundNotification)
+                LinuxNotifications.PlayExportSaved(config.CustomSoundPath, Path.GetTempPath());
 
-        // The card says what the player actually wants to know -- length and disk cost -- through
-        // the shared pipeline: the same words and the same card as on Windows.
-        NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path));
+            // The card says what the player actually wants to know -- length and disk cost -- through
+            // the shared pipeline: the same words and the same card as on Windows.
+            NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path));
 
-        // After the file exists, not before: a quota check that ran first could delete the clip
-        // this export is about to write.
-        ClipsQuota.Enforce(outputDirectory, config.MaxClipsFolderSizeGB);
+            // After the file exists, not before: a quota check that ran first could delete the clip
+            // this export is about to write.
+            ClipsQuota.Enforce(outputDirectory, config.MaxClipsFolderSizeGB);
+        }
+        catch (Exception ex)
+        {
+            // The clip is saved whatever happens here, so the trigger is still answered with its path.
+            Console.WriteLine($"Export: the clip is saved, but a step after it failed ({ex.GetType().Name}: {ex.Message}).");
+        }
 
         return path;
     }
@@ -747,23 +769,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     string LinuxTrayIcon.IHost.SaveClip(bool shortClip)
     {
-        var seconds = shortClip ? config.ShortClipSeconds : config.LongClipSeconds;
-        lock (exportGate)
-        {
-            if (exporting)
-                return "";
-            exporting = true;
-        }
-
-        try
-        {
-            return ExportClip(seconds) ?? "";
-        }
-        finally
-        {
-            lock (exportGate)
-                exporting = false;
-        }
+        var answer = RunExport(shortClip ? config.ShortClipSeconds : config.LongClipSeconds);
+        return answer.StartsWith("OK ", StringComparison.Ordinal) ? answer[3..] : "";
     }
 
     /// <summary>
