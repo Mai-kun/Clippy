@@ -67,12 +67,23 @@ internal static class UpdateService
     public static string Version => CurrentVersion;
 
     /// <summary>
+    /// Held by whoever is writing a clip, for as long as that takes. An update ends the process with
+    /// Environment.Exit, which stops the other threads wherever they are, so it takes this first and
+    /// keeps it: the clip in progress is finished and no new one is begun.
+    /// </summary>
+    internal static readonly SemaphoreSlim ExportSlot = new(1, 1);
+
+    /// <summary>A long clip is written in seconds; an export that takes this long is not going to finish.</summary>
+    private static readonly TimeSpan ExportWait = TimeSpan.FromSeconds(60);
+
+    /// <summary>
     /// How long a download may go without a single byte. There is deliberately no limit on the whole:
     /// a slow line that keeps moving gets there in the end.
     /// </summary>
     private static readonly TimeSpan DownloadStall = TimeSpan.FromSeconds(60);
 
     private static int applying;
+    private static bool exportsHeld;
 
     private static string SummaryMarkerPath => Path.Combine(LogPaths.LogsDirectory, "update-summary.txt");
 
@@ -256,11 +267,26 @@ internal static class UpdateService
         catch (Exception ex)
         {
             Log($"Update installation failed ({ex.GetType().Name}: {ex.Message}):{Environment.NewLine}{ex}");
-            // Nothing may claim later that the update went in.
+            // This process goes on recording: exports have to work again, and nothing may claim later
+            // that the update went in.
             RemoveIfPresent(SummaryMarkerPath);
+            if (exportsHeld)
+            {
+                exportsHeld = false;
+                ExportSlot.Release();
+            }
+
             Interlocked.Exchange(ref applying, 0);
             NotificationCenter.UpdateFailed("The current version still works.");
         }
+    }
+
+    /// <summary>Waits for a clip that is being written and keeps the next one from starting.</summary>
+    private static async Task HoldExportsAsync()
+    {
+        exportsHeld = await ExportSlot.WaitAsync(ExportWait).ConfigureAwait(false);
+        if (!exportsHeld)
+            Log($"A clip is still being written after {ExportWait.TotalSeconds:F0} s; updating anyway.");
     }
 
     /// <summary>
@@ -502,6 +528,8 @@ internal static class UpdateService
             foreach (var (_, backup) in backups)
                 RemoveIfPresent(backup);
 
+            await HoldExportsAsync().ConfigureAwait(false);
+
 #if LINUX
             // The lock must go before the replacement starts: it is held by an fd opened without
             // close-on-exec, which even survives an exec -- the successor would otherwise find
@@ -578,6 +606,7 @@ internal static class UpdateService
             // cmd runs it, not after a broken installer replaced the working install.
             VerifyExecutableImage(setupPath);
             NotificationCenter.UpdateInstalling(version, "Running silent installer...");
+            await HoldExportsAsync().ConfigureAwait(false);
             WriteUpdateSummaryMarker(version, releaseNotes, "Updated via the silent installer (config & shortcuts kept)");
 
             try
@@ -639,6 +668,7 @@ internal static class UpdateService
             if (newExe is null)
                 throw new InvalidOperationException("no Clippy.exe inside the downloaded archive");
 
+            await HoldExportsAsync().ConfigureAwait(false);
             WriteUpdateSummaryMarker(version, releaseNotes, "Updated Clippy.exe + clippy_nvenc.dll (config & shortcuts kept)");
 
             Log($"Launching detached apply script for: {extractDir}");

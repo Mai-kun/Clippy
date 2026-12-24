@@ -35,6 +35,7 @@ internal static class SmokeTest
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
         failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
         failures += Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeyRepeat);
+        failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
         failures += Check("Update: a stalled download fails, a slow one does not", DownloadStall);
         failures += Check("Config: a tray change leaves the rest of the file alone", ConfigTrayChange);
         failures += Check("Config: a broken file is kept and reported", ConfigBrokenFile);
@@ -394,6 +395,43 @@ private static void FolderPickerApartment()
             Expect((int)saved[^1], 180, "length of the long clip");
 
         Console.WriteLine("       a held key, Alt+key, a lost key-up and a rebind: one clip per press");
+    }
+
+    /// <summary>
+    /// An update leaves through Environment.Exit, which cuts a clip off in the middle. The slot it takes
+    /// first has to be busy for the whole export, and once taken it has to keep the next one waiting.
+    /// </summary>
+    private static void UpdateWaitsForExport()
+    {
+        const int down = 0x0100, up = 0x0101, f8 = 0x77;
+        using var begun = new AutoResetEvent(false);
+        using var finish = new AutoResetEvent(false);
+        var hotkeys = new HotkeyService(_ =>
+        {
+            begun.Set();
+            finish.WaitOne();
+        }, new ClippyConfig());
+        hotkeys.StartWorker();
+
+        hotkeys.OnKey(down, f8, 1000);
+        hotkeys.OnKey(up, f8, 1001);
+        if (!begun.WaitOne(5000))
+            throw new InvalidOperationException("the export did not start");
+        if (UpdateService.ExportSlot.Wait(50))
+            throw new InvalidOperationException("an update could exit while a clip was being written");
+
+        finish.Set();
+        if (!UpdateService.ExportSlot.Wait(5000))
+            throw new InvalidOperationException("the slot was not given back after the export");
+
+        hotkeys.OnKey(down, f8, 2000);
+        var early = begun.WaitOne(200);
+        UpdateService.ExportSlot.Release();
+        if (early)
+            throw new InvalidOperationException("an export began while an update was about to exit");
+        if (!begun.WaitOne(5000))
+            throw new InvalidOperationException("the export was lost although the update did not happen");
+        finish.Set();
     }
 
     /// <summary>
