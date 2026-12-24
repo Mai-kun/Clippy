@@ -1,0 +1,373 @@
+#if WINDOWS
+namespace Clippy;
+
+internal delegate void LoopbackPacketHandler(ReadOnlySpan<byte> packet, long qpcPosition);
+
+internal delegate void SupervisedPacketHandler(ILoopbackRecorder source, ReadOnlySpan<byte> packet, long qpcPosition);
+
+/// <summary>One capture stream on one render endpoint. It cannot be restarted once it has ended.</summary>
+/// <remarks>
+/// <see cref="IDisposable.Dispose"/> waits for the thread that delivers packets, so it must not be
+/// called from a callback, nor while holding a lock a callback takes.
+/// </remarks>
+internal interface ILoopbackRecorder : IDisposable
+{
+    string DeviceId { get; }
+
+    PcmFormat Format { get; }
+
+    /// <param name="onPacket">Called on the recorder's own thread.</param>
+    /// <param name="onEnded">Called on the recorder's own thread, as the last thing it does.</param>
+    void Start(LoopbackPacketHandler onPacket, Action<Exception?> onEnded);
+}
+
+/// <summary>The machine's render endpoints. Everything here may block and may throw.</summary>
+internal interface ILoopbackEndpoints
+{
+    /// <summary>
+    /// The endpoint a config value stands for right now. <c>IsFallback</c> means the chosen device is
+    /// not there and the default one is standing in for it.
+    /// </summary>
+    (string Id, bool IsFallback) Resolve(string? target);
+
+    ILoopbackRecorder Open(string deviceId, string reason);
+}
+
+/// <summary>How long the supervisor waits; the self-test shortens it.</summary>
+/// <param name="Retries">Pauses before consecutive attempts; the last one repeats for as long as it takes.</param>
+/// <param name="StableAfter">A stream that lived this long starts the next recovery from the first pause.</param>
+internal sealed record LoopbackTimings(TimeSpan[] Retries, TimeSpan StableAfter)
+{
+    // A USB headset comes back several seconds after wake, and a machine may have no output at all for
+    // hours: start fast, slow down, never give up.
+    public static readonly LoopbackTimings Default = new(
+        [.. new[] { 0.1, 0.25, 0.5, 1, 2, 5, 10 }.Select(s => TimeSpan.FromSeconds(s))],
+        TimeSpan.FromSeconds(10));
+}
+
+/// <summary>
+/// Keeps one loopback stream running on the chosen endpoint for as long as the recorder lives.
+///
+/// All of it happens on one thread of its own, because of how a recorder has to be released: Dispose
+/// joins the recorder's capture thread. The end of a stream is reported on that very thread, so
+/// releasing the recorder there waits for itself, and releasing it while holding a lock its callbacks
+/// take waits for them. Callbacks and callers therefore only leave a request here.
+/// </summary>
+internal sealed class LoopbackSupervisor : IDisposable
+{
+    private sealed class Session(ILoopbackRecorder recorder, string? target, bool isFallback)
+    {
+        public readonly ILoopbackRecorder Recorder = recorder;
+        public string? Target = target;
+        public bool IsFallback = isFallback;
+        public bool Ended;
+        public long StartedAt;
+    }
+
+    private readonly ILoopbackEndpoints endpoints;
+    private readonly SupervisedPacketHandler onPacket;
+    private readonly Action<string> log;
+    private readonly LoopbackTimings timings;
+
+    // Guards the state below. Held for a few instructions at a time, never across a call into a recorder
+    // or an endpoint.
+    private readonly object gate = new();
+    private string? target;
+    private Session? prepared;
+    private Session? current;
+    private Thread? worker;
+    private bool stopping;
+    private int attempt;
+    private long? dueAt;
+    private string dueReason = "";
+    private string? lastFailure;
+
+    // Held while a packet is handled, so that once a stream has been replaced here none of its packets
+    // is still on its way. Taken inside gate, never the other way round.
+    private readonly object packetGate = new();
+    private bool accepting = true;
+
+    public LoopbackSupervisor(
+        ILoopbackEndpoints endpoints,
+        string? target,
+        SupervisedPacketHandler onPacket,
+        Action<string> log,
+        LoopbackTimings? timings = null)
+    {
+        this.endpoints = endpoints;
+        this.target = target;
+        this.onPacket = onPacket;
+        this.log = log;
+        this.timings = timings ?? LoopbackTimings.Default;
+    }
+
+    /// <summary>
+    /// Opens the device without starting it, so its format is known before the encoder is built. Null
+    /// when there is nothing to open; <see cref="Start"/> then keeps looking.
+    /// </summary>
+    public ILoopbackRecorder? Prepare()
+    {
+        try
+        {
+            var (id, isFallback) = endpoints.Resolve(target);
+            prepared = new Session(endpoints.Open(id, "capture start"), target, isFallback);
+            return prepared.Recorder;
+        }
+        catch (Exception ex)
+        {
+            log($"Audio: no output device can be recorded yet ({ex.GetType().Name}: {ex.Message}); waiting for one.");
+            return null;
+        }
+    }
+
+    public void Start()
+    {
+        lock (gate)
+        {
+            if (stopping || worker is not null)
+                return;
+            Request(TimeSpan.Zero, "capture start");
+            worker = new Thread(Run) { IsBackground = true, Name = "clippy-audio-device" };
+            worker.Start();
+        }
+    }
+
+    /// <summary>
+    /// Moves to another endpoint. Returns at once; the running stream keeps recording until the new one
+    /// has started, and carries on if it cannot be started.
+    /// </summary>
+    public void SwitchTo(string? newTarget)
+    {
+        lock (gate)
+        {
+            if (stopping)
+                return;
+            target = newTarget;
+            attempt = 0;
+            dueAt = null;
+            Request(TimeSpan.Zero, "device switch");
+        }
+    }
+
+    private void Run()
+    {
+        while (WaitForRequest(out var reason))
+            Reopen(reason);
+
+        Release(prepared);
+        Release(current);
+    }
+
+    private bool WaitForRequest(out string reason)
+    {
+        lock (gate)
+        {
+            while (!stopping)
+            {
+                if (dueAt is not { } due)
+                {
+                    Monitor.Wait(gate);
+                    continue;
+                }
+
+                var pause = due - Environment.TickCount64;
+                if (pause <= 0)
+                {
+                    dueAt = null;
+                    reason = dueReason;
+                    return true;
+                }
+                Monitor.Wait(gate, TimeSpan.FromMilliseconds(pause));
+            }
+
+            reason = "";
+            return false;
+        }
+    }
+
+    /// <summary>One attempt to have a running stream on the endpoint the target stands for.</summary>
+    private void Reopen(string reason)
+    {
+        string? wanted;
+        Session? running;
+        Session? dead = null;
+        lock (gate)
+        {
+            wanted = target;
+            if (current is { Ended: true })
+            {
+                dead = current;
+                lock (packetGate)
+                    current = null;
+            }
+            running = current;
+        }
+        Release(dead);
+
+        Session? next = null;
+        try
+        {
+            var (id, isFallback) = endpoints.Resolve(wanted);
+            if (running is not null)
+            {
+                if (string.Equals(running.Recorder.DeviceId, id, StringComparison.OrdinalIgnoreCase))
+                {
+                    lock (gate)
+                    {
+                        running.Target = wanted;
+                        running.IsFallback = isFallback;
+                    }
+                    return;
+                }
+
+                // The chosen device vanished from the list but its stream has not ended: that decides.
+                if (isFallback && !running.IsFallback && running.Target == wanted)
+                    return;
+            }
+
+            if (prepared is { } early && string.Equals(early.Recorder.DeviceId, id, StringComparison.OrdinalIgnoreCase))
+            {
+                next = early;
+                prepared = null;
+            }
+            else
+            {
+                next = new Session(endpoints.Open(id, reason), wanted, isFallback);
+            }
+
+            // Started before it takes over, so a device that opens but does not start costs nothing. Its
+            // packets are ignored until then.
+            var session = next;
+            session.StartedAt = Environment.TickCount64;
+            session.Recorder.Start(
+                (packet, qpcPosition) => Deliver(session, packet, qpcPosition),
+                failure => OnEnded(session, failure));
+        }
+        catch (Exception ex)
+        {
+            Release(next);
+            var failure = $"{ex.GetType().Name}: {ex.Message}";
+            bool repeated;
+            lock (gate)
+            {
+                repeated = failure == lastFailure;
+                lastFailure = failure;
+                Retry();
+            }
+            if (!repeated)
+                log($"Audio: {reason} failed ({failure}); " +
+                    (running is null ? "retrying until a device answers." : "still recording the previous device, retrying."));
+            return;
+        }
+
+        Session? replaced;
+        lock (gate)
+        {
+            replaced = current;
+            lock (packetGate)
+                current = next;
+            lastFailure = null;
+            if (next.Ended)
+                Retry();
+        }
+        Release(replaced);
+
+        // Left over only when the device changed between Prepare and Start.
+        Release(prepared);
+        prepared = null;
+    }
+
+    private void Deliver(Session session, ReadOnlySpan<byte> packet, long qpcPosition)
+    {
+        lock (packetGate)
+        {
+            if (accepting && ReferenceEquals(session, current))
+                onPacket(session.Recorder, packet, qpcPosition);
+        }
+    }
+
+    /// <summary>
+    /// The stream is over. Whatever ended it, nobody here asked for that, so it is always replaced: an
+    /// error the code has never seen is no reason to record silence for the rest of the week.
+    /// </summary>
+    private void OnEnded(Session session, Exception? failure)
+    {
+        lock (gate)
+        {
+            session.Ended = true;
+            if (stopping || !ReferenceEquals(session, current))
+                return;
+            if (Environment.TickCount64 - session.StartedAt >= timings.StableAfter.TotalMilliseconds)
+                attempt = 0;
+            Retry();
+        }
+
+        log($"Audio: capture ended ({Describe(failure)}); reconnecting.");
+    }
+
+    /// <summary>Asks for another attempt after the next pause. The caller holds gate.</summary>
+    private void Retry()
+    {
+        var pause = timings.Retries[Math.Min(attempt, timings.Retries.Length - 1)];
+        attempt++;
+        Request(pause, "reconnect after device loss");
+    }
+
+    /// <summary>Asks for an attempt, unless an earlier one is already due. The caller holds gate.</summary>
+    private void Request(TimeSpan pause, string reason)
+    {
+        var due = Environment.TickCount64 + (long)pause.TotalMilliseconds;
+        if (dueAt is { } earlier && earlier <= due)
+            return;
+        dueAt = due;
+        dueReason = reason;
+        Monitor.PulseAll(gate);
+    }
+
+    private static string Describe(Exception? failure) => failure is null
+        ? "no error reported"
+        : (uint)failure.HResult switch
+        {
+            0x88890004 => "AUDCLNT_E_DEVICE_INVALIDATED: the device is gone or was reconfigured",
+            0x88890026 => "AUDCLNT_E_RESOURCES_INVALIDATED: the device was reset, usually by sleep",
+            0x88890010 => "AUDCLNT_E_SERVICE_NOT_RUNNING: the Windows audio service stopped",
+            _ => $"{failure.GetType().Name} 0x{failure.HResult:X8}: {failure.Message}",
+        };
+
+    /// <summary>Waits for the recorder's capture thread, so it is called with no lock held.</summary>
+    private static void Release(Session? session)
+    {
+        try
+        {
+            session?.Recorder.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[wasapi] releasing the old stream: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>No packet is delivered after this returns.</summary>
+    public void Dispose()
+    {
+        Thread? running;
+        lock (gate)
+        {
+            if (stopping)
+                return;
+            stopping = true;
+            lock (packetGate)
+                accepting = false;
+            running = worker;
+            Monitor.PulseAll(gate);
+        }
+
+        if (running is null)
+            Release(prepared);
+        else if (!running.Join(TimeSpan.FromSeconds(5)))
+            // A driver that never returns from a call. The thread is a background one, so it cannot keep
+            // the process alive, and waiting longer would only make the tray's Exit hang with it.
+            log("Audio: the device did not answer within 5 s; exiting without it.");
+    }
+}
+#endif

@@ -1,4 +1,7 @@
 #if WINDOWS
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+
 namespace Clippy;
 
 /// <summary>
@@ -25,6 +28,10 @@ internal static class AudioPipelineSelfTest
         TimelineClock();
         EncoderGaps();
         EncoderOverflow();
+        RecoversFromLostDevice();
+        RetriesUntilDeviceReturns();
+        SwitchesDevices();
+        StopsWhileBusy();
     }
 
     // ---- Timeline ---------------------------------------------------------------------------------
@@ -170,7 +177,7 @@ internal static class AudioPipelineSelfTest
             samples[2 * i] = samples[(2 * i) + 1] =
                 (float)(0.2 * (Math.Sin(4 * t) + Math.Sin(13 * t) + Math.Sin(37 * t) + Math.Sin(71 * t)));
         }
-        return System.Runtime.InteropServices.MemoryMarshal.AsBytes(samples.AsSpan()).ToArray();
+        return MemoryMarshal.AsBytes(samples.AsSpan()).ToArray();
     }
 
     /// <summary>Constant bitrate pads a silent AAC frame with zeros, so its size says nothing; its bytes do.</summary>
@@ -252,12 +259,242 @@ internal static class AudioPipelineSelfTest
                           $"({(ring.NewestSeconds - clock) * 1000:F0} ms of look-ahead)");
     }
 
+    // ---- Device recovery ---------------------------------------------------------------------------
+
+    private static readonly LoopbackTimings Fast = new(
+        [TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(5), TimeSpan.FromMilliseconds(20)],
+        TimeSpan.FromMilliseconds(200));
+
+    /// <summary>
+    /// Behaves like NAudio's WasapiRecorder where it matters: packets and the end of the stream arrive on
+    /// its own thread, the end is reported even when it was asked for, and Dispose joins that thread.
+    /// </summary>
+    private sealed class FakeRecorder(string deviceId, PcmFormat format) : ILoopbackRecorder
+    {
+        private readonly byte[] packet = new byte[format.SampleRate / 100 * format.BlockAlign];
+        private Thread? thread;
+        private volatile bool stop;
+        private volatile bool end;
+        private Exception? failure;
+
+        public string DeviceId => deviceId;
+        public PcmFormat Format => format;
+        public bool StartFails { get; init; }
+        public bool Stopping => stop;
+        public bool Disposed { get; private set; }
+
+        public void Start(LoopbackPacketHandler onPacket, Action<Exception?> onEnded)
+        {
+            if (StartFails)
+                throw new COMException("device in use", unchecked((int)0x8889000A));
+            thread = new Thread(() =>
+            {
+                while (!stop && !end)
+                {
+                    onPacket(packet, System.Diagnostics.Stopwatch.GetTimestamp());
+                    Thread.Yield();
+                }
+
+                // What was already in the device buffer still comes out after a stop.
+                for (var i = 0; stop && i < 20; i++)
+                    onPacket(packet, System.Diagnostics.Stopwatch.GetTimestamp());
+                onEnded(stop ? null : failure);
+            }) { IsBackground = true };
+            thread.Start();
+        }
+
+        /// <summary>Ends the stream the way a device does: nobody asked.</summary>
+        public void Fail(Exception? reason)
+        {
+            failure = reason;
+            end = true;
+        }
+
+        public void Dispose()
+        {
+            stop = true;
+            thread?.Join();
+            Disposed = true;
+        }
+    }
+
+    private sealed class FakeEndpoints : ILoopbackEndpoints
+    {
+        public readonly ConcurrentDictionary<string, PcmFormat> Devices = new();
+        public readonly ConcurrentQueue<FakeRecorder> Opened = new();
+        public volatile string Default = "speakers";
+        public volatile bool StartFails;
+        public int Attempts;
+
+        public FakeRecorder Last => Opened.Last();
+
+        public (string Id, bool IsFallback) Resolve(string? target)
+        {
+            Interlocked.Increment(ref Attempts);
+            if (target is not null && Devices.ContainsKey(target))
+                return (target, false);
+            return Devices.ContainsKey(Default)
+                ? (Default, target is not null)
+                : throw new COMException("Element not found.", unchecked((int)0x80070490));
+        }
+
+        public ILoopbackRecorder Open(string deviceId, string reason)
+        {
+            var recorder = new FakeRecorder(deviceId, Devices[deviceId]) { StartFails = StartFails };
+            Opened.Enqueue(recorder);
+            return recorder;
+        }
+    }
+
+    /// <summary>A supervisor over fake devices, and which device the last packet came from.</summary>
+    private sealed class Rig : IDisposable
+    {
+        public readonly FakeEndpoints Endpoints = new();
+        public readonly LoopbackSupervisor Supervisor;
+        private int packets;
+        private volatile bool latePacket;
+        private volatile ILoopbackRecorder? source;
+
+        public Rig(string? target = null, params string[] devices)
+        {
+            foreach (var device in devices)
+                Endpoints.Devices[device] = Stereo;
+            Supervisor = new LoopbackSupervisor(Endpoints, target, OnPacket, _ => { }, Fast);
+            Supervisor.Prepare();
+            Supervisor.Start();
+        }
+
+        public int Packets => Volatile.Read(ref packets);
+
+        private void OnPacket(ILoopbackRecorder from, ReadOnlySpan<byte> packet, long qpcPosition)
+        {
+            if (((FakeRecorder)from).Stopping)
+                latePacket = true;
+            source = from;
+            Interlocked.Increment(ref packets);
+        }
+
+        /// <summary>Waits for a packet that was delivered after this call, from the given device.</summary>
+        public void ExpectSoundFrom(string device, string when)
+        {
+            source = null;
+            Require(SpinWait.SpinUntil(() => source is { } s && s.DeviceId == device, 3000),
+                $"no sound from '{device}' {when}; the last packet came from '{source?.DeviceId ?? "nowhere"}'");
+        }
+
+        public void Dispose()
+        {
+            Within(3000, Supervisor.Dispose, "stopping the capture");
+            Require(!latePacket, "a packet of a stream that had been replaced got through");
+        }
+    }
+
+    private static void RecoversFromLostDevice()
+    {
+        using var rig = new Rig(null, "speakers");
+        rig.ExpectSoundFrom("speakers", "at the start");
+
+        // Named errors, an unknown one, and an end with no error at all.
+        foreach (var code in new uint[] { 0x88890004, 0x88890026, 0x88890010, 0x80004005, 0 })
+        {
+            var old = rig.Endpoints.Last;
+            old.Fail(code == 0 ? null : new COMException("ended", unchecked((int)code)));
+            Require(SpinWait.SpinUntil(() => rig.Endpoints.Last != old, 3000), $"nothing was reopened after 0x{code:X8}");
+            rig.ExpectSoundFrom("speakers", $"after 0x{code:X8}");
+            Require(SpinWait.SpinUntil(() => old.Disposed, 3000), $"the stream that ended with 0x{code:X8} was not released");
+        }
+
+        Console.WriteLine("       device: every way a stream can end is recovered from, without a deadlock");
+    }
+
+    private static void RetriesUntilDeviceReturns()
+    {
+        // No output device at all when the recorder starts.
+        using var rig = new Rig();
+        Require(SpinWait.SpinUntil(() => rig.Endpoints.Attempts >= 6, 3000), "opening was not retried without a device");
+        rig.Endpoints.Devices["speakers"] = Stereo;
+        rig.ExpectSoundFrom("speakers", "once a device appeared");
+
+        // A headset that goes away, is listed again before it can be started, and then works.
+        rig.Endpoints.Devices.Clear();
+        rig.Endpoints.Last.Fail(new COMException("gone", unchecked((int)0x88890004)));
+        var before = rig.Endpoints.Attempts;
+        Require(SpinWait.SpinUntil(() => rig.Endpoints.Attempts >= before + 6, 3000), "a lost device was not retried");
+        rig.Endpoints.StartFails = true;
+        rig.Endpoints.Devices["speakers"] = Stereo;
+        before = rig.Endpoints.Opened.Count;
+        Require(SpinWait.SpinUntil(() => rig.Endpoints.Opened.Count >= before + 4, 3000), "a device that does not start was not retried");
+        rig.Endpoints.StartFails = false;
+        rig.ExpectSoundFrom("speakers", "once the device worked again");
+        Require(rig.Endpoints.Opened.Count(r => !r.Disposed) == 1, "streams that did not start were not released");
+
+        Console.WriteLine("       device: retried until it answers, at the start and after a loss");
+    }
+
+    private static void SwitchesDevices()
+    {
+        using var rig = new Rig("speakers", "speakers", "headset");
+        for (var i = 0; i < 25; i++)
+        {
+            rig.Supervisor.SwitchTo("headset");
+            rig.ExpectSoundFrom("headset", "after switching to it");
+            rig.Supervisor.SwitchTo("speakers");
+            rig.ExpectSoundFrom("speakers", "after switching back");
+        }
+
+        // A device that cannot be started must not take the running one down.
+        rig.Endpoints.StartFails = true;
+        rig.Supervisor.SwitchTo("headset");
+        Require(SpinWait.SpinUntil(() => rig.Endpoints.Last.StartFails, 3000), "the switch was not attempted");
+        rig.ExpectSoundFrom("speakers", "while the headset does not start");
+        rig.Endpoints.StartFails = false;
+        rig.ExpectSoundFrom("headset", "once it starts");
+
+        Console.WriteLine("       device: 50 switches under load, a failed one keeps the old device");
+    }
+
+    private static void StopsWhileBusy()
+    {
+        var rig = new Rig(null, "speakers");
+        rig.ExpectSoundFrom("speakers", "at the start");
+        rig.Dispose();
+        var packets = rig.Packets;
+        Thread.Sleep(20);
+        Require(rig.Packets == packets, "packets arrived after Dispose");
+        Require(SpinWait.SpinUntil(() => rig.Endpoints.Opened.All(r => r.Disposed), 3000), "a stream outlived Dispose");
+
+        // In the middle of retrying.
+        rig = new Rig();
+        Require(SpinWait.SpinUntil(() => rig.Endpoints.Attempts >= 3, 3000), "not retrying");
+        rig.Dispose();
+        var attempts = rig.Endpoints.Attempts;
+        Thread.Sleep(60);
+        Require(rig.Endpoints.Attempts == attempts, "devices are still being opened after Dispose");
+
+        // Never started: the encoder could not be built.
+        var endpoints = new FakeEndpoints { Devices = { ["speakers"] = Stereo } };
+        var unused = new LoopbackSupervisor(endpoints, null, (_, _, _) => { }, _ => { }, Fast);
+        unused.Prepare();
+        Within(3000, unused.Dispose, "stopping a capture that never started");
+        Require(endpoints.Last.Disposed, "a prepared stream was not released");
+
+        Console.WriteLine("       device: stops at once while recording, while retrying and before starting");
+    }
+
     // ---- Helpers ----------------------------------------------------------------------------------
 
     private static void Require(bool condition, string failure)
     {
         if (!condition)
             throw new InvalidOperationException(failure);
+    }
+
+    /// <summary>A deadlock must fail the test, not hang it.</summary>
+    private static void Within(int milliseconds, Action action, string what)
+    {
+        var thread = new Thread(() => action()) { IsBackground = true };
+        thread.Start();
+        Require(thread.Join(milliseconds), $"{what} did not finish within {milliseconds} ms");
     }
 
     private static void RequireNear(double actual, double expected, double tolerance, string what) =>
