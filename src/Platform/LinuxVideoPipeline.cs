@@ -526,9 +526,16 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // path= (NOT target-object=): pipewiresrc treats a numeric target-object as a node
             // SERIAL, while the portal hands out node IDS -- and without a usable target the
             // stream dies with "target not found". keepalive-time resends the last frame on a
-            // static screen, which is what keeps the ring fresh while nothing moves.
-            "pipewiresrc", $"fd={pipeWireFd}", $"path={nodeId}", "keepalive-time=1000", "always-copy=false", "!",
-            "video/x-raw", "!", "videoconvert", "!",
+            // static screen, which is what keeps the ring fresh while nothing moves; do-timestamp
+            // stamps buffers on arrival, and videorate discards any that carry no time.
+            "pipewiresrc", $"fd={pipeWireFd}", $"path={nodeId}", "keepalive-time=1000", "always-copy=false", "do-timestamp=true", "!",
+            // ffmpeg is told 60 fps and never drops a frame, so whatever arrives above that rate
+            // spends the bitrate again. The cap is a fixed output rate because a portal stream has a
+            // variable one (0/1), and there max-rate limits nothing. max-duplication-time (20 ms)
+            // keeps videorate from filling a slow stream up to 60: every raw frame has to go through
+            // the FIFO, and a copy buys nothing.
+            "video/x-raw", "!", "videorate", "max-duplication-time=20000000", "!", "video/x-raw,framerate=60/1", "!",
+            "videoconvert", "!",
             // BGRx maps byte-for-byte onto ffmpeg's bgra rawvideo input.
             "video/x-raw,format=BGRx", "!", "filesink", $"location={fifo}",
         })
