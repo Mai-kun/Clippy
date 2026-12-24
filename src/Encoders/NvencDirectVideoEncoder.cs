@@ -205,31 +205,28 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
     /// capture time has already been queued by <see cref="EnqueueCaptureTime"/>.
     /// </para>
     /// </remarks>
-    public void PushTexture(ID3D11Texture2D texture)
+    /// <returns>False when the encoder produced nothing for this picture.</returns>
+    public bool PushTexture(ID3D11Texture2D texture)
     {
         if (disposed || context is null)
-            return;
+            return false;
         if (ring is null)
         {
             // Pushing before StartDrain would drop frames on the floor with nothing to show for it.
             // The capture code starts the drain before frames flow, so this only fires on a wiring bug.
             Console.WriteLine("[nvenc-direct] a frame arrived before StartDrain; dropping it.");
-            return;
+            return false;
         }
 
         // The capture time is read, not consumed, here: the parser hands the same value to every NAL
         // of the access unit, and it is the VCL NAL on the way out that dequeues for the ring.
         double captureSeconds;
-        // This frame's own time. Not the Peek below: the parser holds the last NAL back until the next
-        // one arrives, so the head of the queue still belongs to the previous frame.
-        double frameSeconds;
         lock (stateLock)
         {
-            captureSeconds = captureTimes.Count > 0 ? captureTimes.Peek() : 0.0;
-            frameSeconds = newestCaptureSeconds;
+            captureSeconds = captureTimes.Count > 0 ? captureTimes.Peek() : newestCaptureSeconds;
         }
 
-        var forceIdr = frameSeconds - lastIdrSeconds >= MaxIdrIntervalSeconds;
+        var forceIdr = captureSeconds - lastIdrSeconds >= MaxIdrIntervalSeconds;
 
         int isKey = 0;
         int written;
@@ -247,6 +244,9 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
                 var newSize = Math.Min(frameBytes.Length * 2, 16 * 1024 * 1024);
                 Console.WriteLine($"[nvenc-direct] reallocating frameBytes from {frameBytes.Length} to {newSize} bytes");
                 frameBytes = new byte[newSize];
+                // The encoder already holds the picture that did not fit as a reference. Nobody will
+                // ever see that one, so the retry must not be predicted from it.
+                forceIdr = true;
                 continue;
             }
             break;
@@ -255,16 +255,18 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
         if (written < 0)
         {
             Console.WriteLine($"[nvenc-direct] encode failed: {NvencNative.ErrorText}");
-            return;
+            ForgetFailedPicture();
+            return false;
         }
         if (written == 0)
         {
-            Console.WriteLine("[nvenc-direct] the encoder produced no bytes for a frame.");
-            return;
+            Console.WriteLine($"[nvenc-direct] the encoder produced no bytes for a frame: {NvencNative.ErrorText}");
+            ForgetFailedPicture();
+            return false;
         }
 
         if (isKey != 0)
-            lastIdrSeconds = frameSeconds;
+            lastIdrSeconds = captureSeconds;
 
         // The parameter sets go in ahead of the first keyframe so the ring holds a stream that can
         // stand on its own. Only once: repeating them before every IDR would grow the file for no
@@ -279,6 +281,26 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
         // than splitting NAL units here is what keeps one definition of "what a VCL NAL is" in the
         // project, and that definition is what the A/V timeline is built on.
         parser.Append(frameBytes.AsSpan(0, written), captureSeconds, Push);
+        // NVENC hands over whole access units, so there is nothing to wait for. Without the flush the
+        // parser holds the last NAL back until the next picture, a full second away on a still screen.
+        parser.Flush(captureSeconds, Push);
+        return true;
+    }
+
+    /// <summary>
+    /// Takes back the capture time of a picture that never left the encoder. Left in the queue it
+    /// would be handed to the NEXT picture, and every one after it would be stamped one frame early
+    /// for the rest of the session. The next picture also has to stand on its own.
+    /// </summary>
+    private void ForgetFailedPicture()
+    {
+        lock (stateLock)
+        {
+            // Every picture before this one has already left with its own time.
+            captureTimeCount -= captureTimes.Count;
+            captureTimes.Clear();
+            lastIdrSeconds = double.NegativeInfinity;
+        }
     }
 
     /// <summary>One NAL unit leaving the parser.</summary>
@@ -377,11 +399,6 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
         if (disposed)
             return;
         disposed = true;
-        // The last NAL of the stream is still held by the parser, so it is flushed here. Losing it
-        // costs the final picture of every recording, which is the one a user replays to check
-        // that the export worked.
-        if (ring is not null)
-            parser.Flush(0.0, Push);
         if (context is not null)
         {
             NvencNative.Close(context);

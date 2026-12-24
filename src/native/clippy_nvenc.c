@@ -468,7 +468,8 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t timestamp100
     // survive on some drivers. doNotWait is false so the lock waits for the hardware rather than
     // returning empty and leaving the caller with a frame it can never recover.
     int copied = 0;
-    for (int attempt = 0; attempt < 500 && copied == 0; attempt++)
+    int tooLarge = 0;
+    for (int attempt = 0; attempt < 500 && copied == 0 && !tooLarge; attempt++)
     {
         NV_ENC_LOCK_BITSTREAM lock;
         memset(&lock, 0, sizeof(lock));
@@ -489,6 +490,8 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t timestamp100
             else if (lock.bitstreamSizeInBytes > 0)
             {
                 SetError("bitstream is %u bytes, does not fit in %d", lock.bitstreamSizeInBytes, maxOutSize);
+                // Asking again cannot shrink it, and the caller matches on this message to grow its buffer.
+                tooLarge = 1;
             }
             c->api.nvEncUnlockBitstream(c->encoder, out);
         }
@@ -501,10 +504,10 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t timestamp100
 
     c->api.nvEncUnmapInputResource(c->encoder, map.mappedResource);
 
-    if (copied == 0) SetError("no bitstream after 500 attempts");
+    if (copied == 0 && !tooLarge && (st == NV_ENC_SUCCESS || st == NV_ENC_ERR_NEED_MORE_INPUT))
+        SetError("no bitstream after 500 attempts");
     c->frameIndex++;
     if (pIsKeyframe) *pIsKeyframe = isIdr;
-    return copied;
     return copied;
 }
 

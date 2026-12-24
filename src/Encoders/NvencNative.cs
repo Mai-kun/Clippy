@@ -193,6 +193,19 @@ internal static unsafe class NvencNativeSpike
 
         parser.Flush((double)Frames / Fps, (_, _, _, _) => nalCount++);
 
+        // A picture larger than the buffer has to say so, because that text is what makes the live
+        // encoder grow its buffer. It used to be overwritten with "no bitstream after 500 attempts".
+        int tooSmall;
+        string tooSmallError;
+        fixed (byte* dst = outBuf)
+        {
+            int ignored = 0;
+            DrawFrame(context, texture, Frames);
+            tooSmall = NvencNative.Encode(ctx, (void*)texture.NativePointer, 0, dst, 64, &ignored, forceIdr: true);
+            tooSmallError = NvencNative.ErrorText;
+        }
+        bool tooSmallReported = tooSmall == 0 && tooSmallError.Contains("does not fit");
+
         NvencNative.Close(ctx);
         Console.WriteLine("[ok] session closed");
         Console.WriteLine();
@@ -202,10 +215,12 @@ internal static unsafe class NvencNativeSpike
         Console.WriteLine($"bytes encoded   {totalBytes:N0}   (mean {totalBytes / Math.Max(1, framesOut):N0} per frame)");
         Console.WriteLine($"bitrate actual  {totalBytes * 8.0 / Frames:F0} bit/s");
         Console.WriteLine($"NAL units       {nalCount}   (VCL: {sliceNalCount})");
+        Console.WriteLine($"small buffer    {(tooSmallReported ? "reported" : "NOT reported")}: {tooSmallError}");
 
         Console.WriteLine();
         // Exactly two: the opening IDR and the forced one, which also restarts the driver's own period.
-        bool pass = framesOut == Frames && nalCount > 0 && sliceNalCount > 0 && keyframes == 2 && forcedIdrHonoured;
+        bool pass = framesOut == Frames && nalCount > 0 && sliceNalCount > 0 && keyframes == 2 && forcedIdrHonoured
+                    && tooSmallReported;
         Console.WriteLine(pass
             ? $"[PASS] {framesOut}/{Frames} frames encoded, {nalCount} NAL units parsed by AnnexBParser"
             : "[FAIL] see the counts above");
