@@ -51,8 +51,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     private const int FrameBytes = SamplesPerFrame * (int)Channels * 2;    // 16-bit samples.
     private const int OutputBytesPerFrame = (int)Channels * 2;             // stereo s16, one sample frame.
 
-    // Standard ITU/SMPTE downmix attenuation for centre/LFE/surround channels: summed at full scale
-    // they would clip the stereo pair on loud material.
+    // Standard ITU/SMPTE downmix attenuation for centre/LFE/surround channels.
     private const float SurroundGain = 0.707f;
 
     // MFTEnumEx flags. SYNCMFT because this encoder is synchronous; SORTANDFILTER so the built-in
@@ -87,6 +86,9 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     private readonly IMFTransform transform;
     private readonly int sourceRate;
     private readonly int sourceChannels;
+
+    // The peaks were limited before they got here, but a sum of channels can exceed full scale again.
+    private readonly AudioLimiter? downmixLimiter;
     private readonly bool sourceIsFloat;
     // Layout of one source sample, fixed once from the endpoint's real format. Loopback is float32 on
     // most machines, but a studio-format endpoint delivers 24-bit integer -- packed in 3 bytes, or 24
@@ -143,6 +145,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         this.transform = transform;
         this.sourceRate = sourceRate;
         this.sourceChannels = sourceChannels;
+        downmixLimiter = sourceChannels > Channels ? new AudioLimiter(sourceRate, (int)Channels) : null;
         this.sourceIsFloat = sourceIsFloat;
         this.sourceValidBits = sourceValidBits;
         this.sourceBytesPerSample = sourceBytesPerSample;
@@ -486,13 +489,15 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         }
         else
         {
+            Span<float> pair = stackalloc float[(int)Channels];
             for (var f = 0; f < inputFrames; f++)
             {
                 MixFrameToStereo(source, f * bytesPerSample * sourceChannels, bytesPerSample,
-                    out var left, out var right);
+                    out pair[0], out pair[1]);
+                downmixLimiter?.Process(pair);
                 var offset = carryLength + f * OutputBytesPerFrame;
-                WriteS16(targetBuffer, offset, left);
-                WriteS16(targetBuffer, offset + 2, right);
+                WriteS16(targetBuffer, offset, pair[0]);
+                WriteS16(targetBuffer, offset + 2, pair[1]);
             }
         }
 
@@ -509,7 +514,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     /// One source sample frame -> one stereo pair, downmixed in WAVEFORMATEXTENSIBLE channel order
     /// (FL, FR, C, LFE, BL, BR, SL, SR, ...). Front left/right pass through at unity; centre and LFE
     /// go to both sides and the surrounds to their own side, all at the standard 0.707 (-3 dB)
-    /// ITU/SMPTE downmix attenuation so full-scale summing cannot clip the pair. Mono is duplicated
+    /// ITU/SMPTE downmix attenuation; the caller limits what still exceeds full scale. Mono is duplicated
     /// rather than attenuated: a single channel is meant to be heard on both sides at its own level.
     /// </summary>
     private void MixFrameToStereo(ReadOnlySpan<byte> source, int offset, int bytesPerSample,
