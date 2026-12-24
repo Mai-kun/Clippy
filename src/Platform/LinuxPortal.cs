@@ -20,6 +20,15 @@ namespace Clippy;
 /// </summary>
 internal sealed class LinuxPortal : IDisposable
 {
+    /// <summary>
+    /// The monitor picker ended without a choice: dismissed, or left alone until the timeout. The
+    /// portal itself is fine, and asking again unprompted would be harassment.
+    /// </summary>
+    public sealed class PickerClosedException(string message, bool dismissed) : IOException(message)
+    {
+        public bool Dismissed => dismissed;
+    }
+
     private const string PortalDestination = "org.freedesktop.portal.Desktop";
     private const string PortalPath = "/org/freedesktop/portal/desktop";
     private const string ScreenCastInterface = "org.freedesktop.portal.ScreenCast";
@@ -76,15 +85,20 @@ internal sealed class LinuxPortal : IDisposable
     /// session. That state survives forever unless something re-runs the backend election, so the
     /// failure is recognised here, the environment is synced into systemd and the portal pair is
     /// restarted, and the handshake runs again on a fresh connection.
+    ///
+    /// The caller retries in the background, and restarting a service other applications use every
+    /// minute for the rest of the session would be a poor neighbour, so the healing is limited.
     /// </summary>
-    public Session StartSession()
+    /// <param name="pickAgain">Ask for the monitor even though an earlier choice is remembered.</param>
+    public Session StartSession(bool pickAgain = false)
     {
         try
         {
-            return RunSession();
+            return RunSession(pickAgain);
         }
-        catch (Exception ex) when (ex is IOException or TimeoutException && IsBackendMissing(ex))
+        catch (Exception ex) when (ex is IOException or TimeoutException && IsBackendMissing(ex) && healsLeft > 0)
         {
+            healsLeft--;
             Console.WriteLine($"Portal: {ex.Message}");
             HealPortalBackend();
 
@@ -93,9 +107,14 @@ internal sealed class LinuxPortal : IDisposable
             bus.Dispose();
             var fresh = LinuxDbus.Connect();
             bus = fresh;
-            return RunSession();
+            return RunSession(pickAgain);
         }
     }
+
+    private static int healsLeft = 3;
+
+    /// <summary>Whether a session can probably be opened without the monitor picker.</summary>
+    public static bool HasRestoreToken(string tokenFile) => !string.IsNullOrEmpty(ReadRestoreToken(tokenFile));
 
     /// <summary>
     /// The signature failure of a portal that started without its compositor backend: the method
@@ -154,9 +173,9 @@ internal sealed class LinuxPortal : IDisposable
         }
     }
 
-    private Session RunSession()
+    private Session RunSession(bool pickAgain)
     {
-        var restoreToken = ReadRestoreToken();
+        var restoreToken = pickAgain ? null : ReadRestoreToken(tokenFile);
 
         // The unique name from Hello is what the request paths are built from, and each of the
         // three portal calls needs its OWN token -- the request path is derived from it, and two
@@ -222,14 +241,22 @@ internal sealed class LinuxPortal : IDisposable
                 w.WriteOptionsDict(OptionsWithToken(startToken));
             }, (int)StartTimeout.TotalMilliseconds)
             .Apply(body => new DbusReader(body).ReadObjectPath());
-        var startResults = WaitResponse(RequestPathFor(startToken), "Start", StartTimeout);
+        Dictionary<string, DbusValue> startResults;
+        try
+        {
+            startResults = WaitResponse(RequestPathFor(startToken), "Start", StartTimeout);
+        }
+        catch (TimeoutException) when (string.IsNullOrEmpty(restoreToken))
+        {
+            throw new PickerClosedException("Portal: nobody answered the monitor picker.", dismissed: false);
+        }
         SaveRestoreToken(startResults);
 
         var streams = startResults.TryGetValue("streams", out var value)
             ? value.Streams
             : throw new IOException("Portal: Start response carried no streams.");
         if (streams.Count == 0)
-            throw new IOException("Portal: the user cancelled the monitor picker (no streams).");
+            throw new PickerClosedException("Portal: the user cancelled the monitor picker (no streams).", dismissed: true);
         var node = streams[0].Node;
         Console.WriteLine($"Portal: stream node {node}");
 
@@ -275,8 +302,9 @@ internal sealed class LinuxPortal : IDisposable
     {
         var (code, body) = bus.WaitForSignal(RequestInterface, requestPath, (int)timeout.TotalMilliseconds);
         var results = new DbusReader(body).ReadResponseResults();
-        if (code == 1)
-            throw new IOException($"Portal: {step} was cancelled by the user.");
+        // CreateSession shows the user nothing, so a refusal there is not theirs.
+        if (code == 1 && step != "CreateSession")
+            throw new PickerClosedException($"Portal: {step} was cancelled by the user.", dismissed: true);
         if (code != 0)
             throw new IOException($"Portal: {step} failed with response code {code}.");
         return results;
@@ -290,7 +318,7 @@ internal sealed class LinuxPortal : IDisposable
     {
         if (!results.TryGetValue("restore_token", out var value) || string.IsNullOrEmpty(value.String))
             return;
-        if (value.String == ReadRestoreToken())
+        if (value.String == ReadRestoreToken(tokenFile))
             return;
         try
         {
@@ -304,7 +332,7 @@ internal sealed class LinuxPortal : IDisposable
         }
     }
 
-    private string? ReadRestoreToken()
+    private static string? ReadRestoreToken(string tokenFile)
     {
         try
         {
@@ -317,11 +345,14 @@ internal sealed class LinuxPortal : IDisposable
     }
 
     /// <summary>
-    /// The token must be a valid path element; a time-and-pid stamp cannot collide with a
-    /// concurrent request from this same process.
+    /// The token must be a valid path element, and different for every request: the three requests
+    /// of one handshake usually fall into the same second, and sharing a request path would let one
+    /// step take another step's answer.
     /// </summary>
     private static string NewToken() =>
-        $"clippy_{DateTime.UtcNow:yyyyMMddHHmmss}_{Environment.ProcessId}";
+        $"clippy_{DateTime.UtcNow:yyyyMMddHHmmss}_{Environment.ProcessId}_{Interlocked.Increment(ref tokensMade)}";
+
+    private static int tokensMade;
 
     /// <summary>
     /// The token travels under TWO keys, and both are required by xdg-desktop-portal 1.22:

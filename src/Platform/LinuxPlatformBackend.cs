@@ -229,7 +229,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             }
 
             if (!options.AudioCaptureOnly)
-                StartVideoWithRetries();
+                StartVideo();
 
             if (options.WithAudio && !StartAudio())
                 Console.WriteLine("Audio: recording continues without sound.");
@@ -283,47 +283,216 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         return 0;
     }
 
-    private bool StartVideo()
+    private enum VideoStart
     {
+        Started,
+        /// <summary>The answer was no, and it stands until "Select Screen" or a restart.</summary>
+        Cancelled,
+        /// <summary>Worth another attempt later.</summary>
+        Failed,
+    }
+
+    private static string PortalTokenPath => Path.Combine(AppContext.BaseDirectory, "portal_token.txt");
+
+    /// <summary>
+    /// Opens the portal capture, with a retry in the background when that fails. A failure on the
+    /// first second after boot -- before the portal has finished waking -- is the normal case for an
+    /// autostarted recorder, not an error to die on: the X display is captured directly meanwhile,
+    /// and the portal takes over when it answers. Only the USER ends the retrying, by dismissing the
+    /// monitor picker.
+    /// </summary>
+    private void StartVideo(bool pickAgain = false)
+    {
+        // Enough for a silent handshake already under way. A picker holds the gate much longer, and
+        // queueing up behind it would only show the user a second one.
+        if (!Monitor.TryEnter(portalGate, TimeSpan.FromSeconds(5)))
+        {
+            Console.WriteLine("Video: the monitor picker is already open.");
+            return;
+        }
+        VideoStart result;
+        try
+        {
+            result = OpenPortalVideo(pickAgain);
+        }
+        finally
+        {
+            Monitor.Exit(portalGate);
+        }
+
+        lock (videoRestartGate)
+        {
+            if (result == VideoStart.Failed && sessionFd is null)
+                ScheduleVideoRetry();
+        }
+    }
+
+    /// <summary>
+    /// The handshake, which can wait on the user for a minute, runs beside whatever is recording
+    /// now. That is replaced only once the new session is there, so a dismissed picker or a portal
+    /// that is still down costs nothing.
+    /// </summary>
+    private VideoStart OpenPortalVideo(bool pickAgain)
+    {
+        LinuxPortal? opened = null;
         LinuxPortal.Session session;
         try
         {
-            // Held for the whole run: disposing it closes the D-Bus connection and the portal
-            // kills the capture session with it.
-            portal = LinuxPortal.Create(Path.Combine(AppContext.BaseDirectory, "portal_token.txt"));
-            session = portal.StartSession();
+            opened = LinuxPortal.Create(PortalTokenPath);
+            session = opened.StartSession(pickAgain);
         }
         catch (Exception ex)
         {
             Console.WriteLine($"Video: the portal session failed ({ex.Message}).");
-            var cancelled = ex.Message.Contains("cancelled by the user", StringComparison.OrdinalIgnoreCase);
-            portal?.Dispose();
-            portal = null;
-            if (cancelled)
+            opened?.Dispose();
+            lock (videoRestartGate)
             {
-                // The user dismissed the monitor picker; re-popping it on a timer or silently
-                // degrading to the X11 fallback would both be wrong. Recording continues without
-                // video until "Select Screen" or a restart.
-                Console.WriteLine("Video: recording continues without video until 'Select Screen' or a restart.");
-                return false;
-            }
-            // The portal is unusable even after the self-healing retry inside StartSession, so
-            // the recorder falls back to direct X11 capture instead of going blind.
-            return StartDirectVideo();
-        }
-        sessionFd = session.PipeWireFd;
-        sessionId = session.NodeId;
-        sessionWidth = session.Width;
-        sessionHeight = session.Height;
+                if (disposed)
+                    return VideoStart.Cancelled;
+                if (sessionDead)
+                    CloseSession();
 
-        return StartSessionVideo();
+                var closed = ex as LinuxPortal.PickerClosedException;
+                if (video is null)
+                {
+                    // Dismissing the picker means "do not record my screen", so nothing else is
+                    // captured in its place. An unanswered one means nobody was there.
+                    if (closed is { Dismissed: true })
+                        Console.WriteLine("Video: recording continues without video until 'Select Screen' or a restart.");
+                    else
+                        StartDirectVideo();
+                }
+                return closed is null ? VideoStart.Failed : VideoStart.Cancelled;
+            }
+        }
+
+        lock (videoRestartGate)
+        {
+            if (disposed)
+            {
+                opened.Dispose();
+                LinuxDbus.close(session.PipeWireFd);
+                return VideoStart.Cancelled;
+            }
+
+            CloseSession();
+            // Held for the whole run: disposing it closes the D-Bus connection and the portal
+            // kills the capture session with it.
+            portal = opened;
+            sessionFd = session.PipeWireFd;
+            sessionId = session.NodeId;
+            sessionWidth = session.Width;
+            sessionHeight = session.Height;
+            if (StartSessionVideo())
+            {
+                lastVideoStart = Environment.TickCount64;
+                return VideoStart.Started;
+            }
+
+            CloseSession();
+            StartDirectVideo();
+            // Every further attempt interrupts the direct capture, so a machine that cannot encode
+            // the portal's stream at all is left alone after a few.
+            if (++sessionsWithoutPipeline < 3)
+                return VideoStart.Failed;
+            Console.WriteLine("Video: the portal's stream cannot be recorded here; staying with the X display.");
+            return VideoStart.Cancelled;
+        }
     }
+
+    /// <summary>Stops the capture and closes the portal session it may belong to. Under videoRestartGate.</summary>
+    private void CloseSession()
+    {
+        video?.Dispose();
+        video = null;
+        portal?.Dispose();
+        portal = null;
+        if (sessionFd is { } fd)
+            LinuxDbus.close(fd);
+        sessionFd = null;
+        sessionDead = false;
+    }
+
+    /// <summary>
+    /// One attempt after a pause of 3, 6, 12 ... 60 s. The next one is only scheduled when this one
+    /// has ended, so a slow portal cannot collect waiting callbacks. The pause starts over once the
+    /// capture has held for five minutes. Under videoRestartGate.
+    /// </summary>
+    private void ScheduleVideoRetry()
+    {
+        if (disposed)
+            return;
+        if (Environment.TickCount64 - lastVideoStart > 5 * 60_000 && lastVideoStart != 0)
+        {
+            videoRetries = 0;
+            lastVideoStart = 0;
+        }
+        var delay = TimeSpan.FromSeconds(Math.Min(60, 3 << Math.Min(videoRetries++, 5)));
+        videoRetryTimer?.Dispose();
+        videoRetryTimer = new Timer(_ => RetryVideo(), null, delay, Timeout.InfiniteTimeSpan);
+    }
+
+    private void RetryVideo()
+    {
+        try
+        {
+            lock (videoRestartGate)
+            {
+                if (disposed || stopped.IsSet || (sessionFd is not null && !sessionDead))
+                    return;
+            }
+            StartVideo();
+            lock (videoRestartGate)
+            {
+                if (sessionFd is not null && !sessionDead)
+                    Console.WriteLine("Video: the portal answered; its screen capture is running.");
+            }
+        }
+        catch (Exception ex)
+        {
+            // Nothing may escape a timer callback: it would end the process.
+            Console.WriteLine($"Video: the capture retry failed ({ex.Message}).");
+        }
+    }
+
+    /// <summary>
+    /// PipeWire or the compositor was restarted under the capture. With a restore token the portal
+    /// opens a new session without asking. Without one it would show the picker out of nowhere, over
+    /// whatever the user is doing, so that is left to them. Runs on a pipeline thread, which
+    /// videoRestartGate must not wait for, hence the hand-over.
+    /// </summary>
+    private void OnSessionLost(LinuxVideoPipeline lost) => ThreadPool.QueueUserWorkItem(_ =>
+    {
+        try
+        {
+            lock (videoRestartGate)
+            {
+                if (disposed || video != lost)
+                    return;
+                if (LinuxPortal.HasRestoreToken(PortalTokenPath))
+                {
+                    sessionDead = true;
+                    ScheduleVideoRetry();
+                    return;
+                }
+                CloseSession();
+                Console.WriteLine("Video: the portal would have to ask for the monitor again; use 'Select Screen' to record it.");
+                StartDirectVideo();
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Video: could not replace the lost portal session ({ex.Message}).");
+        }
+    });
 
     /// <summary>Starts the capture of the portal session that is already open.</summary>
     private bool StartSessionVideo()
     {
         runningEncoding = CurrentEncoding;
-        video = new LinuxVideoPipeline(stopwatch);
+        var pipeline = new LinuxVideoPipeline(stopwatch);
+        pipeline.SessionLost = () => OnSessionLost(pipeline);
+        video = pipeline;
         if (video.Start(sessionFd!.Value, sessionId, sessionWidth, sessionHeight, config, logsDirectory, videoHistory!))
             return true;
 
@@ -343,51 +512,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         video = new LinuxVideoPipeline(stopwatch);
         if (!video.StartDirect(config, logsDirectory, videoHistory!))
         {
-            Console.WriteLine("Video: no screen capture is available at all; retrying the portal in the background.");
+            Console.WriteLine("Video: the X display cannot be captured either; recording continues without video for now.");
             video.Dispose();
             video = null;
             return false;
         }
         return true;
-    }
-
-    /// <summary>
-    /// The video start with the background retry. A capture that fails on the first second after
-    /// boot -- before the portal has finished waking -- is the normal case for an autostarted
-    /// recorder, not an error to die on: the process stays up with its tray, and a timer retries
-    /// the portal handshake every 3 s until it goes through. Only a USER cancellation stops the
-    /// retrying (they dismissed the monitor picker; re-popping it every 3 s would be harassment).
-    /// A machine with no ScreenCast at all ends on the direct X11 fallback inside StartVideo.
-    /// </summary>
-    private void StartVideoWithRetries()
-    {
-        if (StartVideo())
-            return;
-
-        videoRetryTimer = new Timer(_ =>
-        {
-            // Same gate as the tray's encoder switch: StartVideo and its pipeline own the same
-            // fields, and the timer thread is nobody's main thread. The try/catch keeps a timer
-            // callback racing the shutdown's Dispose from killing the process.
-            try
-            {
-                lock (videoRestartGate)
-                {
-                    if (stopped.IsSet || video is not null)
-                        return;
-                    if (StartVideo())
-                    {
-                        videoRetryTimer?.Dispose();
-                        videoRetryTimer = null;
-                        Console.WriteLine("Video: the portal woke up; screen capture is running.");
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Video: the capture retry failed ({ex.Message}); trying again in 3 s.");
-            }
-        }, null, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(3));
     }
 
     private bool StartAudio()
@@ -865,7 +995,16 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// <summary>The settings the current pipeline was started with.</summary>
     private (int BitrateMbps, bool Hevc, string Encoder) runningEncoding;
 
+    /// <summary>One portal handshake at a time. Taken before videoRestartGate, never while holding it.</summary>
+    private readonly object portalGate = new();
+
+    /// <summary>Guards the capture and everything below. Never held while the portal waits for the user.</summary>
     private readonly object videoRestartGate = new();
+    private bool disposed;
+    private bool sessionDead; // the session is still open here, but its stream will not come back
+    private int videoRetries;
+    private long lastVideoStart;
+    private int sessionsWithoutPipeline;
     private int? sessionFd;
     private uint sessionId;
     private int sessionWidth, sessionHeight;
@@ -902,33 +1041,22 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     void LinuxTrayIcon.IHost.RequestExit() => Stop("the tray asked for it");
 
     /// <summary>
-    /// The tray's "Select Screen / Monitor...": drop the saved portal restore token and rebuild
-    /// the video pipeline, so the portal's monitor picker appears again and the new choice is
-    /// remembered. Runs on its own thread -- the Start handshake can sit on the picker for up to
-    /// a minute, and the tray's dispatch thread must keep serving the menu meanwhile.
+    /// The tray's "Select Screen / Monitor...": asks the portal without the saved restore token, so
+    /// its monitor picker appears again and the new choice is remembered. The current capture goes
+    /// on until a choice is made, and dismissing the picker keeps it, together with the saved
+    /// selection. Runs on its own thread -- the Start handshake can sit on the picker for up to a
+    /// minute, and the tray's dispatch thread must keep serving the menu meanwhile.
     /// </summary>
     void LinuxTrayIcon.IHost.SelectScreen()
     {
-        var tokenPath = System.IO.Path.Combine(AppContext.BaseDirectory, "portal_token.txt");
         try
         {
-            if (File.Exists(tokenPath))
-                File.Delete(tokenPath);
-            Console.WriteLine("Video: the saved monitor selection was cleared; the portal will ask again.");
+            sessionsWithoutPipeline = 0; // an explicit wish is worth a fresh start
+            StartVideo(pickAgain: true);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex)
         {
-            Console.WriteLine($"Video: could not clear the portal token ({ex.Message}); the picker may not appear.");
-        }
-
-        lock (videoRestartGate)
-        {
-            video?.Dispose();
-            video = null;
-            portal?.Dispose();
-            portal = null;
-            sessionFd = null;
-            StartVideo();
+            Console.WriteLine($"Video: selecting a screen failed ({ex.Message}).");
         }
     }
 
@@ -1072,16 +1200,18 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         tray = null;
         audio?.Dispose();
         audio = null;
-        video?.Dispose();
-        video = null;
-        portal?.Dispose();
-        portal = null;
+        video?.Dispose(); // outside the gate: this is what cuts short a start that is holding it
+        lock (videoRestartGate)
+        {
+            disposed = true;
+            videoRetryTimer?.Dispose();
+            videoRetryTimer = null;
+            CloseSession();
+        }
         durationTimer?.Dispose();
         midExportTimer?.Dispose();
         memoryTrimTimer?.Dispose();
         memoryTrimTimer = null;
-        videoRetryTimer?.Dispose();
-        videoRetryTimer = null;
         videoSpool?.Dispose();
         videoSpool = null;
         audioSpool?.Dispose();
