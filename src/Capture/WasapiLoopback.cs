@@ -18,8 +18,7 @@ internal sealed class WasapiEndpoints : ILoopbackEndpoints
     public (string Id, bool IsFallback) Resolve(string? target)
     {
         using var enumerator = new MMDeviceEnumerator();
-        var wantsDefault = string.IsNullOrWhiteSpace(target)
-            || string.Equals(target, "default", StringComparison.OrdinalIgnoreCase);
+        var wantsDefault = LoopbackSupervisor.IsDefault(target);
 
         if (!wantsDefault)
         {
@@ -45,6 +44,44 @@ internal sealed class WasapiEndpoints : ILoopbackEndpoints
     }
 
     public ILoopbackRecorder Open(string deviceId, string reason) => new WasapiLoopback(deviceId, reason);
+
+    public IDisposable Watch(Action defaultChanged, Action deviceArrived) => new Watcher(defaultChanged, deviceArrived);
+
+    /// <summary>
+    /// IMMNotificationClient through NAudio, whose callback object is source-generated COM and so needs
+    /// nothing at run time that Native AOT does not have.
+    /// </summary>
+    private sealed class Watcher : IDisposable
+    {
+        private readonly MMDeviceEnumerator enumerator = new();
+        private readonly MMDeviceNotificationClient client;
+
+        public Watcher(Action defaultChanged, Action deviceArrived)
+        {
+            // No synchronization context: the handlers only leave a request, which is quick enough for the
+            // thread Windows calls them on.
+            client = enumerator.CreateNotificationClient(false);
+
+            // Windows reports the change once per role; Multimedia is the one Resolve asks for.
+            client.DefaultDeviceChanged += (_, e) =>
+            {
+                if (e.Flow == DataFlow.Render && e.Role == Role.Multimedia)
+                    defaultChanged();
+            };
+            client.DeviceAdded += (_, _) => deviceArrived();
+            client.DeviceStateChanged += (_, e) =>
+            {
+                if (e.NewState == DeviceState.Active)
+                    deviceArrived();
+            };
+        }
+
+        public void Dispose()
+        {
+            client.Dispose();
+            enumerator.Dispose();
+        }
+    }
 }
 
 /// <summary>A NAudio loopback recorder together with the endpoint it reads and that endpoint's volume.</summary>

@@ -71,7 +71,7 @@ internal sealed class AudioCapture : IDisposable
     private float lastGain = 1f;
 
     /// <param name="targetDeviceIdOrName">
-    /// The raw config/tray value: null, empty or "default" is the system default output; anything else
+    /// The raw config/tray value: null, empty or "default" follows the system default output; anything else
     /// is matched against the active endpoints' ID or friendly name.
     /// </param>
     public AudioCapture(Stopwatch stopwatch, double videoStartSeconds, string? targetDeviceIdOrName = null)
