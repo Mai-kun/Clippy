@@ -89,6 +89,7 @@
     <Compile Remove="Tests\MfVideoPrototype.cs" />
     <Compile Remove="Tests\SmokeTest.cs" />
     <Compile Remove="Platform\WindowsPlatformBackend.cs" />
+    <Compile Remove="Platform\WindowsSingleInstance.cs" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' != 'net10.0'">

@@ -87,8 +87,8 @@ if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
 // One recorder at a time. The client flags above were answered by the RUNNING recorder and
 // already returned, so the only launches left here are recorder runs -- and a second one must
 // not kill the first one's IPC socket or wipe its disk spool below. The lock lives on Linux
-// (flock on /tmp/clippy-instance.lock); on Windows the single-instance story is the existing
-// shortcut/installer behaviour and stays as it is.
+// (flock on /tmp/clippy-instance.lock) and in a named mutex on Windows, where only the runs that
+// record take it: --self-update and the diagnostics do not touch the spool.
 //
 // A handoff launch (--updated after an update, --restart-handoff from the tray's Restart) is a
 // different second launch: its own predecessor started it and is STILL ALIVE, holding the lock
@@ -105,6 +105,20 @@ if (!LinuxSingleInstance.TryAcquireWithTimeout(handoff ? TimeSpan.FromSeconds(5)
     // own); ForceVisual so a Sound Only user still learns why nothing started.
     NotificationCenter.SetPresenter(new LinuxNotificationPresenter(ClippyConfig.Load));
     NotificationCenter.AlreadyRunning();
+    NotificationCenter.SetPresenter(null);
+    return 0;
+}
+var ownsSpool = true;
+#else
+var ownsSpool = args.All(IsRunOption) || args.FirstOrDefault() == "--record";
+if (ownsSpool && !WindowsSingleInstance.TryAcquire(handoff ? TimeSpan.FromSeconds(30) : TimeSpan.Zero))
+{
+    Console.WriteLine("Clippy is already running");
+    using var alreadyRunning = new WindowsNotificationPresenter(ClippyConfig.Load, (_, _) => { });
+    NotificationCenter.SetPresenter(alreadyRunning);
+    NotificationCenter.AlreadyRunning();
+    // The card lives on a thread of this process, so leaving at once would take it off the screen.
+    Thread.Sleep(3500);
     NotificationCenter.SetPresenter(null);
     return 0;
 }
@@ -132,11 +146,13 @@ TaskScheduler.UnobservedTaskException += (_, e) =>
 
 // Hybrid-buffer housekeeping. The disk spool under %TEMP%\Clippy\spool is a cache, never user data:
 // startup clears whatever a previous crash left behind, and a normal exit clears this run's segments.
-// Cleanup never throws, so neither path can take the process down. (Known ceiling: two instances
-// share the folder, so a second startup wipes the first instance's tail -- one recorder at a time.
-// The client-only flags above return before this point for exactly that reason.)
-AppDomain.CurrentDomain.ProcessExit += (_, _) => DiskSpooler.Cleanup();
-DiskSpooler.Cleanup();
+// Cleanup never throws, so neither path can take the process down. Only the holder of the instance
+// lock may do this: anyone else would be wiping the history of the recorder that is running.
+if (ownsSpool)
+{
+    AppDomain.CurrentDomain.ProcessExit += (_, _) => DiskSpooler.Cleanup();
+    DiskSpooler.Cleanup();
+}
 
 var isUpdated = args.Contains("--updated", StringComparer.OrdinalIgnoreCase);
 
@@ -144,10 +160,7 @@ var isUpdated = args.Contains("--updated", StringComparer.OrdinalIgnoreCase);
 // because they want it recording, not because they want to read a help text. Everything the run
 // needs comes from config.json, so the default path is the same one --record builds by hand.
 // If --updated was passed, start normally into the tray and show the update notification.
-var nonOptionArgs = args.Where(a => !a.Equals("--updated", StringComparison.OrdinalIgnoreCase) &&
-                                    !a.Equals("--restart-handoff", StringComparison.OrdinalIgnoreCase) &&
-                                    !a.Equals("--console", StringComparison.OrdinalIgnoreCase) &&
-                                    !a.Equals("--debug", StringComparison.OrdinalIgnoreCase)).ToArray();
+var nonOptionArgs = args.Where(a => !IsRunOption(a)).ToArray();
 
 if (nonOptionArgs.Length == 0)
 {
@@ -349,6 +362,13 @@ if (args.FirstOrDefault() == "--capture")
 }
 
 return PrintUsage();
+
+/// <summary>True for the flags that only modify a run; with nothing else given, that run records.</summary>
+static bool IsRunOption(string argument) =>
+    argument.Equals("--updated", StringComparison.OrdinalIgnoreCase) ||
+    argument.Equals("--restart-handoff", StringComparison.OrdinalIgnoreCase) ||
+    argument.Equals("--console", StringComparison.OrdinalIgnoreCase) ||
+    argument.Equals("--debug", StringComparison.OrdinalIgnoreCase);
 
 /// <summary>
 /// The flag reference, reachable only on purpose. Plain "Hello" plus two lines used to be the
