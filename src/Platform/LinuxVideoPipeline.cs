@@ -855,7 +855,10 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // ultrafast and CRF-only, for the same reason as on Windows: a real-time recorder cannot
             // afford a slow preset, and a CRF target IS the quality setting -- adding -b:v on top
             // of it would only fight it.
-            return ["-c:v", encoderName, "-preset", "ultrafast", "-crf", "20"];
+            //
+            // -bf 0 is for libx265, whose ultrafast still uses B-frames: they come out in decoding
+            // order, and stamped with their arrival they would be shown in that order too.
+            return ["-c:v", encoderName, "-preset", "ultrafast", "-crf", "20", "-bf", "0"];
         }
 
         return
