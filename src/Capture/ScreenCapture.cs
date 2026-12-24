@@ -692,7 +692,7 @@ internal sealed partial class ScreenCapture : IDisposable
     // push every other frame below the limit.
     private const double MinFrameIntervalMs = 960.0 / MaxFps;
 
-    private ScreenCapture(string outputDirectory, ClippyConfig? config = null)
+    private ScreenCapture(string outputDirectory, ClippyConfig? config = null, bool waitForDisplay = false)
     {
         this.config = config ?? ClippyConfig.Load();
         this.outputDirectory = outputDirectory;
@@ -709,12 +709,37 @@ internal sealed partial class ScreenCapture : IDisposable
 
         d3d11Device = CreateD3D11Device(out d3d11Context);
         direct3DDevice = CaptureInterop.CreateDirect3DDevice(d3d11Device);
-        OpenCapture(CaptureInterop.CreateItemForPrimaryMonitor());
+        OpenCapture(waitForDisplay ? WaitForPrimaryMonitor() : CaptureInterop.CreateItemForPrimaryMonitor());
 
         // Seeded from the monitor so the very first frame is not mistaken for a resolution change
         // and does not trigger a pointless encoder restart before recording has begun.
         videoWidth = item!.Size.Width;
         videoHeight = item.Size.Height;
+    }
+
+    /// <summary>
+    /// For the recorder that lives in the tray and is started at logon, when the display may still be
+    /// asleep or changing for longer than one round of tries: giving up there means that nothing is
+    /// recorded until somebody notices.
+    /// </summary>
+    private static GraphicsCaptureItem WaitForPrimaryMonitor()
+    {
+        for (var round = 1; ; round++)
+        {
+            try
+            {
+                var monitor = CaptureInterop.CreateItemForPrimaryMonitor();
+                if (round > 1)
+                    UpdateService.LogDiagnostic($"Capture: the display is there after {round} rounds of tries; recording starts.");
+                return monitor;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or COMException)
+            {
+                if (round == 1)
+                    UpdateService.LogDiagnostic($"Capture: no display to record yet ({ex.Message}); waiting for one.");
+                Thread.Sleep(2000);
+            }
+        }
     }
 
     /// <summary>Builds the frame pool and the session for a monitor. The caller starts the session.</summary>
@@ -788,7 +813,7 @@ internal sealed partial class ScreenCapture : IDisposable
             ? outputPath
             : Path.ChangeExtension(outputPath, ".h264");
 
-        using var capture = new ScreenCapture(Path.GetDirectoryName(videoPath)!, config)
+        using var capture = new ScreenCapture(Path.GetDirectoryName(videoPath)!, config, waitForDisplay: tray && duration is null)
         {
             videoPath = videoPath,
             videoEncoder = encoderName,
