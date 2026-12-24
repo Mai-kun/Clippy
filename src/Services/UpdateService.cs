@@ -9,6 +9,11 @@ namespace Clippy;
 internal readonly record struct UpdateInfo(bool Available, string Tag, string DownloadUrl, string ReleaseNotes)
 {
     public static UpdateInfo UpToDate => new(false, "", "", "");
+
+    /// <summary>Why the check has no answer, for the user; null when it has one.</summary>
+    public string? Problem { get; init; }
+
+    public static UpdateInfo Unknown(string problem) => UpToDate with { Problem = problem };
 }
 
 /// <summary>
@@ -92,7 +97,10 @@ internal static class UpdateService
     /// response shape -- is absorbed and reported as "no update", because a recorder that refuses to
     /// start because a check failed is worse than one that quietly stays on its version.
     /// </summary>
-    public static async Task<UpdateInfo> CheckForUpdateAsync(CancellationToken cancellationToken = default)
+    public static Task<UpdateInfo> CheckForUpdateAsync(CancellationToken cancellationToken = default) =>
+        CheckForUpdateAsync(ApiUrl, cancellationToken);
+
+    internal static async Task<UpdateInfo> CheckForUpdateAsync(string url, CancellationToken cancellationToken)
     {
         try
         {
@@ -100,14 +108,14 @@ internal static class UpdateService
 
             // GitHub answers 403 Forbidden to any request without a User-Agent. This one line is the
             // difference between the check working and always failing.
-            using var request = new HttpRequestMessage(HttpMethod.Get, ApiUrl);
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.UserAgent.ParseAdd("Clippy-App");
 
             using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 Log($"GitHub API returned {(int)response.StatusCode} {response.ReasonPhrase}; staying on {CurrentVersion}.");
-                return UpdateInfo.UpToDate;
+                return UpdateInfo.Unknown($"GitHub answered {(int)response.StatusCode}");
             }
 
             var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -173,7 +181,7 @@ internal static class UpdateService
         catch (Exception ex)
         {
             Log($"Update check failed ({ex.GetType().Name}: {ex.Message}):{Environment.NewLine}{ex}");
-            return UpdateInfo.UpToDate;
+            return UpdateInfo.Unknown(ex is JsonException ? "GitHub sent an unexpected answer" : "GitHub could not be reached");
         }
     }
 

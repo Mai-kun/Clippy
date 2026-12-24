@@ -193,6 +193,12 @@ if (args.Contains("--self-update"))
     // impossible to test by hand (it replaces the running exe and exits) can still be exercised
     // on demand. Also the thing to ask a user to run when an update misbehaves.
     var found = await UpdateService.CheckForUpdateAsync();
+    if (found.Problem is { } problem)
+    {
+        Console.WriteLine($"The check failed: {problem}.");
+        return 1;
+    }
+
     Console.WriteLine(found.Available
         ? $"{UpdateService.Version} -> {found.Tag}: {found.DownloadUrl}"
         : $"{UpdateService.Version} is current; nothing to install.");

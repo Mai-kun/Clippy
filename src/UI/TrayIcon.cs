@@ -818,6 +818,14 @@ public sealed partial class TrayIcon : IDisposable
             NotificationCenter.CheckingForUpdates();
         var info = await UpdateService.CheckForUpdateAsync().ConfigureAwait(false);
 
+        if (info.Problem is { } problem)
+        {
+            Console.WriteLine($"Update: the check failed, {problem}.");
+            if (userInitiated)
+                NotificationCenter.UpdateFailed(problem);
+            return;
+        }
+
         if (!info.Available)
         {
             Console.WriteLine($"Update: nothing newer than {UpdateService.Version}.");

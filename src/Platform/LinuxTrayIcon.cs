@@ -1067,6 +1067,12 @@ internal sealed class LinuxTrayIcon : IDisposable
             {
                 NotificationCenter.CheckingForUpdates();
                 var found = await UpdateService.CheckForUpdateAsync();
+                if (found.Problem is { } problem)
+                {
+                    NotificationCenter.UpdateFailed(problem);
+                    return;
+                }
+
                 if (!found.Available)
                 {
                     NotificationCenter.UpToDate(UpdateService.Version);
