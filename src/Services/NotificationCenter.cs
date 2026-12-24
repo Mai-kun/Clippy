@@ -58,6 +58,18 @@ internal static class NotificationCenter
         });
     }
 
+    /// <summary>
+    /// A hotkey that saved nothing. Shown even in Sound Only mode: there the missing sound is the only
+    /// other clue, and the player finds out hours later that the moment is gone.
+    /// </summary>
+    public static void ClipNotSaved(string reason) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Clip Not Saved",
+        Subtitle = reason,
+        ForceVisual = true,
+    });
+
     /// <summary>m:ss -- 6:05, not 365 s; zero-padded seconds so widths stay stable.</summary>
     internal static string ClipStamp(int totalSeconds) => $"{totalSeconds / 60}:{totalSeconds % 60:D2}";
 

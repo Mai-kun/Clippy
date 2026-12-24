@@ -365,7 +365,7 @@ public sealed partial class TrayIcon : IDisposable
     /// drawn still resolves to the row the user actually saw.</summary>
     private List<(string Id, string Name)> audioDevices = [];
     private readonly Action onExit;
-    private readonly string outputFolder;
+    private readonly Func<string> outputFolder;
     private Thread? thread;
     private nint window;
     private volatile bool disposed;
@@ -378,7 +378,7 @@ public sealed partial class TrayIcon : IDisposable
     // returned. Without this gate callers would read iconAdded before the tray thread set it.
     private readonly ManualResetEventSlim iconSettled = new(false);
 
-    public TrayIcon(ClippyConfig config, string outputFolder, Action onExit)
+    public TrayIcon(ClippyConfig config, Func<string> outputFolder, Action onExit)
     {
         this.config = config;
         this.outputFolder = outputFolder;
@@ -1000,7 +1000,7 @@ public sealed partial class TrayIcon : IDisposable
     /// </summary>
     private void OpenLastClip()
     {
-        var clip = FindLastClip(outputFolder);
+        var clip = FindLastClip(outputFolder());
         if (clip is null)
         {
             // No clip yet is the ordinary state right after startup, not an error worth a balloon,
@@ -1155,7 +1155,7 @@ public sealed partial class TrayIcon : IDisposable
     {
         try
         {
-            OpenFolder(outputFolder);
+            OpenFolder(outputFolder());
         }
         catch (Exception ex) when (ex is Win32Exception or IOException)
         {
@@ -1188,9 +1188,8 @@ public sealed partial class TrayIcon : IDisposable
     ///
     /// The new process is started BEFORE this one stops, because the alternative -- exit first,
     /// launch second -- leaves a window where nothing is recording, and a crash between the two
-    /// would leave nothing running at all. Both instances briefly hold the screen and the encoder,
-    /// which is harmless: the ring buffer lives in each process's own memory and nothing is written
-    /// to disk until a hotkey asks for it.
+    /// would leave nothing running at all. The new one waits for this one's instance lock before it
+    /// touches the disk spool or the screen.
     ///
     /// The user's own arguments are replayed verbatim, so `--record --tray` restarts as a --record
     /// run and a bare launch restarts as a bare launch, reading StartMinimizedToTray from
@@ -1214,7 +1213,16 @@ public sealed partial class TrayIcon : IDisposable
             // are the user's own arguments, replayed through ArgumentList so a path with spaces
             // needs no quoting here.
             foreach (var argument in Environment.GetCommandLineArgs().Skip(1))
-                startInfo.ArgumentList.Add(argument);
+            {
+                // An earlier restart or update left its own flag here. Replaying --updated would
+                // announce that update again.
+                if (!argument.Equals("--updated", StringComparison.OrdinalIgnoreCase) &&
+                    !argument.Equals("--restart-handoff", StringComparison.OrdinalIgnoreCase))
+                    startInfo.ArgumentList.Add(argument);
+            }
+
+            // Tells the new instance to wait for this one instead of exiting as a duplicate.
+            startInfo.ArgumentList.Add("--restart-handoff");
 
             Process.Start(startInfo);
             Console.WriteLine("Tray: a new instance was started; this one is shutting down.");

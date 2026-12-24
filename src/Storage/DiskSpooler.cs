@@ -37,7 +37,7 @@ internal sealed class DiskSpooler : IDisposable
 
     private readonly string directory;
     private readonly string streamName;
-    private readonly double maxHistorySeconds;
+    private readonly Func<double> maxHistorySeconds;
     private readonly double segmentSeconds;
 
     /// <summary>Evicted packets awaiting disk. Ownership travels with the packet.</summary>
@@ -64,9 +64,29 @@ internal sealed class DiskSpooler : IDisposable
 
     private readonly record struct Segment(int Index, double Start, double End, string Path);
 
+    /// <summary>
+    /// How far back an export can reach, RAM and disk together: the longest clip the settings ask
+    /// for, plus a margin for the keyframe the clip has to start on. A fixed depth made the 5-minute
+    /// clip in the tray menu come out at a little over three.
+    /// </summary>
+    public static double ReplayHistorySeconds(ClippyConfig config) =>
+        Math.Max(190, Math.Max(config.ShortClipSeconds, config.LongClipSeconds) + 10);
+
     public DiskSpooler(
         string streamName,
         double maxHistorySeconds,
+        string? directory = null,
+        double segmentSeconds = SegmentSeconds)
+        : this(streamName, () => maxHistorySeconds, directory, segmentSeconds)
+    {
+    }
+
+    /// <param name="maxHistorySeconds">
+    /// Read again at every prune, because the clip length can change in the tray while recording.
+    /// </param>
+    public DiskSpooler(
+        string streamName,
+        Func<double> maxHistorySeconds,
         string? directory = null,
         double segmentSeconds = SegmentSeconds)
     {
@@ -88,8 +108,8 @@ internal sealed class DiskSpooler : IDisposable
     /// Deletes the spool folder. Called at startup (a crash can leave stale segments) and at process
     /// exit. Never throws: a locked file costs some temp disk space until the next start, while an
     /// exception here would take down a normal exit for no benefit.
-    /// Known ceiling: two Clippy instances share one folder, so the second instance's startup wipe
-    /// clears the first instance's tail. One recorder per machine is the supported case.
+    /// Only the holder of the instance lock may call this: two recorders share the folder, and this
+    /// wipes the history of whichever one is running.
     /// </summary>
     public static void Cleanup()
     {
@@ -376,7 +396,7 @@ internal sealed class DiskSpooler : IDisposable
     /// </summary>
     private void Prune()
     {
-        var cutoff = newestWritten - maxHistorySeconds;
+        var cutoff = newestWritten - maxHistorySeconds();
 
         // Walk from the OLDEST segment forward: the list is time-ordered, so the first segment that
         // reaches into the retained window means every older one is already considered too. The

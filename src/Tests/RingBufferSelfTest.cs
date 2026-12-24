@@ -27,6 +27,7 @@ internal static class RingBufferSelfTest
         failures += Check("pool: trim drops cached buffers", PacketBufferPoolTrim);
         failures += Check("spool: evicted packets survive on disk and rejoin the head", SpoolRoundTripsEvictedPackets);
     failures += Check("spool: segments older than the history limit are deleted", SpoolPrunesOldSegments);
+    failures += Check("spool: a longer clip setting deepens the history of a running recorder", SpoolHistoryFollowsSettings);
     failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
 
         Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
@@ -470,6 +471,37 @@ internal static class RingBufferSelfTest
             slicer.Join();
             ring.Clear();
             return error;
+        }
+        finally
+        {
+            TryDelete(dir);
+        }
+    }
+
+    private static string? SpoolHistoryFollowsSettings()
+    {
+        var config = new ClippyConfig { ShortClipSeconds = 30, LongClipSeconds = 180 };
+        if (DiskSpooler.ReplayHistorySeconds(config) != 190)
+            return $"the default history is {DiskSpooler.ReplayHistorySeconds(config)} s, expected 190";
+
+        var dir = TestSpoolDirectory();
+        try
+        {
+            using var spool = new DiskSpooler("depth", () => DiskSpooler.ReplayHistorySeconds(config), dir, segmentSeconds: 10);
+            var ring = new RingBuffer(maxSeconds: 1, isVideo: false) { OnEvicted = spool.Evict };
+
+            // The setting changes in the middle, as it does from the tray menu.
+            for (var second = 0; second <= 600; second++)
+            {
+                if (second == 200)
+                    config.LongClipSeconds = 300;
+                ring.Push(Rented(16), 16, second, isKeyframe: true);
+            }
+
+            spool.Flush();
+            var reach = 600 - spool.ReadRange(0, 1000)[0].CaptureClockSeconds;
+            ring.Clear();
+            return reach is >= 310 and <= 335 ? null : $"the disk reaches back {reach:F0} s, expected 310 plus at most a segment";
         }
         finally
         {

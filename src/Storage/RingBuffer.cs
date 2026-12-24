@@ -149,10 +149,14 @@ internal sealed class RingBuffer
 
     public void Clear()
     {
-        for (var i = head; i < packets.Count; i++)
-            packets[i].Release();
-        packets.Clear();
-        head = 0;
+        // An export may be copying packets out right now, and Release hands their buffers to the pool.
+        lock (gate)
+        {
+            for (var i = head; i < packets.Count; i++)
+                packets[i].Release();
+            packets.Clear();
+            head = 0;
+        }
     }
 
     /// <summary>Drops consumed prefixes so the backing list cannot grow without bound.</summary>
