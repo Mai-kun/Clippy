@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=c_src/frame_pacing.h");
     println!("cargo:rerun-if-changed=c_src/pipewire_video.h");
     println!("cargo:rerun-if-changed=c_src/pipewire_video.c");
+    println!("cargo:rerun-if-changed=c_src/audio_mix.h");
     println!("cargo:rerun-if-changed=c_src/pipewire_audio.h");
     println!("cargo:rerun-if-changed=c_src/pipewire_audio.c");
     println!("cargo:rerun-if-changed=c_src/fdk_aac_encoder.h");
