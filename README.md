@@ -131,7 +131,7 @@ With HEVC a three-minute clip in excellent quality takes only **~60 MB** while k
 
 ## System tray menu
 
-Right-click the tray icon next to the clock:
+Double-click the tray icon next to the clock to open the clips folder (Windows); right-click it for the menu:
 
 | Menu item | What it does |
 |---|---|
