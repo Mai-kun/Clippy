@@ -1166,10 +1166,9 @@ public sealed partial class TrayIcon : IDisposable
             return;
         }
 
-        config.OutputFolder = picked;
-        config.Save();
+        var problem = config.Update(c => c.OutputFolder = picked);
         Console.WriteLine($"Settings: OutputFolder = {picked}");
-        ShowNotification("Clippy", $"Clips folder updated: {picked}");
+        ShowNotification("Clippy", problem ?? $"Clips folder updated: {picked}");
 
         var deleted = ClipsQuota.Enforce(picked, config.MaxClipsFolderSizeGB);
         if (deleted > 0)
