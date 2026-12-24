@@ -80,7 +80,10 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private uint startNode;
     private ClippyConfig startConfig = null!;
     private string? startLogDirectory;
-    private RingBuffer startRing = null!;
+    private LinuxVideoHistory history = null!;
+
+    /// <summary>What the running source delivers, as <see cref="LinuxVideoHistory"/> tells streams apart.</summary>
+    private string format = "";
 
     public LinuxVideoPipeline(Stopwatch stopwatch)
     {
@@ -152,13 +155,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     ///    pipeline, kept for machines without the nvcodec plugin.
     /// </summary>
     /// <returns>false when no pipeline could be started at all.</returns>
-    public bool Start(int pipeWireFd, uint nodeId, int width, int height, ClippyConfig config, string? logDirectory, RingBuffer ring)
+    public bool Start(int pipeWireFd, uint nodeId, int width, int height, ClippyConfig config, string? logDirectory, LinuxVideoHistory videoHistory)
     {
         startFd = pipeWireFd;
         startNode = nodeId;
         startConfig = config;
         startLogDirectory = logDirectory;
-        startRing = ring;
+        history = videoHistory;
         IsHevc = config.UseHevc;
         Width = width;
         Height = height;
@@ -178,7 +181,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// screen size comes from xrandr/xdpyinfo, the framerate cap and both encoder paths are the
     /// portal ones with the source element swapped -- pipewiresrc out, ximagesrc in.
     /// </summary>
-    public bool StartDirect(ClippyConfig config, string? logDirectory, RingBuffer ring)
+    public bool StartDirect(ClippyConfig config, string? logDirectory, LinuxVideoHistory videoHistory)
     {
         var (width, height) = ProbeScreenSize();
         Width = width;
@@ -188,7 +191,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         directCapture = true;
         startConfig = config;
         startLogDirectory = logDirectory;
-        startRing = ring;
+        history = videoHistory;
         Console.WriteLine($"Video: the portal is unavailable -- capturing display {DirectDisplay} directly at " +
             $"{width}x{height}. On a Wayland session this shows X11 surfaces only; the portal capture " +
             "resumes automatically once it is back.");
@@ -263,7 +266,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 : StartGstEncoder(pipeWireFd, startNode, nvencElement, config);
             if (gst is not null)
             {
-                StartDrain(gst.StandardOutput.BaseStream, startRing);
+                StartDrain(gst.StandardOutput.BaseStream, nvencElement);
                 // A pipeline that failed to negotiate (bad GPU state, rejected encoder) exits
                 // within a couple of seconds; a live one blocks on stdout. Same probe window the
                 // Windows StartWithFallback uses.
@@ -336,7 +339,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
         Console.WriteLine($"Video: encoding {Width}x{Height} [{encoderName}] at {config.VideoBitrateMbps} Mbit/s, " +
             $"GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
-        StartDrain(ffmpeg.StandardOutput.BaseStream, startRing);
+        StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         return true;
     }
 
@@ -402,6 +405,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             nativeSource = supervisor.NextSource();
             nativeParser = new AnnexBParser(IsHevc);
             nativeVideoCallback = OnNativeVideoPacket;
+            format = FormatName("native NVENC");
             var isHevc = config.UseHevc ? 1 : 0;
             var bitrateBps = config.VideoBitrateMbps * 1_000_000;
 
@@ -496,7 +500,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         var time = Math.Max(captureSeconds, nativeLastStamp + 0.001);
         nativeLastStamp = time;
 
-        startRing.Push(nal, time, isIdr);
+        history.Enter(format);
+        history.Ring.Push(nal, time, isIdr);
         Interlocked.Increment(ref accessUnits);
     }
 
@@ -757,7 +762,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
         Console.WriteLine($"Video: encoding {Width}x{Height} [{encoderName}] via x11grab at " +
             $"{config.VideoBitrateMbps} Mbit/s, GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
-        StartDrain(ffmpeg.StandardOutput.BaseStream, startRing);
+        StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         return true;
     }
 
@@ -868,8 +873,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// would be pure overhead. Every other NAL -- pictures and the SEIs that precede them -- is
     /// pushed and lets ExportClip's picture-NAL filter do its usual job.
     /// </summary>
-    private void StartDrain(Stream stdout, RingBuffer target)
+    private void StartDrain(Stream stdout, string encoderName)
     {
+        format = FormatName(encoderName);
         var parser = new AnnexBParser(IsHevc);
         var buffer = new byte[8 * 1024]; // small reads: 8 KB is ~10 ms of stream at 6 Mbit/s
         var source = supervisor.NextSource();
@@ -899,7 +905,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                         var time = Math.Max(captureSeconds, lastStamp + 0.001);
                         lastStamp = time;
 
-                        target.Push(nal, time, isIdr);
+                        history.Enter(format);
+                        history.Ring.Push(nal, time, isIdr);
                         Interlocked.Increment(ref accessUnits);
                     });
                 }
@@ -990,8 +997,12 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         return type is 7 or 8 or 32 or 33 or 34;
     }
 
+    private string FormatName(string encoderName) =>
+        $"{(IsHevc ? "HEVC" : "H.264")} {Width}x{Height} [{encoderName}]";
+
     private void StoreParameterSet(ReadOnlySpan<byte> nal)
     {
+        history.Enter(format);
         var type = IsHevc ? (nal[0] >> 1) & 0x3F : nal[0] & 0x1F;
         var copy = nal.ToArray();
         switch (type)

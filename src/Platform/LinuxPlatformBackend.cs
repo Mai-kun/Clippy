@@ -148,6 +148,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     private DiskSpooler? videoSpool;
     private DiskSpooler? audioSpool;
     private RingBuffer? videoRing;
+    private LinuxVideoHistory? videoHistory;
     private RingBuffer? audioRing;
     private LinuxHotkeyService? hotkeys;
     private Timer? durationTimer;
@@ -205,6 +206,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         audioSpool = new DiskSpooler("audio", LinuxVideoPipeline.RingSeconds - LinuxVideoPipeline.RamHeadSeconds);
         videoRing = new RingBuffer(LinuxVideoPipeline.RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
         audioRing = new RingBuffer(LinuxVideoPipeline.RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
+        videoHistory = new LinuxVideoHistory(videoRing, videoSpool);
 
         try
         {
@@ -314,16 +316,21 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         sessionWidth = session.Width;
         sessionHeight = session.Height;
 
-        video = new LinuxVideoPipeline(stopwatch);
-        if (!video.Start(session.PipeWireFd, session.NodeId, session.Width, session.Height, config, logsDirectory, videoRing!))
-        {
-            Console.WriteLine("Video: the capture pipeline could not be started.");
-            video.Dispose();
-            video = null;
-            return false;
-        }
+        return StartSessionVideo();
+    }
 
-        return true;
+    /// <summary>Starts the capture of the portal session that is already open.</summary>
+    private bool StartSessionVideo()
+    {
+        runningEncoding = CurrentEncoding;
+        video = new LinuxVideoPipeline(stopwatch);
+        if (video.Start(sessionFd!.Value, sessionId, sessionWidth, sessionHeight, config, logsDirectory, videoHistory!))
+            return true;
+
+        Console.WriteLine("Video: the capture pipeline could not be started.");
+        video.Dispose();
+        video = null;
+        return false;
     }
 
     /// <summary>
@@ -332,8 +339,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// </summary>
     private bool StartDirectVideo()
     {
+        runningEncoding = CurrentEncoding;
         video = new LinuxVideoPipeline(stopwatch);
-        if (!video.StartDirect(config, logsDirectory, videoRing!))
+        if (!video.StartDirect(config, logsDirectory, videoHistory!))
         {
             Console.WriteLine("Video: no screen capture is available at all; retrying the portal in the background.");
             video.Dispose();
@@ -472,7 +480,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// </summary>
     public string? ExportClip(double durationSeconds)
     {
-        if (video is null || videoRing is null || video.Sps is null || video.Pps is null)
+        if (video is not { Sps: not null, Pps: not null } || videoRing is null || videoHistory is null)
         {
             Console.WriteLine("Export: nothing to export yet (recorder not started or no SPS/PPS seen).");
             return null;
@@ -522,10 +530,25 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             Console.WriteLine($"Export: free-space check skipped ({ex.GetType().Name}: {ex.Message}).");
         }
 
-        var videoPackets = DiskSpooler.SliceHybrid(videoRing!, videoSpool, from, to);
+        // The packets and the pipeline whose parameter sets describe them are taken together: a codec
+        // switch in between would leave a clip whose header belongs to a different stream.
+        List<StoredPacket> videoPackets;
+        LinuxVideoPipeline pipeline;
+        byte[] sps, pps;
+        byte[]? vps;
+        lock (videoHistory.Gate)
+        {
+            if (video is not { Sps: { } currentSps, Pps: { } currentPps } current)
+            {
+                Console.WriteLine("Export: the capture is being restarted, nothing to export yet.");
+                return null;
+            }
+            (pipeline, sps, pps, vps) = (current, currentSps, currentPps, current.Vps);
+            videoPackets = DiskSpooler.SliceHybrid(videoRing!, videoSpool, from, to);
+        }
         var audioPackets = DiskSpooler.SliceHybrid(audioRing!, audioSpool, from, to);
 
-        var (captured, accessUnits) = video.TimingCounts;
+        var (captured, accessUnits) = pipeline.TimingCounts;
         Console.WriteLine($"Export: access units in {captured}, pushed {accessUnits} (1:1 on Linux by construction).");
 
         // An empty audio slice produces a VIDEO-ONLY mp4, not a refusal, exactly as on Windows.
@@ -557,11 +580,11 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
 
         var writer = new Mp4Writer();
-        writer.SetParameterSets(video.Sps, video.Pps, video.Vps);
-        writer.SetDimensions(video.Width, video.Height);
+        writer.SetParameterSets(sps, pps, vps);
+        writer.SetDimensions(pipeline.Width, pipeline.Height);
 
         // The encoder tells us which NAL classification applies: a VPS exists exactly when HEVC.
-        var hevc = video.Vps is not null;
+        var hevc = vps is not null;
 
         var videoTimes = new List<double>();
         foreach (var packet in videoPackets.Skip(start))
@@ -798,46 +821,49 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// <summary>
     /// Applies bitrate/codec/encoder changes by restarting the video pipeline in place: the old
     /// gst dies completely (Dispose waits for its exit, so the NVENC session and its VRAM are
-    /// released) before the new one starts, and the ring is reused -- the replay history and the
-    /// shared clock survive the switch, clips cut across it stay aligned. The encoder name is read
-    /// back from the config by the pipeline's own Start, so copying all three into the config
-    /// before restarting is what makes a live encoder switch possible at all.
+    /// released) before the new one starts. The ring and the shared clock are reused, so the replay
+    /// history survives a new bitrate; a new codec or encoder starts it over (LinuxVideoHistory).
+    /// The encoder name is read back from the config by the pipeline's own Start, so copying all
+    /// three into the config before restarting is what makes a live encoder switch possible at all.
     /// </summary>
     void LinuxTrayIcon.IHost.SetVideoEncoding(int bitrateMbps, string codec, string encoder)
     {
-        var newHevc = string.Equals(codec, "hevc", StringComparison.OrdinalIgnoreCase);
-        if (bitrateMbps == config.VideoBitrateMbps &&
-            newHevc == config.UseHevc &&
-            string.Equals(encoder, config.VideoEncoder, StringComparison.OrdinalIgnoreCase) &&
-            video is not null)
-            return; // nothing changed
-
         lock (videoRestartGate)
         {
             config.VideoBitrateMbps = bitrateMbps;
             config.VideoCodec = codec;
             config.VideoEncoder = encoder;
+
+            // Compared with what the running pipeline was started with. The tray has written the new
+            // values into the config by now, so comparing with that would always find no change.
+            if (video is not null && runningEncoding == CurrentEncoding)
+                return;
+
+            var direct = sessionFd is null && video is not null;
             video?.Dispose();
             video = null;
 
-            if (sessionFd is null)
+            if (!direct && sessionFd is null)
             {
-                Console.WriteLine("Video: settings saved; the pipeline restarts with the next recording.");
+                Console.WriteLine("Video: settings saved; they apply when the capture starts.");
                 return;
             }
 
-            video = new LinuxVideoPipeline(stopwatch);
-            if (!video.Start(sessionFd.Value, sessionId, sessionWidth, sessionHeight, config, logsDirectory, videoRing!))
+            if (direct ? !StartDirectVideo() : !StartSessionVideo())
             {
                 Console.WriteLine("Video: the restarted pipeline failed; recording continues without video.");
-                video.Dispose();
-                video = null;
                 return;
             }
             Console.WriteLine($"Video: restarted [{(config.UseHevc ? "HEVC" : "H.264")}] at {bitrateMbps} Mbit/s " +
                 $"[{config.VideoEncoder}].");
         }
     }
+
+    private (int BitrateMbps, bool Hevc, string Encoder) CurrentEncoding =>
+        (config.VideoBitrateMbps, config.UseHevc, config.VideoEncoder.ToLowerInvariant());
+
+    /// <summary>The settings the current pipeline was started with.</summary>
+    private (int BitrateMbps, bool Hevc, string Encoder) runningEncoding;
 
     private readonly object videoRestartGate = new();
     private int? sessionFd;
