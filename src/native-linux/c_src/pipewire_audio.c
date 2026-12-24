@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "pipewire_audio.h"
 #include "fdk_aac_encoder.h"
+#include "audio_mix.h"
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/audio/raw-utils.h>
@@ -36,6 +37,7 @@ typedef struct {
     pthread_mutex_t lock;
     int16_t accum[ACCUM_CAPACITY];
     size_t accum_count; // in int16 samples
+    MicFifo mic;
 
     int64_t next_timestamp_ns;
     int64_t last_packet_time_ns;
@@ -53,6 +55,10 @@ static void drain_accum_locked(PipeWireAudioState* s) {
     uint8_t adts_out[ADTS_BUF_SIZE];
 
     while (s->accum_count >= SAMPLES_PER_FRAME * CHANNELS) {
+        // Here and not when the microphone arrives: at a quantum of 1024 the system sound of the
+        // same moment has been encoded and is gone by then.
+        if (s->record_mic) mic_fifo_mix(&s->mic, s->accum);
+
         int adts_len = 0;
         int res = fdk_aac_encode_frame(s->aac_enc, s->accum, SAMPLES_PER_FRAME * CHANNELS,
                                       adts_out, sizeof(adts_out), &adts_len);
@@ -81,27 +87,19 @@ static void append_samples(PipeWireAudioState* s, const int16_t* pcm, size_t sam
         s->next_timestamp_ns = now_ns;
         s->last_packet_time_ns = now_ns;
     } else {
-        // Gap filling: if gap > 40ms, insert silence up to current time
-        int64_t gap_ns = now_ns - s->last_packet_time_ns;
-        if (gap_ns > 40000000LL) {
-            size_t missing_samples = (size_t)((gap_ns * SAMPLE_RATE) / 1000000000LL) * CHANNELS;
-            if (missing_samples > 0) {
-                // Limit gap filling to max 1.0s to avoid huge spikes
-                if (missing_samples > SAMPLE_RATE * CHANNELS) {
-                    missing_samples = SAMPLE_RATE * CHANNELS;
-                }
-                while (missing_samples > 0) {
-                    size_t chunk = missing_samples;
-                    if (chunk > ACCUM_CAPACITY - s->accum_count) {
-                        chunk = ACCUM_CAPACITY - s->accum_count;
-                    }
-                    if (chunk == 0) break;
-                    memset(s->accum + s->accum_count, 0, chunk * sizeof(int16_t));
-                    s->accum_count += chunk;
-                    drain_accum_locked(s);
-                    missing_samples -= chunk;
-                }
+        // Gap filling: insert silence for the time nothing was captured
+        size_t missing_samples = (size_t)audio_missing_frames(now_ns - s->last_packet_time_ns,
+                                                              (int64_t)(sample_count / CHANNELS)) * CHANNELS;
+        while (missing_samples > 0) {
+            size_t chunk = missing_samples;
+            if (chunk > ACCUM_CAPACITY - s->accum_count) {
+                chunk = ACCUM_CAPACITY - s->accum_count;
             }
+            if (chunk == 0) break;
+            memset(s->accum + s->accum_count, 0, chunk * sizeof(int16_t));
+            s->accum_count += chunk;
+            drain_accum_locked(s);
+            missing_samples -= chunk;
         }
         s->last_packet_time_ns = now_ns;
     }
@@ -149,17 +147,10 @@ static void on_mic_audio_process(void* data) {
     if (buf && buf->n_datas > 0 && buf->datas[0].data) {
         uint32_t size = buf->datas[0].chunk->size;
         int16_t* mic_pcm = (int16_t*)((uint8_t*)buf->datas[0].data + buf->datas[0].chunk->offset);
-        size_t mic_samples = size / sizeof(int16_t);
+        size_t mic_samples = size / (sizeof(int16_t) * CHANNELS) * CHANNELS; // whole stereo pairs
 
-        // Mix mic into the latest samples in accumulator
         pthread_mutex_lock(&s->lock);
-        size_t mix_count = mic_samples < s->accum_count ? mic_samples : s->accum_count;
-        for (size_t i = 0; i < mix_count; i++) {
-            int32_t mixed = (int32_t)s->accum[s->accum_count - mix_count + i] + (int32_t)mic_pcm[i];
-            if (mixed > 32767) mixed = 32767;
-            if (mixed < -32768) mixed = -32768;
-            s->accum[s->accum_count - mix_count + i] = (int16_t)mixed;
-        }
+        mic_fifo_push(&s->mic, mic_pcm, mic_samples);
         pthread_mutex_unlock(&s->lock);
     }
 
