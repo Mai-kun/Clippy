@@ -28,6 +28,8 @@ internal static class AudioPipelineSelfTest
         TimelineClock();
         EncoderGaps();
         EncoderOverflow();
+        LimiterLevels();
+        GainChanges();
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
@@ -259,6 +261,78 @@ internal static class AudioPipelineSelfTest
                           $"({(ring.NewestSeconds - clock) * 1000:F0} ms of look-ahead)");
     }
 
+    // ---- Levels -----------------------------------------------------------------------------------
+
+    private static float[] Sine(int frames, double amplitude, double hertz = 440, int channels = 2, int rate = Rate)
+    {
+        var samples = new float[frames * channels];
+        for (var i = 0; i < samples.Length; i++)
+            samples[i] = (float)(amplitude * Math.Sin(2 * Math.PI * hertz * (i / channels) / rate));
+        return samples;
+    }
+
+    private static void LimiterLevels()
+    {
+        // Up to full scale, and at it: not a bit may change.
+        var quiet = Sine(Rate, 1.0);
+        var processed = quiet.ToArray();
+        new AudioLimiter(Rate, 2).Process(processed);
+        Require(processed.AsSpan().SequenceEqual(quiet), "the limiter changed samples within full scale");
+
+        // 20 dB over, in packets of odd sizes: never above full scale, and no trace of where packets end.
+        var loud = Sine(Rate, 10.0);
+        var whole = loud.ToArray();
+        new AudioLimiter(Rate, 2).Process(whole);
+        Require(whole.All(s => Math.Abs(s) <= 1f), "a sample left the limiter above full scale");
+        Require(whole.Max() > 0.99f, "the limiter turned a loud signal down too far");
+        var pieces = loud.ToArray();
+        var limiter = new AudioLimiter(Rate, 2);
+        for (var start = 0; start < pieces.Length;)
+        {
+            var length = Math.Min(pieces.Length - start, 2 * (441 + (start % 97)));
+            limiter.Process(pieces.AsSpan(start, length));
+            start += length;
+        }
+        Require(pieces.AsSpan().SequenceEqual(whole), "splitting into packets changed the limited signal");
+
+        // Once the peak is over the gain comes back in small steps, all the way, and stays there.
+        limiter = new AudioLimiter(Rate, 1);
+        limiter.Process([2f]);
+        var tail = Enumerable.Repeat(0.4f, 5 * Rate).ToArray();
+        limiter.Process(tail);
+        Require(tail[0] < 0.21f, $"release began with a jump to {tail[0]}");
+        for (var i = 1; i < tail.Length; i++)
+            Require(tail[i] >= tail[i - 1] && tail[i] - tail[i - 1] < 0.001f, $"release steps from {tail[i - 1]} to {tail[i]}");
+        Require(tail[^1] == 0.4f, $"release ended at {tail[^1]} instead of 0.4");
+
+        Console.WriteLine("       limiter: bit-exact up to full scale, never above it, seamless across packets");
+    }
+
+    private static void GainChanges()
+    {
+        // A constant input shows the gain itself. The slider goes from -20 dB to 0 dB and back.
+        var ramp = new GainRamp();
+        var last = float.NaN;
+        foreach (var gain in new[] { 10f, 10f, 1f, 1f, 10f })
+        {
+            var packet = Enumerable.Repeat(0.1f, PacketFrames * 2).ToArray();
+            ramp.Apply(packet, 2, gain);
+            foreach (var sample in packet)
+            {
+                Require(float.IsNaN(last) || Math.Abs(sample - last) < 0.9f / PacketFrames * 1.01f, $"gain stepped from {last} to {sample}");
+                last = sample;
+            }
+            RequireNear(last, 0.1 * gain, 1e-6, "gain at the end of the packet");
+        }
+
+        var untouched = Sine(PacketFrames, 0.5);
+        var unity = untouched.ToArray();
+        new GainRamp().Apply(unity, 2, 1f);
+        Require(unity.AsSpan().SequenceEqual(untouched), "a gain of 1 changed the samples");
+
+        Console.WriteLine("       gain: slider changes are ramped, a gain of 1 is bit-exact");
+    }
+
     // ---- Device recovery ---------------------------------------------------------------------------
 
     private static readonly LoopbackTimings Fast = new(
@@ -279,6 +353,7 @@ internal static class AudioPipelineSelfTest
 
         public string DeviceId => deviceId;
         public PcmFormat Format => format;
+        public float? ReadGain() => 1f;
         public bool StartFails { get; init; }
         public bool Stopping => stop;
         public bool Disposed { get; private set; }

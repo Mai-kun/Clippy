@@ -59,17 +59,16 @@ internal sealed class AudioCapture : IDisposable
     private int packetsSeen;
     private bool disposed;
 
-    /// <summary>Set when the endpoint's volume is software-only; see WasapiLoopback.</summary>
-    private volatile AudioEndpointVolume? softwareVolume;
+    // Capture thread only, and rebuilt for each recorder.
+    private ILoopbackRecorder? currentSource;
+    private GainRamp volumeGain = new();
+    private AudioLimiter limiter = new(48000, 2);
 
     // Levels since the last export, for the per-export log line. ponytail: plain floats written on the
     // callback thread and read on export, a torn read only skews one diagnostic line.
     private float rawPeak;
     private float outPeak;
-    private float lastGainDb;
-
-    // ponytail: 40 dB cap so a near-zero slider does not turn the noise floor into a roar.
-    private const float MaxVolumeCompensationDb = 40f;
+    private float lastGain = 1f;
 
     /// <param name="targetDeviceIdOrName">
     /// The raw config/tray value: null, empty or "default" is the system default output; anything else
@@ -168,56 +167,26 @@ internal sealed class AudioCapture : IDisposable
     /// </summary>
     public void Start() => supervisor.Start();
 
-    /// <summary>
-    /// Divides the Windows slider back out of a software-volume endpoint's float samples, so the clip
-    /// records what the application played rather than what the user chose to hear. Read per packet
-    /// because the slider can move during a recording. Integer mix formats are left alone: shared-mode
-    /// loopback is float32 on every endpoint seen so far.
-    /// </summary>
-    private void UndoSoftwareVolume(Span<byte> samples)
+    /// <summary>Undoes the volume slider and keeps the result within full scale.</summary>
+    private void AdjustLevels(ILoopbackRecorder source, Span<byte> packet)
     {
         if (!OutputFormat.IsFloat)
             return;
-        var floats = MemoryMarshal.Cast<byte, float>(samples);
+
+        var samples = MemoryMarshal.Cast<byte, float>(packet);
+        rawPeak = Math.Max(rawPeak, Peak(samples));
+        lastGain = source.ReadGain() ?? lastGain;
+        volumeGain.Apply(samples, OutputFormat.Channels, lastGain);
+        limiter.Process(samples);
+        outPeak = Math.Max(outPeak, Peak(samples));
+    }
+
+    private static float Peak(ReadOnlySpan<float> samples)
+    {
         var peak = 0f;
-        foreach (var f in floats)
-            peak = Math.Max(peak, Math.Abs(f));
-        rawPeak = Math.Max(rawPeak, peak);
-        lastGainDb = 0f;
-
-        var volume = softwareVolume;
-        if (volume is null)
-        {
-            outPeak = Math.Max(outPeak, peak);
-            return;
-        }
-
-        float levelDb;
-        try
-        {
-            if (volume.Mute)
-            {
-                outPeak = Math.Max(outPeak, peak);
-                return;
-            }
-            levelDb = volume.MasterVolumeLevel;
-        }
-        catch (COMException)
-        {
-            return; // device going away; the reconnect path rebuilds everything
-        }
-
-        if (levelDb >= -0.01f)
-        {
-            outPeak = Math.Max(outPeak, peak);
-            return;
-        }
-
-        lastGainDb = Math.Min(-levelDb, MaxVolumeCompensationDb);
-        var gain = MathF.Pow(10f, lastGainDb / 20f);
-        for (var i = 0; i < floats.Length; i++)
-            floats[i] *= gain;
-        outPeak = Math.Max(outPeak, peak * gain);
+        foreach (var sample in samples)
+            peak = Math.Max(peak, Math.Abs(sample));
+        return peak;
     }
 
     /// <summary>One log line: buffers, raw and compensated peaks since the last call, then resets the peaks.</summary>
@@ -225,21 +194,29 @@ internal sealed class AudioCapture : IDisposable
     {
         static string Db(float v) => v > 0 ? $"{20 * Math.Log10(v):F1} dBFS" : "silence";
         var report = $"WASAPI buffers={bufferCount}, peak raw {Db(rawPeak)} -> recorded {Db(outPeak)}, " +
-            $"last gain +{lastGainDb:F1} dB, compensation {(softwareVolume is null ? "OFF" : "ON")}";
+            $"volume compensation +{20 * Math.Log10(lastGain):F1} dB, limiter {20 * Math.Log10(limiter.LowestGain):F1} dB";
         rawPeak = 0f;
         outPeak = 0f;
+        limiter.ResetLowestGain();
         return report;
     }
 
     // The span is only valid for this callback, and read-only: the volume is undone in a copy.
     private void OnDataAvailable(ILoopbackRecorder source, ReadOnlySpan<byte> buffer, long qpcPosition)
     {
-        softwareVolume = (source as WasapiLoopback)?.SoftwareVolume;
+        if (!ReferenceEquals(source, currentSource))
+        {
+            currentSource = source;
+            lastGain = 1f;
+            volumeGain = new GainRamp();
+            limiter = new AudioLimiter(SampleRate, OutputFormat.Channels);
+        }
+
         if (processBuffer.Length < buffer.Length)
             Array.Resize(ref processBuffer, Math.Max(processBuffer.Length * 2, buffer.Length));
         buffer.CopyTo(processBuffer);
         var span = processBuffer.AsSpan(0, buffer.Length);
-        UndoSoftwareVolume(span);
+        AdjustLevels(source, span);
         Interlocked.Increment(ref bufferCount);
         Interlocked.Add(ref totalBytes, span.Length);
         if (firstBufferHundredNanos == 0)
