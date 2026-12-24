@@ -16,16 +16,26 @@ namespace Clippy;
 internal sealed partial class ScreenCapture : IDisposable
 {
     private const int FrameSaveInterval = 30;
-    private const int FramePoolBufferCount = 2;
+
+    // Two to capture into, and one that HoldFrame keeps back for the keep-alive.
+    private const int FramePoolBufferCount = 3;
 
     private readonly object sync = new();
-    private readonly ID3D11Device d3d11Device;
-    private readonly ID3D11DeviceContext d3d11Context;
-    private readonly IDirect3DDevice direct3DDevice;
-    private readonly GraphicsCaptureItem item;
-    private readonly Direct3D11CaptureFramePool framePool;
-    private readonly GraphicsCaptureSession session;
+
+    // Not readonly: a driver reset replaces the device, and a lost display replaces the rest. The
+    // capture trio is null while there is nothing to capture.
+    private ID3D11Device d3d11Device;
+    private ID3D11DeviceContext d3d11Context;
+    private IDirect3DDevice direct3DDevice;
+    private GraphicsCaptureItem? item;
+    private Direct3D11CaptureFramePool? framePool;
+    private GraphicsCaptureSession? session;
     private readonly string outputDirectory;
+
+    /// <summary>True when the clips folder comes from the settings and so can change while recording.</summary>
+    private bool followsConfigFolder;
+
+    private string ClipsDirectory => followsConfigFolder ? config.ResolveOutputFolder() : outputDirectory;
 
     /// <summary>Debug artifacts live apart from the clips, and are rotated on startup.</summary>
     private readonly string logsDirectory;
@@ -87,9 +97,14 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         lock (exportGate)
         {
-            if (videoRing is null || audioRing is null || encoder?.Sps is null || encoder.Pps is null)
+            // One encoder for the whole export. A resolution change or a driver reset replaces the field
+            // while this runs, and a clip needs the parameter sets its own packets were encoded with.
+            var source = encoder;
+            var (width, height) = (videoWidth, videoHeight);
+            if (videoRing is null || audioRing is null || source?.Sps is null || source.Pps is null)
             {
                 Console.WriteLine("Export: nothing to export yet (recorder not started or no SPS/PPS seen).");
+                NotificationCenter.ClipNotSaved(captureLost ? "The screen capture is restarting" : "Recording has not started yet");
                 return null;
             }
 
@@ -109,15 +124,19 @@ internal sealed partial class ScreenCapture : IDisposable
                 Console.WriteLine($"Export: capture pipeline FROZEN -- the newest frame is " +
                     $"{staleFor:F1}s old (limit {MaxCaptureStalenessSeconds:F0}s). " +
                     "Refusing to export stale frames; the encoder or the capture source has stopped.");
+                NotificationCenter.ClipNotSaved(captureLost
+                    ? "The screen capture is restarting"
+                    : $"No new picture for {staleFor:F0} seconds");
                 return null;
             }
         }
 
         // FREE SPACE. A 3-minute clip is a few hundred MB, and a half-written mp4 is worse than
         // no clip, so check before building anything.
+        var clipsDirectory = ClipsDirectory;
         try
         {
-            var target = Path.GetFullPath(outputDirectory);
+            var target = Path.GetFullPath(clipsDirectory);
             var root = Path.GetPathRoot(target);
             if (root is not null)
             {
@@ -127,6 +146,7 @@ internal sealed partial class ScreenCapture : IDisposable
                     Console.WriteLine($"Export: not enough free space on {root} -- " +
                         $"{free / 1048576:F0} MB available, " +
                         $"{MinFreeSpaceBytes / 1048576:F0} MB required. Clip not written.");
+                    NotificationCenter.ClipNotSaved($"Only {free / 1048576:F0} MB free on {root}");
                     return null;
                 }
             }
@@ -143,8 +163,16 @@ internal sealed partial class ScreenCapture : IDisposable
         var videoPackets = DiskSpooler.SliceHybrid(videoRing, videoSpool, from, to);
         var audioPackets = DiskSpooler.SliceHybrid(audioRing, audioSpool, from, to);
 
+        if (!ReferenceEquals(source, encoder))
+        {
+            Console.WriteLine("Export: the video pipeline restarted during the export; its packets do not match.");
+            ReleaseExportMemory();
+            NotificationCenter.ClipNotSaved("The display changed, try again");
+            return null;
+        }
+
         // Raw ring data first, so a bad slice is visible here and not as an ffprobe error later.
-        var (captured, accessUnits) = encoder.TimingCounts;
+        var (captured, accessUnits) = source.TimingCounts;
 
         // A few frames still in flight is normal: the drain thread reads stdout in chunks and a
         // couple of access units are always behind when the export happens mid-recording. Only a
@@ -165,6 +193,7 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             Console.WriteLine("Export: video slice is empty, nothing to write.");
             ReleaseExportMemory();
+            NotificationCenter.ClipNotSaved("Nothing has been recorded yet");
             return null;
         }
 
@@ -195,12 +224,13 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             Console.WriteLine("Export: no keyframe in the requested window, refusing to write.");
             ReleaseExportMemory();
+            NotificationCenter.ClipNotSaved("Nothing has been recorded yet");
             return null;
         }
 
         var writer = new Mp4Writer();
-        writer.SetParameterSets(encoder.Sps, encoder.Pps, encoder.Vps);
-        writer.SetDimensions(videoWidth, videoHeight);
+        writer.SetParameterSets(source.Sps, source.Pps, source.Vps);
+        writer.SetDimensions(width, height);
 
         // ONE shared zero for both tracks, not a per-track origin. See TrackAligner for why, and for
         // why neither track is privileged: whichever starts later defines t=0 and the other is cut.
@@ -210,7 +240,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // non-picture, so it is buffered as "pending" and then glued onto the next P picture -- one
         // sample carrying two pictures, and every clip full of "Could not find ref with POC 0".
         // The encoder tells us which rule applies: it has a VPS exactly when it is producing HEVC.
-        var hevc = encoder.Vps is not null;
+        var hevc = source.Vps is not null;
 
         var videoTimes = new List<double>();
         foreach (var packet in videoPackets.Skip(start))
@@ -328,8 +358,19 @@ internal sealed partial class ScreenCapture : IDisposable
             writer.AddAudioSample(finalAudio[i], finalAudioTimes[i]);
         }
 
-        var path = ClipPath(outputDirectory, DateTime.Now);
-        writer.BuildToFile(path);
+        // The folder can be deleted, or changed in the tray, while the recorder runs.
+        Directory.CreateDirectory(clipsDirectory);
+        var path = ClipPath(clipsDirectory, DateTime.Now);
+        try
+        {
+            writer.BuildToFile(path);
+        }
+        catch
+        {
+            // Without its moov, which is written last, no player opens the file.
+            TryDelete(path);
+            throw;
+        }
         Console.WriteLine($"Export: wrote {path} ({writer.SampleCount} samples)");
 
         // Reported NOW, while the slice is still in scope: after this line the packets are gone and
@@ -361,7 +402,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // After the file exists, not before: a quota check that ran first could delete the clip this
         // export is about to write, if the folder were already at the limit and this clip's name
         // happened to sort oldest.
-        ClipsQuota.Enforce(outputDirectory, config.MaxClipsFolderSizeGB);
+        ClipsQuota.Enforce(clipsDirectory, config.MaxClipsFolderSizeGB);
 
         return path;
     }
@@ -445,8 +486,8 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     /// <summary>
-    /// Runs an export from a thread-pool callback, where an escaping exception would kill the
-    /// process without a message.
+    /// Runs an export from a timer or the hotkey thread, where an escaping exception would kill the
+    /// process, or be logged where the player who pressed the key never looks.
     /// </summary>
     private void GuardedExport(double seconds)
     {
@@ -457,11 +498,25 @@ internal sealed partial class ScreenCapture : IDisposable
         catch (Exception ex)
         {
             Console.WriteLine($"Export failed: {ex.GetType().Name}: {ex.Message}");
+            CrashLog.Write($"EXPORT: {ex}");
+            NotificationCenter.ClipNotSaved(ex.Message);
 
             // A throw can happen with a whole clip's worth of slices still referenced by the frames
             // that are unwinding right now. Without this the recorder keeps those buffers until the
             // next export, so a failed F9 is exactly when the memory spike is least welcome.
             ReleaseExportMemory();
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Export: could not delete the unfinished {path} ({ex.Message}).");
         }
     }
 
@@ -480,7 +535,7 @@ internal sealed partial class ScreenCapture : IDisposable
     // produced by slicing them. The only thing the two share is the capture clock on each packet.
     // Since the hybrid-storage stage the rings are only the RAM HEAD: they hold the freshest
     // RamHeadSeconds, and everything they trim is handed to the DiskSpooler instead of being lost,
-    // so the exportable history still spans RingSeconds in total (RAM + disk).
+    // so the exportable history still spans ReplayHistorySeconds in total (RAM + disk).
     private RingBuffer? videoRing;
     private RingBuffer? audioRing;
 
@@ -496,10 +551,6 @@ internal sealed partial class ScreenCapture : IDisposable
     // difference between the two settings. The old 190 s ring was what cost 250+ MB; this is a trim,
     // not a redesign.
     private const double RamHeadSeconds = 32;
-
-    // Total replay depth (RAM head + disk tail), longer than any clip we export, so an export never
-    // hits the end of history.
-    private const double RingSeconds = 190;
 
     // Phase 7 safety limits. A capture that has not produced a frame for this long is broken, and
     // exporting its ring would hand the user a plausible-looking but stale clip.
@@ -658,7 +709,18 @@ internal sealed partial class ScreenCapture : IDisposable
 
         d3d11Device = CreateD3D11Device(out d3d11Context);
         direct3DDevice = CaptureInterop.CreateDirect3DDevice(d3d11Device);
-        item = CaptureInterop.CreateItemForPrimaryMonitor();
+        OpenCapture(CaptureInterop.CreateItemForPrimaryMonitor());
+
+        // Seeded from the monitor so the very first frame is not mistaken for a resolution change
+        // and does not trigger a pointless encoder restart before recording has begun.
+        videoWidth = item!.Size.Width;
+        videoHeight = item.Size.Height;
+    }
+
+    /// <summary>Builds the frame pool and the session for a monitor. The caller starts the session.</summary>
+    private void OpenCapture(GraphicsCaptureItem target)
+    {
+        item = target;
         framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
             direct3DDevice,
             DirectXPixelFormat.B8G8R8A8UIntNormalized,
@@ -691,13 +753,23 @@ internal sealed partial class ScreenCapture : IDisposable
                     $"({ex.GetType().Name}: {ex.Message}). A highlighted edge will show around the screen.");
         }
 
-        // Seeded from the monitor so the very first frame is not mistaken for a resolution change
-        // and does not trigger a pointless encoder restart before recording has begun.
-        videoWidth = item.Size.Width;
-        videoHeight = item.Size.Height;
-
         framePool.FrameArrived += OnFrameArrived;
         item.Closed += OnItemClosed;
+    }
+
+    private void CloseCapture()
+    {
+        heldFrame?.Dispose();
+        heldFrame = null;
+        if (item is not null)
+            item.Closed -= OnItemClosed;
+        if (framePool is not null)
+            framePool.FrameArrived -= OnFrameArrived;
+        session?.Dispose();
+        framePool?.Dispose();
+        session = null;
+        framePool = null;
+        item = null;
     }
 
     public static int Run(TimeSpan? duration)
@@ -726,11 +798,12 @@ internal sealed partial class ScreenCapture : IDisposable
             hotkeysEnabled = hotkeys,
             exportAtSeconds = exportAt,
             exportDurationSeconds = exportDuration,
+            followsConfigFolder = tray && duration is null,
         };
 
         // The tray owns the process lifetime: "Exit" has to run the same teardown as Ctrl+C, or
         // stopping from the menu would leave the ffmpeg pipes and the ring buffer unwritten.
-        using var trayIcon = tray ? new TrayIcon(capture.Config, Path.GetDirectoryName(videoPath)!, capture.RequestStop) : null;
+        using var trayIcon = tray ? new TrayIcon(capture.Config, () => capture.ClipsDirectory, capture.RequestStop) : null;
         trayIcon?.Start();
 
         // The shared notification pipeline takes over the "where does a payload land" question:
@@ -779,7 +852,7 @@ internal sealed partial class ScreenCapture : IDisposable
         if (videoPath is not null)
         {
             Console.WriteLine($"Recording [{videoEncoder}] into a hybrid ring: {RamHeadSeconds:F0}s RAM head + " +
-                              $"disk spool up to {RingSeconds:F0}s total.");
+                              $"disk spool up to {DiskSpooler.ReplayHistorySeconds(config):F0}s total.");
             Console.WriteLine("Nothing is written until an export happens (F8 saves 30 s, F9 saves 3 min).");
         }
 
@@ -804,8 +877,8 @@ internal sealed partial class ScreenCapture : IDisposable
             // packet time, which already sits RamHeadSeconds behind the wall clock (the RAM head
             // holds everything newer). 145 s of disk + 45 s of RAM = the same 190 s total replay
             // depth the old all-RAM ring had, give or take one 45 s segment of granularity.
-            videoSpool = new DiskSpooler("video", RingSeconds - RamHeadSeconds);
-            audioSpool = new DiskSpooler("audio", RingSeconds - RamHeadSeconds);
+            videoSpool = new DiskSpooler("video", () => DiskSpooler.ReplayHistorySeconds(config) - RamHeadSeconds);
+            audioSpool = new DiskSpooler("audio", () => DiskSpooler.ReplayHistorySeconds(config) - RamHeadSeconds);
             videoRing = new RingBuffer(RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
             audioRing = new RingBuffer(RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
 
@@ -820,11 +893,12 @@ internal sealed partial class ScreenCapture : IDisposable
             encoder.StartDrain(videoRing);
 
             Console.WriteLine($"Encoding {videoWidth}x{videoHeight} into ring, " +
-                (withAudio ? "with audio" : "no audio") + $" (RAM {RamHeadSeconds:F0}s, disk to {RingSeconds:F0}s), " +
+                (withAudio ? "with audio" : "no audio") + $" (RAM {RamHeadSeconds:F0}s, disk to {DiskSpooler.ReplayHistorySeconds(config):F0}s), " +
                 $"codec {(config.UseHevc ? "HEVC" : "H.264")}");
         }
 
-            session.StartCapture();
+            session!.StartCapture();
+            using var healthTimer = new Timer(_ => CheckCaptureHealth(), null, HealthCheckInterval, HealthCheckInterval);
             using var timer = duration is { } timeout
                 ? new Timer(_ => Stop($"capture duration {timeout.TotalSeconds:F0}s elapsed"), null, timeout, Timeout.InfiniteTimeSpan)
                 : null;
@@ -844,7 +918,7 @@ internal sealed partial class ScreenCapture : IDisposable
             HotkeyService? hotkeys = null;
             if (hotkeysEnabled)
             {
-                hotkeys = new HotkeyService(seconds => ExportClip(seconds), config);
+                hotkeys = new HotkeyService(GuardedExport, config);
                 hotkeys.Start();
                 Console.WriteLine($"Hotkeys: {config.ShortClipHotkey} saves {config.ShortClipSeconds:F0} s, " +
                                     $"{config.LongClipHotkey} saves {config.LongClipSeconds:F0} s.");
@@ -893,7 +967,8 @@ internal sealed partial class ScreenCapture : IDisposable
             {
                 // Stop the callback first: once the session is disposed no new frame can be delivered,
                 // so taking the lock afterwards is bounded instead of racing an in-flight Write.
-                framePool.FrameArrived -= OnFrameArrived;
+                if (framePool is { } pool)
+                    pool.FrameArrived -= OnFrameArrived;
 
                 // Tear down INSIDE the same lock OnFrameArrived uses. Doing it outside let Dispose race a
                 // concurrent Write -- closing stdin while another thread writes to it -- which is exactly
@@ -1059,25 +1134,31 @@ internal sealed partial class ScreenCapture : IDisposable
             if (disposed)
                 return;
 
-            using var frame = sender.TryGetNextFrame();
+            var frame = sender.TryGetNextFrame();
             if (frame is null)
                 return;
 
+            // From here on the frame belongs to heldFrame, on every way out of this method. That covers
+            // the ones the limiter skips: the last of a burst is what stays on the screen.
+            HoldFrame(frame);
+
             if (frame.ContentSize.Width != videoWidth || frame.ContentSize.Height != videoHeight)
             {
+                var size = frame.ContentSize;
+                HoldFrame(null);
                 sender.Recreate(
                     direct3DDevice,
                     DirectXPixelFormat.B8G8R8A8UIntNormalized,
                     FramePoolBufferCount,
-                    frame.ContentSize);
+                    size);
 
                 // An avc1 track has one resolution for its whole life, so frames of two different
                 // sizes can never share one MP4. The old ring is dropped rather than trimmed, and
                 // the encoder is restarted with the new -video_size, or ffmpeg would keep writing
                 // the old geometry and every frame after this one would be mis-scaled.
-                RestartVideoPipeline(frame.ContentSize.Width, frame.ContentSize.Height);
-                Console.WriteLine($"[wgc] Resolution changed to {frame.ContentSize.Width}x" +
-                    $"{frame.ContentSize.Height}. Video ring reset, encoder restarted.");
+                RestartVideoPipeline(size.Width, size.Height);
+                Console.WriteLine($"[wgc] Resolution changed to {size.Width}x" +
+                    $"{size.Height}. Video ring reset, encoder restarted.");
                 return;
             }
 
@@ -1085,9 +1166,7 @@ internal sealed partial class ScreenCapture : IDisposable
             LogFrameTiming();
 
             // Frame limiter: nothing closer than MinFrameIntervalMs (16.0 ms ~ 60 fps) to the last
-            // admitted frame goes any further -- no GPU copy, no encode. The
-            // `using var frame` above disposes the frame on this return, so the pool slot is
-            // released exactly as it would be on any other early exit.
+            // admitted frame goes any further -- no GPU copy, no encode.
             if (videoPath is not null)
             {
                 var now = stopwatch.Elapsed;
@@ -1125,17 +1204,9 @@ internal sealed partial class ScreenCapture : IDisposable
                 // does not hold here: this class creates one D3D11 device and hands the very same one
                 // to both the capture and the encoder, so a frame-pool texture is already on the
                 // encoder's device and no copy between devices is involved. The direct NVENC path
-                // therefore hands the texture to the encoder as it is, further down. Every other
+                // therefore hands the texture to the encoder as it is, in EncodeFrame. Every other
                 // encoder still gets BGRA, because the ffmpeg and media-foundation encoders take CPU
                 // pixels and that has not changed.
-                byte[]? pixels = null;
-                if (encoder is not NvencDirectVideoEncoder)
-                {
-                    using var videoTexture = CaptureInterop.GetTexture(frame.Surface);
-                    pixels = CopyTextureToCpu(videoTexture, out var w, out var h);
-                    videoWidth = w;
-                    videoHeight = h;
-                }
                 if (!audioInitialised)
                 {
                     // The video encoder is already running: it was built before StartCapture, which is
@@ -1195,20 +1266,7 @@ internal sealed partial class ScreenCapture : IDisposable
                     return;
 
                 var frameQpcSeconds = frame.SystemRelativeTime.Ticks / (double)System.Diagnostics.Stopwatch.Frequency;
-                encoder.EnqueueCaptureTime(frameQpcSeconds - masterZeroSeconds);
-
-                if (encoder is NvencDirectVideoEncoder directNvenc)
-                {
-                    // The texture is opened here and released immediately after, because the encoder
-                    // reads it where it lives and the frame pool recycles the surface as soon as this
-                    // frame is disposed. No staging copy is made anywhere on this path.
-                    using var directTexture = CaptureInterop.GetTexture(frame.Surface);
-                    directNvenc.PushTexture(directTexture);
-                }
-                else if (pixels is not null)
-                {
-                    encoder.Write(pixels, frame.SystemRelativeTime.TotalMilliseconds);
-                }
+                EncodeFrame(encoder, frame, frameQpcSeconds - masterZeroSeconds, frame.SystemRelativeTime.TotalMilliseconds);
 
                 // The first write is what lets ffmpeg finish probing and open its input; only then is
                 // it meaningful to wait for readiness. Both processes are confirmed up before any
@@ -1239,8 +1297,8 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     /// <summary>
-    /// The capture item died. WGC raises this when the display configuration changes or a session
-    /// is locked, and it says nothing about whether recording should end.
+    /// The capture item died. WGC raises this when the captured display goes away, and it says nothing
+    /// about whether recording should end. CheckCaptureHealth opens a new one.
     ///
     /// It used to call Stop, which unwound Capture, exported, and exited the process. For a tray
     /// recorder whose whole job is to sit in the background, an unrelated monitor hiccup silently
@@ -1249,11 +1307,196 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     private void OnItemClosed(GraphicsCaptureItem _, object __)
     {
-        Console.WriteLine("[wgc] the capture item was closed (display reconfigured, or the session " +
-            "was locked). Frames have stopped arriving. Recording state is kept; " +
-            "quit from the tray to finish.");
-        if (!stopped.IsSet)
-            stopped.Set();
+        Console.WriteLine("[wgc] the capture item was closed (display reconfigured or unplugged). " +
+            "Recording state is kept; capture restarts as soon as there is a display.");
+        captureLost = true;
+    }
+
+    private static readonly TimeSpan HealthCheckInterval = TimeSpan.FromSeconds(0.5);
+
+    /// <summary>
+    /// How long the screen may stay still before its last picture is encoded again. Just under a
+    /// second, so that every second health check does it.
+    /// </summary>
+    private const double KeepAliveSeconds = 0.9;
+
+    /// <summary>One bad picture is noise; a second of them in a row is a dead encoder session.</summary>
+    private const int MaxEncodeFailures = 60;
+
+    private const double MaxRecoveryDelaySeconds = 10;
+
+    /// <summary>
+    /// How often recovery insists on the direct encoder before it takes the ffmpeg fallback. A driver
+    /// that is still installing itself refuses NVENC for a while, and the fallback would then last
+    /// until the next restart.
+    /// </summary>
+    private const int DirectEncoderAttempts = 6;
+
+    /// <summary>Set by WGC's own thread without the lock, hence volatile.</summary>
+    private volatile bool captureLost;
+    private bool deviceLost;
+    private int encodeFailures;
+    private int recoveryAttempts;
+    private double nextRecoverySeconds;
+    private int healthCheckRunning;
+
+    /// <summary>The newest picture of the screen, kept so that a still one can be encoded again.</summary>
+    private Direct3D11CaptureFrame? heldFrame;
+    private double lastEncodeSeconds;
+    private double lastCaptureSeconds = double.NegativeInfinity;
+
+    private void HoldFrame(Direct3D11CaptureFrame? frame)
+    {
+        heldFrame?.Dispose();
+        heldFrame = frame;
+    }
+
+    /// <summary>Gives one picture to the encoder, in the form that encoder takes. The caller holds sync.</summary>
+    private void EncodeFrame(IVideoEncoder target, Direct3D11CaptureFrame frame, double captureSeconds, double systemTimeMs)
+    {
+        // The compositor stamps a frame before it is delivered, so one that was on its way while the
+        // keep-alive ran is older than the keep-alive. Sample times in a clip may only go forward.
+        captureSeconds = Math.Max(captureSeconds, lastCaptureSeconds + 0.001);
+        lastCaptureSeconds = captureSeconds;
+        lastEncodeSeconds = stopwatch.Elapsed.TotalSeconds;
+
+        // The texture is opened here and released immediately after: the encoder reads it where it
+        // lives, and heldFrame is what keeps the surface from being recycled.
+        using var texture = CaptureInterop.GetTexture(frame.Surface);
+        if (target is NvencDirectVideoEncoder direct)
+        {
+            target.EnqueueCaptureTime(captureSeconds);
+            encodeFailures = direct.PushTexture(texture) ? 0 : encodeFailures + 1;
+            return;
+        }
+
+        var pixels = CopyTextureToCpu(texture, out var width, out var height);
+        videoWidth = width;
+        videoHeight = height;
+        target.EnqueueCaptureTime(captureSeconds);
+        target.Write(pixels, systemTimeMs);
+    }
+
+    /// <summary>
+    /// Twice a second: encodes the held picture again when the screen is still, and rebuilds what a
+    /// lost display or a driver reset took away.
+    /// </summary>
+    /// <remarks>
+    /// Windows.Graphics.Capture delivers nothing while nothing changes on the screen. Without the
+    /// repeated picture a still screen looks exactly like a dead pipeline, and a hotkey pressed on one
+    /// was refused as FROZEN.
+    /// </remarks>
+    private void CheckCaptureHealth()
+    {
+        if (Interlocked.Exchange(ref healthCheckRunning, 1) != 0)
+            return; // the previous check is still waiting for a display
+
+        try
+        {
+            lock (sync)
+            {
+                if (disposed || stopped.IsSet)
+                    return;
+
+                if (!deviceLost && (encodeFailures >= MaxEncodeFailures || d3d11Device.DeviceRemovedReason.Failure))
+                {
+                    UpdateService.LogDiagnostic("Capture: the graphics device or the encoder session is lost " +
+                        $"(reason 0x{d3d11Device.DeviceRemovedReason.Code:X8}, {encodeFailures} failed pictures in a row); rebuilding.");
+                    deviceLost = true;
+                    captureLost = true;
+                }
+
+                if (!captureLost)
+                {
+                    KeepAlive();
+                    return;
+                }
+
+                if (stopwatch.Elapsed.TotalSeconds < nextRecoverySeconds)
+                    return;
+                CloseCapture();
+            }
+
+            // Outside the lock: this sleeps between its own tries while the display settles.
+            var target = CaptureInterop.CreateItemForPrimaryMonitor();
+            lock (sync)
+            {
+                if (disposed || stopped.IsSet)
+                    return;
+                RestoreCapture(target);
+            }
+        }
+        catch (Exception ex)
+        {
+            recoveryAttempts++;
+            var delay = Math.Min(MaxRecoveryDelaySeconds, Math.Pow(2, recoveryAttempts - 1));
+            nextRecoverySeconds = stopwatch.Elapsed.TotalSeconds + delay;
+
+            // A laptop can sit without a display for days; one line says it as well as thousands.
+            if (recoveryAttempts == 1)
+                UpdateService.LogDiagnostic($"Capture: not running ({ex.GetType().Name}: {ex.Message}); trying again until it is.");
+            Console.WriteLine($"[wgc] recovery attempt {recoveryAttempts} failed ({ex.Message}); next in {delay:F0} s.");
+        }
+        finally
+        {
+            Volatile.Write(ref healthCheckRunning, 0);
+        }
+    }
+
+    private void KeepAlive()
+    {
+        if (encoder is not { } target || heldFrame is not { } frame || !firstFrameEncoded)
+            return;
+        if (stopwatch.Elapsed.TotalSeconds - lastEncodeSeconds < KeepAliveSeconds)
+            return;
+
+        // The same rule as in the frame callback: a recorder whose ffmpeg is gone stops and says so.
+        if (target is FfmpegVideoEncoder { Failed: true })
+        {
+            Stop("the video encoder stopped");
+            return;
+        }
+
+        var now = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+        EncodeFrame(target, frame, now - masterZeroSeconds, now * 1000);
+    }
+
+    /// <summary>
+    /// Points the recorder at a fresh capture item, on a fresh device when the old one is gone. The
+    /// caller holds sync. The audio keeps running and keeps its history through all of this.
+    /// </summary>
+    private void RestoreCapture(GraphicsCaptureItem target)
+    {
+        if (deviceLost)
+        {
+            var newDevice = CreateD3D11Device(out var newContext);
+            var (oldDevice, oldContext, oldDirect3D) = (d3d11Device, d3d11Context, direct3DDevice);
+            d3d11Device = newDevice;
+            d3d11Context = newContext;
+            direct3DDevice = CaptureInterop.CreateDirect3DDevice(newDevice);
+            oldDirect3D.Dispose();
+            oldContext.Dispose();
+            oldDevice.Dispose();
+
+            if (encoder is NvencDirectVideoEncoder && recoveryAttempts < DirectEncoderAttempts)
+            {
+                using var probe = TryCreateNvencDirect(target.Size.Width, target.Size.Height);
+                if (probe is null)
+                    throw new InvalidOperationException("NVENC is not available yet");
+            }
+
+            // Drops the history with it: the packets belong to the parameter sets of the old session.
+            RestartVideoPipeline(target.Size.Width, target.Size.Height);
+        }
+
+        OpenCapture(target);
+        session!.StartCapture();
+        captureLost = false;
+        deviceLost = false;
+        encodeFailures = 0;
+        recoveryAttempts = 0;
+        nextRecoverySeconds = 0;
+        UpdateService.LogDiagnostic($"Capture: running again at {target.Size.Width}x{target.Size.Height}.");
     }
 
     private void LogFrameTiming()
@@ -1303,10 +1546,9 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     private void RestartVideoPipeline(int newWidth, int newHeight)
     {
-        var hadEncoder = encoder is not null;
         var ring = videoRing;
 
-        if (hadEncoder && ring is not null)
+        if (ring is not null)
         {
             // The old encoder is stopped and its process reaped BEFORE the ring is cleared: the
             // drain thread reads from that ring, so clearing it under a live reader would race.
@@ -1323,7 +1565,9 @@ internal sealed partial class ScreenCapture : IDisposable
         videoWidth = newWidth;
         videoHeight = newHeight;
 
-        if (!hadEncoder || videoPath is null || ring is null)
+        // No check for a previous encoder: when the last restart threw there is none, and giving up
+        // here would leave the recorder running without video for good.
+        if (videoPath is null || ring is null)
             return;
 
         encoder = StartVideoEncoder(
@@ -1469,12 +1713,9 @@ internal sealed partial class ScreenCapture : IDisposable
                 return;
 
             disposed = true;
-            item.Closed -= OnItemClosed;
-            framePool.FrameArrived -= OnFrameArrived;
             encoder?.Dispose();
             encoder = null;
-            session.Dispose();
-            framePool.Dispose();
+            CloseCapture();
             direct3DDevice.Dispose();
             d3d11Context.Dispose();
             d3d11Device.Dispose();

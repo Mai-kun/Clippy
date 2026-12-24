@@ -100,7 +100,7 @@ Clips are saved **strictly** on hotkey press. On exit (Exit in the tray menu) Cl
 
 ### Memory architecture and bitrate
 
-Clippy continuously holds the last 190 seconds of history in a two-tier store:
+Clippy continuously holds the last 190 seconds of history (310 when the long clip is set to 5 minutes) in a two-tier store:
 1. **RAM head (Tier 1):** only the last 32 seconds of already-encoded video stream live in memory.
 2. **Disk cache (Tier 2):** frames older than 32 seconds spill into temporary segments under `%TEMP%\Clippy\spool`. The folder is wiped on exit.
 
