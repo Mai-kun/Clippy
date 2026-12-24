@@ -91,7 +91,7 @@ public sealed class HotkeyService : IDisposable
         Console.WriteLine("Hotkeys: " + string.Join(", ", bindings.Select(b => $"{KeyName(b.Key)} = {b.Value:F0}s")));
     }
 
-    private static string KeyName(int vk) => $"F{vk - 0x70 + 1}";
+    private static string KeyName(int vk) => vk is >= 0x60 and <= 0x69 ? $"NumPad{vk - 0x60}" : $"F{vk - 0x70 + 1}";
 
     /// <summary>
     /// Re-reads the hotkey bindings from the config and swaps them in.
@@ -112,12 +112,9 @@ public sealed class HotkeyService : IDisposable
         var map = new Dictionary<int, double>();
         if (ClippyConfig.TryParseHotkey(config.ShortClipHotkey, out var shortVk))
             map[shortVk] = config.ShortClipSeconds;
-        if (ClippyConfig.TryParseHotkey(config.LongClipHotkey, out var longVk))
-            map[longVk] = config.LongClipSeconds;
 
-        // A single key mapped to two lengths would be ambiguous, and the later mapping would simply
-        // win, so the second one is dropped with a warning rather than silently shadowing the first.
-        if (map.Count == 1 && config.ShortClipHotkey == config.LongClipHotkey)
+        // One key cannot mean two lengths, so the second binding is dropped with a warning.
+        if (ClippyConfig.TryParseHotkey(config.LongClipHotkey, out var longVk) && !map.TryAdd(longVk, config.LongClipSeconds))
         {
             Console.WriteLine($"Hotkeys: {config.ShortClipHotkey} is bound to both clip lengths; " +
                 "only the short clip will be saved.");

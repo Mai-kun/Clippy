@@ -37,6 +37,7 @@ internal static class SmokeTest
         failures += Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeyRepeat);
         failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
         failures += Check("Update: a stalled download fails, a slow one does not", DownloadStall);
+        failures += Check("Update: a check that failed does not claim to be up to date", UpdateCheckFailure);
         failures += Check("Config: a tray change leaves the rest of the file alone", ConfigTrayChange);
         failures += Check("Config: a broken file is kept and reported", ConfigBrokenFile);
 
@@ -393,6 +394,16 @@ private static void FolderPickerApartment()
         ExpectSaved(7, "clips from the other key while one is held");
         lock (saved)
             Expect((int)saved[^1], 180, "length of the long clip");
+        Press(up, f9);
+
+        // The same key for both lengths, spelled differently: the short clip is the documented winner.
+        config.ShortClipHotkey = "f9";
+        hotkeys.Rebind(config);
+        now += 33;
+        Press(down, f9);
+        ExpectSaved(8, "clips from a key bound to both lengths");
+        lock (saved)
+            Expect((int)saved[^1], 30, "length of the clip from a key bound to both");
 
         Console.WriteLine("       a held key, Alt+key, a lost key-up and a rebind: one clip per press");
     }
@@ -432,6 +443,28 @@ private static void FolderPickerApartment()
         if (!begun.WaitOne(5000))
             throw new InvalidOperationException("the export was lost although the update did not happen");
         finish.Set();
+    }
+
+    /// <summary>A refused connection and an error answer; neither is news about the version.</summary>
+    private static void UpdateCheckFailure()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var url = $"http://127.0.0.1:{((System.Net.IPEndPoint)listener.LocalEndpoint).Port}/";
+
+        var check = UpdateService.CheckForUpdateAsync(url, CancellationToken.None);
+        using (var client = listener.AcceptTcpClient())
+        {
+            var stream = client.GetStream();
+            _ = stream.Read(new byte[4096]);
+            stream.Write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8);
+        }
+        if (check.GetAwaiter().GetResult() is not { Available: false, Problem: "GitHub answered 403" })
+            throw new InvalidOperationException("an error answer was not reported as a problem");
+
+        listener.Stop();
+        if (UpdateService.CheckForUpdateAsync(url, CancellationToken.None).GetAwaiter().GetResult() is not { Available: false, Problem: not null })
+            throw new InvalidOperationException("a refused connection was not reported as a problem");
     }
 
     /// <summary>
