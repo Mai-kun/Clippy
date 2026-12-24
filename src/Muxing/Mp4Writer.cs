@@ -78,6 +78,9 @@ internal sealed class Mp4Writer
         Store(audioSamples, audioTimes, adtsFrame[7..].ToArray(), captureSeconds);
     }
 
+    /// <summary>Sample rate an ADTS frame declares in its header.</summary>
+    internal static int AdtsSampleRate(ReadOnlySpan<byte> adtsFrame) => SampleRateForIndex((adtsFrame[2] >> 2) & 0x0F);
+
     /// <summary>5 bits audio object type, 4 bits sampling frequency index, 4 bits channel config.</summary>
     private static byte[] AudioSpecificConfig(int objectType, int frequencyIndex, int channelConfig) =>
     [

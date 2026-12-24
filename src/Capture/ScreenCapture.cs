@@ -334,7 +334,7 @@ internal sealed partial class ScreenCapture : IDisposable
             var silentFrame = new byte[headerLength + silentPayload.Length];
             finalAudio[0].AsSpan(0, headerLength).CopyTo(silentFrame);
             silentPayload.CopyTo(silentFrame, headerLength);
-            var secondsPerFrame = 1024.0 / 48000.0;
+            var secondsPerFrame = 1024.0 / Mp4Writer.AdtsSampleRate(finalAudio[0]);
             var frames = (int)Math.Ceiling(leadIn / secondsPerFrame);
             UpdateService.LogDiagnostic($"Export: padded audio head with {frames} valid silent AAC frames " +
                 $"({leadIn * 1000:F0} ms, payload {Convert.ToHexString(silentPayload)}).");

@@ -77,7 +77,6 @@
     <Compile Remove="Capture\ScreenCapture.cs" />
     <Compile Remove="Capture\AudioCapture.cs" />
     <Compile Remove="Encoders\MfAudioEncoder.cs" />
-    <Compile Remove="Encoders\MfVideoEncoder.cs" />
     <Compile Remove="Encoders\NvencDirectVideoEncoder.cs" />
     <Compile Remove="Encoders\NvencNative.cs" />
     <Compile Remove="UI\TrayIcon.cs" />
