@@ -72,6 +72,10 @@ internal static class UpdateService
     /// </summary>
     private static readonly TimeSpan DownloadStall = TimeSpan.FromSeconds(60);
 
+    private static int applying;
+
+    private static string SummaryMarkerPath => Path.Combine(LogPaths.LogsDirectory, "update-summary.txt");
+
     /// <summary>
     /// Asks GitHub for the latest release. Every failure -- no network, DNS, rate limit, a changed
     /// response shape -- is absorbed and reported as "no update", because a recorder that refuses to
@@ -224,6 +228,13 @@ internal static class UpdateService
     /// </summary>
     public static async Task ApplyUpdateAsync(string version, string downloadUrl, string releaseNotes = "")
     {
+        // The menu stays usable during a download; a second click must not start a second installer.
+        if (Interlocked.Exchange(ref applying, 1) != 0)
+        {
+            Log("An update is already being installed.");
+            return;
+        }
+
         try
         {
             Log($"Starting update installation from: {downloadUrl}");
@@ -245,6 +256,9 @@ internal static class UpdateService
         catch (Exception ex)
         {
             Log($"Update installation failed ({ex.GetType().Name}: {ex.Message}):{Environment.NewLine}{ex}");
+            // Nothing may claim later that the update went in.
+            RemoveIfPresent(SummaryMarkerPath);
+            Interlocked.Exchange(ref applying, 0);
             NotificationCenter.UpdateFailed("The current version still works.");
         }
     }
@@ -263,7 +277,7 @@ internal static class UpdateService
             var lines = new List<string> { version, whatChanged };
             if (releaseNotes.Length > 0)
                 lines.Add(releaseNotes);
-            File.WriteAllLines(Path.Combine(logDir, "update-summary.txt"), lines);
+            File.WriteAllLines(SummaryMarkerPath, lines);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -279,7 +293,7 @@ internal static class UpdateService
     {
         try
         {
-            var path = Path.Combine(LogPaths.LogsDirectory, "update-summary.txt");
+            var path = SummaryMarkerPath;
             if (!File.Exists(path))
                 return null;
             var lines = File.ReadAllLines(path);
@@ -547,12 +561,11 @@ internal static class UpdateService
     /// Downloads the installer and hands the update to it, silently.
     ///
     /// /VERYSILENT /SUPPRESSMSGBOXES /FORCECLOSEAPPLICATIONS /NORESTART is the headless update
-    /// invocation, and it is started through a cmd that waits two seconds first -- see below for why
-    /// the wait is not optional. The caller then exits, and the installer takes over.
+    /// invocation, and it is started through a cmd that gives this process a moment to exit first and
+    /// stays around to start Clippy again. The caller then exits, and the installer takes over.
     /// </summary>
     private static async Task ApplyViaSetupAsync(string version, string downloadUrl, string releaseNotes)
     {
-        var appDir = AppContext.BaseDirectory;
         // Unique setup filename to prevent file locking/sharing violation conflicts with existing files in %TEMP%.
         var setupPath = Path.Combine(Path.GetTempPath(), $"Clippy-Setup-{Guid.NewGuid():N}.exe");
 
@@ -567,25 +580,10 @@ internal static class UpdateService
             NotificationCenter.UpdateInstalling(version, "Running silent installer...");
             WriteUpdateSummaryMarker(version, releaseNotes, "Updated via the silent installer (config & shortcuts kept)");
 
-            // One cmd.exe chain: launch the installer, wait for it to finish, and only if it
-            // SUCCEEDED (&&, not &) start the updated Clippy with the --updated flag -- a failed
-            // installer must not leave something half-updated claiming to be new:
-            string cmdLine = $"/c \"%SystemRoot%\\System32\\ping.exe -n 2 127.0.0.1 >nul & \"{setupPath}\" /VERYSILENT /SUPPRESSMSGBOXES /FORCECLOSEAPPLICATIONS /NORESTART && start \"\" \"{Path.Combine(appDir, "Clippy.exe")}\" --updated\"";
-            Log($"Launching installer via: cmd.exe {cmdLine}");
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = cmdLine,
-                CreateNoWindow = true,
-                UseShellExecute = false,
-            };
-
             try
             {
-                var silent = Process.Start(psi);
-                if (silent is null)
-                    throw new InvalidOperationException("cmd.exe did not start");
+                Log($"Launching installer: {setupPath}");
+                StartInstaller(setupPath, AppContext.BaseDirectory);
             }
             catch (Exception ex)
             {
@@ -594,6 +592,9 @@ internal static class UpdateService
                 // the user finishes the update by hand and nothing is lost. Environment.Exit so the
                 // wizard is not fighting a running copy of Clippy.exe for the files it must replace.
                 Log($"Silent launch failed ({ex.GetType().Name}: {ex.Message}); opening interactive installer.");
+                // The wizard starts Clippy without --updated, so the marker would wait for a later
+                // update and be read as that one's.
+                RemoveIfPresent(SummaryMarkerPath);
                 NotificationCenter.UpdateInstalling(version, "Silent launch failed; opening the installer window...");
                 Process.Start(new ProcessStartInfo
                 {
@@ -613,7 +614,6 @@ internal static class UpdateService
     private static async Task ApplyViaZipAsync(string version, string downloadUrl, string releaseNotes)
     {
         var temp = Path.GetTempPath();
-        var appDir = AppContext.BaseDirectory;
         var zipPath = Path.Combine(temp, $"clippy_update_{Guid.NewGuid():N}.zip");
         var extractDir = Path.Combine(temp, "clippy_extracted");
 
@@ -621,7 +621,6 @@ internal static class UpdateService
         {
             await DownloadReleaseAsync(version, downloadUrl, zipPath, "zip archive").ConfigureAwait(false);
             NotificationCenter.UpdateInstalling(version, "Extracting & updating app + native bridge...");
-            WriteUpdateSummaryMarker(version, releaseNotes, "Updated Clippy.exe + clippy_nvenc.dll (config & shortcuts kept)");
 
             if (Directory.Exists(extractDir))
                 Directory.Delete(extractDir, true);
@@ -640,12 +639,10 @@ internal static class UpdateService
             if (newExe is null)
                 throw new InvalidOperationException("no Clippy.exe inside the downloaded archive");
 
-            var scriptPath = Path.Combine(extractDir, "apply_update.cmd");
-            await File.WriteAllTextAsync(scriptPath, BuildApplyScript(extractDir, appDir, zipPath))
-                .ConfigureAwait(false);
+            WriteUpdateSummaryMarker(version, releaseNotes, "Updated Clippy.exe + clippy_nvenc.dll (config & shortcuts kept)");
 
-            Log($"Launching detached apply script: {scriptPath}");
-            StartDetached(scriptPath);
+            Log($"Launching detached apply script for: {extractDir}");
+            StartPortableApply(extractDir, AppContext.BaseDirectory, zipPath);
         }
         catch (Exception)
         {
@@ -705,66 +702,116 @@ internal static class UpdateService
     }
 
     /// <summary>
-    /// The detached installer, with the paths substituted in: a batch file has no other way to
-    /// receive them.
+    /// The detached half of a portable update. Its paths arrive in environment variables (see
+    /// <see cref="StartDetached"/>), so the text is the same, and pure ASCII, on every machine.
     ///
     /// robocopy, not copy: the release carries every file that ships (the exe, clippy_nvenc.dll,
     /// the sample config), the copy must survive the old exe still being locked when this script
     /// starts -- Clippy.exe exits only AFTER launching it -- and robocopy's exit codes tell a
-    /// successful run (0-7) from a failed one (8+), which a bare `copy` cannot. A failed file
-    /// never starts the new exe: the old version's files are all still in place, and the retry
-    /// loop (up to 20 s) outlives the old process's exit by a wide margin.
+    /// successful run (0-7) from a failed one (8+), which a bare `copy` cannot. The retry loop (20 s
+    /// at least) outlives the old process's exit by a wide margin.
+    ///
+    /// Clippy has exited by the time any of this can fail, so every way out ends in starting it, with
+    /// --restart-handoff in case the old process is slow to go. A copy
+    /// that gave up may have replaced one of the exe and the DLL and not the other, and that pair does
+    /// not work together, so both are put back first.
     /// </summary>
-    private static string BuildApplyScript(string extractDir, string appDir, string zipPath)
-    {
-        var from = extractDir.Replace("\"", "");
-        var to = Path.Combine(appDir, "Clippy.exe").Replace("\"", "");
-        var toDir = Path.GetDirectoryName(to)!.Replace("\"", "");
-        var zip = zipPath.Replace("\"", "");
-
-        return $"""
-            @echo off
-            rem Detached from Clippy.exe, which exits right after starting this script, so the
-            rem image is no longer locked and the copy can replace it. Every file the release
-            rem ships is copied; the user's own files (config.json, clips, logs) are excluded --
-            rem a release never carries them, and a hand-built archive must not smuggle them in.
-            set /a tries=0
-            :retry
-            timeout /t 1 /nobreak >nul
-            robocopy "{from}" "{toDir}" /e /xf config.json apply_update.cmd /xd clips logs /r:0 /w:0 /nfl /ndl /njh /njs >nul
-            if errorlevel 8 goto copyfailed
-            goto copied
-            :copyfailed
-            set /a tries+=1
-            if %tries% geq 20 goto giveup
-            goto retry
-            :giveup
-            echo Clippy update: the files could not be replaced after %tries% attempts; the old version keeps running.
-            exit /b 1
-            :copied
-            start "" "{to}" --updated
-            del "{zip}"
-            rd /s /q "{from}"
-            del "%~f0"
-            """;
-    }
+    private const string ApplyScript = """
+        @echo off
+        setlocal EnableExtensions DisableDelayedExpansion
+        set "SYS=%SystemRoot%\System32"
+        set "QUIET=/nfl /ndl /njh /njs /np"
+        set "REASON=the current version could not be backed up"
+        "%SYS%\robocopy.exe" "%CLIPPY_APP%" "%CLIPPY_BACKUP%" Clippy.exe *.dll /r:2 /w:1 %QUIET% >nul
+        if errorlevel 8 goto failed
+        set /a tries=0
+        :retry
+        "%SYS%\ping.exe" -n 2 127.0.0.1 >nul
+        rem A release never carries the user's own files, and a hand-built archive must not smuggle them in.
+        "%SYS%\robocopy.exe" "%CLIPPY_FROM%" "%CLIPPY_APP%" /e /xf config.json apply_update.cmd /xd clips logs /r:0 /w:0 %QUIET% >nul
+        if not errorlevel 8 goto copied
+        set /a tries+=1
+        if %tries% lss 20 goto retry
+        set "REASON=the files could not be replaced"
+        "%SYS%\robocopy.exe" "%CLIPPY_BACKUP%" "%CLIPPY_APP%" /r:2 /w:1 %QUIET% >nul
+        :failed
+        >>"%CLIPPY_LOG%" echo Update: %REASON%; starting the previous version again.
+        del /q "%CLIPPY_MARKER%" 2>nul
+        start "" "%CLIPPY_EXE%" --restart-handoff
+        goto cleanup
+        :copied
+        start "" "%CLIPPY_EXE%" --updated
+        :cleanup
+        del /q "%CLIPPY_PACKAGE%" 2>nul
+        rd /s /q "%CLIPPY_BACKUP%" 2>nul
+        rem One line: this deletes the script, and cmd reads a script line by line.
+        rd /s /q "%CLIPPY_FROM%" 2>nul & exit /b 0
+        """;
 
     /// <summary>
-    /// Starts the script windowless. CreateNoWindow with UseShellExecute false is what yields a truly
-    /// detached child; a visible cmd window would flash on screen at the worst possible moment.
+    /// The installed counterpart, short enough to need no file. A command line given to cmd /c waits for
+    /// a windowed program as a script does, so the installer's exit code decides what follows: a failed
+    /// one must neither claim to be the new version nor leave the user without a recorder.
     /// </summary>
-    private static void StartDetached(string scriptPath)
+    private const string InstallCommand =
+        "\"%SystemRoot%\\System32\\ping.exe\" -n 2 127.0.0.1 >nul" +
+        " & (\"%CLIPPY_PACKAGE%\" /VERYSILENT /SUPPRESSMSGBOXES /FORCECLOSEAPPLICATIONS /NORESTART" +
+        " && (start \"\" \"%CLIPPY_EXE%\" --updated)" +
+        " || (del /q \"%CLIPPY_MARKER%\"" +
+        " & (>>\"%CLIPPY_LOG%\" echo Update: the installer failed; starting the previous version again.)" +
+        " & if exist \"%CLIPPY_EXE%\" start \"\" \"%CLIPPY_EXE%\" --restart-handoff))" +
+        " & del /q \"%CLIPPY_PACKAGE%\"";
+
+    internal static Process StartPortableApply(string extractDir, string appDir, string zipPath)
+    {
+        var backupDir = Path.TrimEndingDirectorySeparator(extractDir) + "_previous";
+        // What an interrupted update left there must not be put back as if it were the current version.
+        if (Directory.Exists(backupDir))
+            Directory.Delete(backupDir, recursive: true);
+
+        File.WriteAllText(Path.Combine(extractDir, "apply_update.cmd"), ApplyScript.ReplaceLineEndings("\r\n"));
+        return StartDetached("\"%CLIPPY_FROM%\\apply_update.cmd\"", appDir, zipPath,
+            ("CLIPPY_FROM", extractDir),
+            ("CLIPPY_BACKUP", backupDir));
+    }
+
+    internal static Process StartInstaller(string setupPath, string appDir) =>
+        StartDetached(InstallCommand, appDir, setupPath);
+
+    /// <summary>
+    /// Runs a command in a windowless cmd that outlives this process. CreateNoWindow with
+    /// UseShellExecute false is what yields a truly detached child; a visible cmd window would flash on
+    /// screen at the worst possible moment.
+    ///
+    /// Paths go in as environment variables and are named, quoted, in the command. Written into a script
+    /// they would be read in the console's code page, which is not UTF-8, and any path outside ASCII
+    /// would point nowhere. Written into a command line, a % in a folder name would be expanded. The
+    /// value of a variable is neither decoded nor expanded again, and inside quotes an ampersand or a
+    /// caret is only a character. /v:off keeps the same true of an exclamation mark.
+    /// </summary>
+    private static Process StartDetached(
+        string command, string appDir, string packagePath, params ReadOnlySpan<(string Name, string Value)> more)
     {
         var startInfo = new ProcessStartInfo
         {
-            FileName = Environment.GetEnvironmentVariable("COMSPEC") ?? "cmd.exe",
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            // /d: no AutoRun commands. /s: exactly the outer pair of quotes is removed, whatever is inside.
+            Arguments = $"/d /e:on /v:off /s /c \"{command}\"",
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        startInfo.ArgumentList.Add("/c");
-        startInfo.ArgumentList.Add(scriptPath);
 
-        Process.Start(startInfo);
+        var app = Path.TrimEndingDirectorySeparator(appDir);
+        startInfo.Environment["CLIPPY_EXE"] = Path.Combine(app, "Clippy.exe");
+        // Never ends in a backslash, not even for the root of a drive: robocopy takes \" for a quote.
+        startInfo.Environment["CLIPPY_APP"] = Path.Combine(app, ".");
+        startInfo.Environment["CLIPPY_PACKAGE"] = packagePath;
+        startInfo.Environment["CLIPPY_MARKER"] = SummaryMarkerPath;
+        startInfo.Environment["CLIPPY_LOG"] = Path.Combine(LogPaths.LogsDirectory, "update.log");
+        foreach (var (name, value) in more)
+            startInfo.Environment[name] = value;
+
+        return Process.Start(startInfo) ?? throw new InvalidOperationException("cmd.exe did not start");
     }
 
     /// <summary>
