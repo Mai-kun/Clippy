@@ -30,7 +30,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
     public (int FramesIn, int FramesOut) Counts => (framesIn, framesIn);
 
     private Process? ffmpeg;
-    private StreamWriter? debugLog;
+    private LinuxDebugLog? debugLog;
     private readonly Stopwatch stopwatch;
     private readonly LinuxPipelineSupervisor supervisor;
     private Thread? drainThread;
@@ -410,26 +410,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
             return false;
         }
 
-        try
-        {
-            var log = LogPaths.CreateCapped(LogPaths.Resolve(startLogDirectory, "clippy-audio", ".ffmpeg-debug.log"));
-            debugLog = log;
-            ffmpeg.ErrorDataReceived += (_, e) =>
-            {
-                if (e.Data is null)
-                    return;
-                lock (log)
-                {
-                    if (debugLog == log)
-                        log.WriteLine(e.Data);
-                }
-            };
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Console.WriteLine($"Audio: no ffmpeg debug log this time ({ex.Message}).");
-        }
-        ffmpeg.BeginErrorReadLine();
+        debugLog = LinuxDebugLog.Attach(ffmpeg, LogPaths.Resolve(startLogDirectory, "clippy-audio", ".ffmpeg-debug.log"));
 
         if (withMic && startMicSource is not null)
         {
@@ -478,14 +459,8 @@ internal sealed class LinuxAudioPipeline : IDisposable
         drainThread = null;
         ffmpeg?.Dispose();
         ffmpeg = null;
-        if (debugLog is { } log)
-        {
-            lock (log)
-            {
-                debugLog = null;
-                log.Dispose();
-            }
-        }
+        debugLog?.Dispose();
+        debugLog = null;
     }
 
     private void StartDrain(Process ffmpegProcess, RingBuffer target)
