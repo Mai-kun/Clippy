@@ -67,6 +67,12 @@ internal static class UpdateService
     public static string Version => CurrentVersion;
 
     /// <summary>
+    /// How long a download may go without a single byte. There is deliberately no limit on the whole:
+    /// a slow line that keeps moving gets there in the end.
+    /// </summary>
+    private static readonly TimeSpan DownloadStall = TimeSpan.FromSeconds(60);
+
+    /// <summary>
     /// Asks GitHub for the latest release. Every failure -- no network, DNS, rate limit, a changed
     /// response shape -- is absorbed and reported as "no update", because a recorder that refuses to
     /// start because a check failed is worse than one that quietly stays on its version.
@@ -298,11 +304,16 @@ internal static class UpdateService
     /// chunks with the running total reported to the NotificationCenter (which throttles the
     /// card to ~11 updates a second), so the bar moves while the bytes land.
     ///
+    /// HttpClient.Timeout ends with the headers when the body is streamed, so a server that stops
+    /// halfway would be waited for forever. The clock here is restarted by every chunk instead.
+    ///
     /// file:// is not a scheme the release server hands out; it exists for --test-update-apply,
     /// which exercises the apply logic against a local archive without a GitHub release.
     /// </summary>
-    private static async Task DownloadReleaseAsync(string version, string url, string targetPath, string what)
+    internal static async Task DownloadReleaseAsync(
+        string version, string url, string targetPath, string what, TimeSpan? stallTimeout = null)
     {
+        var stall = stallTimeout ?? DownloadStall;
         Log($"Downloading {what} to: {targetPath}");
 
         if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsFile)
@@ -311,35 +322,46 @@ internal static class UpdateService
         }
         else
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            using var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             client.DefaultRequestHeaders.UserAgent.ParseAdd("Clippy-App");
-            using var response = await client
-                .GetAsync(url, HttpCompletionOption.ResponseHeadersRead)
-                .ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-
-            var total = response.Content.Headers.ContentLength;
-            await using var source = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-            await using (var target = File.Create(targetPath))
+            using var stalled = new CancellationTokenSource(stall);
+            try
             {
-                var buffer = new byte[64 * 1024];
-                long bytesRead = 0;
-                int chunk;
-                while ((chunk = await source.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+                using var response = await client
+                    .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, stalled.Token)
+                    .ConfigureAwait(false);
+                response.EnsureSuccessStatusCode();
+
+                var total = response.Content.Headers.ContentLength;
+                await using var source = await response.Content.ReadAsStreamAsync(stalled.Token).ConfigureAwait(false);
+                await using (var target = File.Create(targetPath))
                 {
-                    await target.WriteAsync(buffer.AsMemory(0, chunk)).ConfigureAwait(false);
-                    bytesRead += chunk;
-                    NotificationCenter.UpdateDownloading(version, bytesRead, total);
+                    var buffer = new byte[64 * 1024];
+                    long bytesRead = 0;
+                    int chunk;
+                    while (true)
+                    {
+                        stalled.CancelAfter(stall);
+                        chunk = await source.ReadAsync(buffer, stalled.Token).ConfigureAwait(false);
+                        if (chunk == 0)
+                            break;
+                        await target.WriteAsync(buffer.AsMemory(0, chunk)).ConfigureAwait(false);
+                        bytesRead += chunk;
+                        NotificationCenter.UpdateDownloading(version, bytesRead, total);
+                    }
+                }
+
+                if (total is { } expected)
+                {
+                    var actual = new FileInfo(targetPath).Length;
+                    if (actual != expected)
+                        throw new IOException(
+                            $"{what}: download incomplete ({actual} of {expected} bytes); nothing is applied.");
                 }
             }
-
-            var announced = response.Content.Headers.ContentLength;
-            if (announced is { } expected)
+            catch (OperationCanceledException) when (stalled.IsCancellationRequested)
             {
-                var actual = new FileInfo(targetPath).Length;
-                if (actual != expected)
-                    throw new IOException(
-                        $"{what}: download incomplete ({actual} of {expected} bytes); nothing is applied.");
+                throw new IOException($"{what}: the server sent nothing for {stall.TotalSeconds:F0} s; nothing is applied.");
             }
         }
 
