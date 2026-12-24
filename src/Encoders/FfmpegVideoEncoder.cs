@@ -77,7 +77,9 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
                 // a slow preset drops frames on the pipe. crf 20 is visually clean for gameplay.
                 // No bitrate here on purpose: a CRF target IS the quality setting, and adding -b:v
                 // on top of it would only fight it.
-                "-preset", "ultrafast", "-crf", "20",
+                // No B-frames: pictures are timed in the order they leave the encoder, and libx265 uses
+                // them even at ultrafast.
+                "-preset", "ultrafast", "-crf", "20", "-bf", "0",
             };
         }
 
