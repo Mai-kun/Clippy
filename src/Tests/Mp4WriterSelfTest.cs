@@ -32,6 +32,9 @@ internal static class Mp4WriterSelfTest
     failures += Check("mp4: mutation check (no shared zero must fail)", SharedZeroMutationIsCaught, always: true);
     failures += Check("mp4: HEVC writes hvc1 with a complete hvcC record", HevcSampleEntryAndConfig, always: true);
     failures += Check("mp4: ffprobe reads the HEVC track back as hevc", HevcProbeReadsHevc);
+    failures += Check("mp4: stss lists exactly the keyframes", KeyframeTableIsExact, always: true);
+    failures += Check("mp4: esds declares AAC-LC with the fixture's layout", AudioConfigIsLc, always: true);
+    failures += Check("mp4: ffprobe sees AAC-LC and the real keyframes", ProbeSeesLcAndKeyframes);
         return failures;
     }
 
@@ -245,7 +248,7 @@ internal static class Mp4WriterSelfTest
         writer.SetParameterSets(sps, pps);
         writer.SetDimensions(1920, 1080);
         foreach (var (nals, t) in samples)
-            writer.AddVideoSample(nals, t);
+            writer.AddVideoSample(nals, t, IsIdrUnit(nals));
         return writer.Build();
     }
 
@@ -271,7 +274,7 @@ internal static class Mp4WriterSelfTest
         writer.SetParameterSets(sps, pps);
         writer.SetDimensions(1920, 1080);
         foreach (var (nals, t) in samples)
-            writer.AddVideoSample(nals, t);
+            writer.AddVideoSample(nals, t, IsIdrUnit(nals));
 
         var frames = SplitAdts(File.ReadAllBytes(Path.Combine(baseDir, "mp4-selftest-audio.aac")));
         for (var i = 0; i < frames.Count; i++)
@@ -310,7 +313,7 @@ internal static class Mp4WriterSelfTest
         writer.SetParameterSets(sps, pps);
         writer.SetDimensions(1920, 1080);
         foreach (var (nals, t) in samples)
-            writer.AddVideoSample(nals, t * (HalveDeltasForTest ? 0.5 : 1.0));
+            writer.AddVideoSample(nals, t * (HalveDeltasForTest ? 0.5 : 1.0), IsIdrUnit(nals));
 
         var audioFrames = SplitAdts(File.ReadAllBytes(Path.Combine(baseDir, "mp4-selftest-audio.aac")));
         // The sample rate must come from the fixture's own ADTS header, NOT from the writer: asking
@@ -482,7 +485,7 @@ internal static class Mp4WriterSelfTest
         writer.SetParameterSets(sps, pps, vps);
         writer.SetDimensions(320, 240);
         for (var i = 0; i < pictures.Count; i++)
-            writer.AddVideoSample(pictures[i], i / 30.0);
+            writer.AddVideoSample(pictures[i], i / 30.0, HevcNal.IsKeyframe(HevcNal.Type(pictures[i])));
 
         return writer.Build();
     }
@@ -587,6 +590,110 @@ internal static class Mp4WriterSelfTest
         return null;
     }
 
+    private static bool IsIdrUnit(List<ReadOnlyMemory<byte>> nals) => nals.Any(n => (n.Span[0] & 0x1F) == 5);
+
+    private static uint ReadU32(byte[] data, int offset) =>
+        System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(offset));
+
+    /// <summary>
+    /// The keyframe table must name the IDR pictures and nothing else: a file without it tells a
+    /// player that every picture can be decoded on its own. Only the video track may carry one.
+    /// </summary>
+    private static string? KeyframeTableIsExact()
+    {
+        var (_, _, samples) = SplitStream(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "mp4-selftest-frames.bin")));
+        var expected = new List<uint>();
+        for (var i = 0; i < samples.Count; i++)
+        {
+            if (IsIdrUnit(samples[i].Nals))
+                expected.Add((uint)i + 1);
+        }
+
+        if (expected.Count == 0 || expected.Count == samples.Count)
+            return $"the fixture proves nothing: {expected.Count} of {samples.Count} pictures are keyframes";
+
+        var data = BuildTwoTrackFile();
+        var box = IndexOfBox(data, "stss");
+        if (box < 0)
+            return "there is no stss box, so every picture is declared a keyframe";
+
+        var count = (int)ReadU32(data, box + 12);
+        if (ReadU32(data, box) != 16 + (4 * count))
+            return $"stss declares {count} entries in a box of {ReadU32(data, box)} bytes";
+
+        var stored = Enumerable.Range(0, count).Select(i => ReadU32(data, box + 16 + (4 * i))).ToList();
+        if (!stored.SequenceEqual(expected))
+            return $"stss lists [{string.Join(' ', stored)}], the keyframes are [{string.Join(' ', expected)}]";
+
+        if (IndexOfBox(data[(box + 8)..], "stss") >= 0)
+            return "a second stss box exists: the audio track must not carry one";
+
+        var mvhd = IndexOfBox(data, "mvhd");
+        if (mvhd < 0 || ReadU32(data, mvhd) != 108)
+            return $"mvhd is {(mvhd < 0 ? 0 : ReadU32(data, mvhd))} bytes, version 0 is always 108";
+
+        return null;
+    }
+
+    /// <summary>
+    /// Walks the esds descriptors by the specification instead of trusting ffprobe, which guesses a
+    /// configuration it cannot read and so played files whose descriptors were unreachable.
+    /// </summary>
+    private static string? AudioConfigIsLc()
+    {
+        var data = BuildTwoTrackFile();
+        var box = IndexOfBox(data, "esds");
+        if (box < 0)
+            return "there is no esds box";
+
+        var offset = box + 12;
+        var end = box + (int)ReadU32(data, box);
+        if (data[offset] != 0x03)
+            return $"esds starts with tag 0x{data[offset]:X2}, expected an ES descriptor (0x03)";
+        offset = SkipDescriptorHeader(data, offset) + 3;       // ES_ID and flags
+        if (data[offset] != 0x04)
+            return $"tag 0x{data[offset]:X2} where the decoder config (0x04) belongs";
+        offset = SkipDescriptorHeader(data, offset) + 13;      // object type, stream type, buffer, rates
+        if (data[offset] != 0x05)
+            return $"tag 0x{data[offset]:X2} where the decoder specific info (0x05) belongs";
+        offset = SkipDescriptorHeader(data, offset);
+        if (offset + 2 > end)
+            return "the audio configuration runs past the end of esds";
+
+        var objectType = data[offset] >> 3;
+        var frequencyIndex = ((data[offset] & 0x07) << 1) | (data[offset + 1] >> 7);
+        var channels = (data[offset + 1] >> 3) & 0x0F;
+        return (objectType, frequencyIndex, channels) == (2, 4, 1)
+            ? null
+            : $"object type {objectType}, frequency index {frequencyIndex}, {channels} channels; expected 2 (AAC-LC), 4 (44100 Hz), 1";
+    }
+
+    private static int SkipDescriptorHeader(byte[] data, int offset)
+    {
+        offset++;
+        while ((data[offset] & 0x80) != 0)
+            offset++;
+        return offset + 1;
+    }
+
+    private static string? ProbeSeesLcAndKeyframes()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "clippy-mp4-two-track.mp4");
+        var data = BuildTwoTrackFile();
+        File.WriteAllBytes(path, data);
+
+        var profile = RunProbe(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=profile", "-of", "csv=p=0", path]);
+        var flags = RunProbe(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=flags", "-of", "csv=p=0", path]);
+        if (profile is null || flags is null)
+            return "ffprobe could not be started";
+        if (profile.Trim() != "LC")
+            return $"ffprobe reports the audio profile as '{profile.Trim()}', expected LC";
+
+        var keyframes = flags.Split('\n').Count(line => line.StartsWith('K'));
+        var expected = ReadU32(data, IndexOfBox(data, "stss") + 12);
+        return keyframes == expected ? null : $"ffprobe counts {keyframes} keyframes, the table has {expected}";
+    }
+
     private static string? HevcProbeReadsHevc()
     {
         var path = Path.Combine(Path.GetTempPath(), "clippy-mp4-hevc.mp4");
@@ -624,7 +731,7 @@ internal static class Mp4WriterSelfTest
         // The mutation may only corrupt what is WRITTEN. Halving the expected value too would make
         // the comparison check itself and always agree, which is what the first attempt did.
         foreach (var (nals, t) in samples)
-            writer.AddVideoSample(nals, t * (HalveDeltasForTest ? 0.5 : 1.0));
+            writer.AddVideoSample(nals, t * (HalveDeltasForTest ? 0.5 : 1.0), IsIdrUnit(nals));
 
         var outPath = Path.Combine(Path.GetTempPath(), "clippy-mp4-selftest.mp4");
         File.WriteAllBytes(outPath, writer.Build());

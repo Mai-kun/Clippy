@@ -19,7 +19,7 @@ internal static class Mp4BoxWalker
         // A minf holds vmhd for video and smhd for audio, so both are legal on this level.
         ["minf"] = ["vmhd", "smhd", "dinf", "stbl"],
         ["dinf"] = ["dref"],
-        ["stbl"] = ["stsd", "stts", "stsc", "stsz", "stco"],
+        ["stbl"] = ["stsd", "stts", "stsc", "stsz", "stco", "stss"],
         // Full boxes carrying a 4-byte entry count before their children. The video sample entry is
         // avc1 for H.264 and hvc1 for HEVC; they carry identical fields, so only the name differs.
         ["stsd"] = ["avc1", "hvc1", "mp4a"],

@@ -19,6 +19,10 @@ internal sealed class Mp4Writer
 
     private readonly List<byte[]> samples = [];
     private readonly List<ulong> timesMicroseconds = [];
+
+    /// <summary>1-based numbers of the video samples a decoder can start from, as stss stores them.</summary>
+    private readonly List<uint> keyframeNumbers = [];
+
     private readonly List<byte[]> parameterSets = [];
 
     /// <summary>True once a VPS has been supplied: HEVC writes hvc1/hvcC, H.264 writes avc1/avcC.</summary>
@@ -64,7 +68,10 @@ internal sealed class Mp4Writer
         var frequencyIndex = (adtsFrame[2] >> 2) & 0x0F;
         var channelConfig = ((adtsFrame[2] & 0x01) << 2) | ((adtsFrame[3] & 0xC0) >> 6);
 
-        audioSpecificConfig ??= [.. AudioSpecificConfig(profile, frequencyIndex, channelConfig)];
+        // ADTS stores the audio object type MINUS ONE in its two profile bits, AudioSpecificConfig
+        // stores the type itself: AAC-LC is 1 there and 2 here. Copying the bits across declares
+        // AAC Main, which Windows' own decoder refuses.
+        audioSpecificConfig ??= [.. AudioSpecificConfig(profile + 1, frequencyIndex, channelConfig)];
         audioSampleRate = SampleRateForIndex(frequencyIndex);
         audioChannels = channelConfig;
 
@@ -86,13 +93,13 @@ internal sealed class Mp4Writer
     private static int SampleRateForIndex(int index) => index < SampleRates.Length ? SampleRates[index] : 0;
 
     /// <summary>Adds one video sample. NAL units are stored length-prefixed, as avc1 requires.</summary>
-    public void AddVideoSample(ReadOnlySpan<byte> nalUnits, double captureSeconds)
+    public void AddVideoSample(ReadOnlySpan<byte> nalUnits, double captureSeconds, bool isKeyframe)
     {
-        Store(LengthPrefixed(nalUnits), captureSeconds);
+        StoreVideo(LengthPrefixed(nalUnits), captureSeconds, isKeyframe);
     }
 
     /// <summary>Appends several NAL units to one sample, each length-prefixed as avc1 requires.</summary>
-    public void AddVideoSample(IEnumerable<ReadOnlyMemory<byte>> nalUnits, double captureSeconds)
+    public void AddVideoSample(IEnumerable<ReadOnlyMemory<byte>> nalUnits, double captureSeconds, bool isKeyframe)
     {
         var payload = new List<byte>();
         Span<byte> length = stackalloc byte[4];
@@ -102,7 +109,7 @@ internal sealed class Mp4Writer
             payload.AddRange(length.ToArray());
             payload.AddRange(nal.ToArray());
         }
-        Store([.. payload], captureSeconds);
+        StoreVideo([.. payload], captureSeconds, isKeyframe);
     }
 
     private static byte[] LengthPrefixed(ReadOnlySpan<byte> nal)
@@ -142,8 +149,12 @@ internal sealed class Mp4Writer
         Height = height;
     }
 
-    private void Store(byte[] payload, double captureSeconds) =>
+    private void StoreVideo(byte[] payload, double captureSeconds, bool isKeyframe)
+    {
         Store(samples, timesMicroseconds, payload, captureSeconds);
+        if (isKeyframe)
+            keyframeNumbers.Add((uint)samples.Count);
+    }
 
     private static void Store(List<byte[]> store, List<ulong> times, byte[] payload, double captureSeconds)
     {
@@ -306,8 +317,7 @@ internal sealed class Mp4Writer
             mvhd.Write(new byte[10]);                                   // reserved
             foreach (var m in Matrix)
                 W32(mvhd, m);
-            // pre_defined is 24 bytes per spec; writing 12 left mvhd at 96 and ffmpeg rejected it.
-            for (var i = 0; i < 24; i++)
+            mvhd.Write(new byte[24]);                                   // pre_defined
             W32(mvhd, hasAudio ? 3u : 2u); // next track id
         });
 
@@ -318,7 +328,7 @@ internal sealed class Mp4Writer
             if (samples.Count > 0)
             {
                 body.Write(BuildTrak(1u, videoDuration, isVideo: true,
-                    BuildStbl(samples, timesMicroseconds, videoOffsets, BuildStsd)));
+                    BuildStbl(samples, timesMicroseconds, videoOffsets, BuildStsd, keyframeNumbers)));
             }
 
             if (hasAudio)
@@ -425,7 +435,8 @@ internal sealed class Mp4Writer
         return trak.ToArray();
     }
 
-    private byte[] BuildStbl(List<byte[]> trackSamples, List<ulong> trackTimes, List<uint> sampleOffsets, Func<byte[]> stsd)
+    private byte[] BuildStbl(List<byte[]> trackSamples, List<ulong> trackTimes, List<uint> sampleOffsets, Func<byte[]> stsd,
+        List<uint>? syncSamples = null)
     {
         // stts: durations come from the deltas between neighbouring capture times, so a variable
         // frame rate is stored exactly. Run-length encoded, as the format requires.
@@ -483,9 +494,23 @@ internal sealed class Mp4Writer
             body.Write(stsc);
             body.Write(stsz);
             body.Write(stco);
+            if (syncSamples is not null)
+                body.Write(BuildStss(syncSamples));
         });
         return stbl.ToArray();
     }
+
+    /// <summary>
+    /// The table of keyframes. A track WITHOUT it declares that every sample is one, so a player may
+    /// seek onto a P frame, or an editor cut at it, and show garbage until the next real keyframe.
+    /// Audio carries no table for the same reason: there every sample really does stand alone.
+    /// </summary>
+    private static byte[] BuildStss(List<uint> sampleNumbers) => FullBox("stss", 0, 0, stss =>
+    {
+        W32(stss, (uint)sampleNumbers.Count);
+        foreach (var number in sampleNumbers)
+            W32(stss, number);
+    });
 
     private static uint LastDelta(List<ulong> times)
     {
@@ -681,9 +706,6 @@ internal sealed class Mp4Writer
 
     private byte[] BuildAudioStsd()
     {
-        using var esdsBox = new MemoryStream();
-        WriteBox(esdsBox, "esds", body => body.Write(BuildEsds()));
-
         // AudioSampleEntry, matched field by field against a real ffmpeg-produced m4a:
         //   6 reserved | 2 data_reference_index | 8 reserved | 2 channelcount (+24) | 2 samplesize
         //   | 2 pre_defined | 2 reserved | 4 samplerate 16.16 (+32)   = 28 bytes of fields.
@@ -698,7 +720,9 @@ internal sealed class Mp4Writer
         W16(mp4a, 0);                                      // pre_defined, 28
         W16(mp4a, 0);                                      // reserved, 30
         W32(mp4a, (uint)(audioSampleRate << 16));           // samplerate 16.16, 32
-        mp4a.Write(esdsBox.ToArray());
+        // Already a complete box. Wrapping it in a second esds hid the descriptors from every reader,
+        // which then had to guess the AAC configuration.
+        mp4a.Write(BuildEsds());
 
         using var entry = new MemoryStream();
         WriteBox(entry, "mp4a", body => body.Write(mp4a.ToArray()));

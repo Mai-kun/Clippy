@@ -284,7 +284,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
             if (isVcl && timeIndex < alignment.VideoTimes.Count)
             {
-                writer.AddVideoSample(pending, alignment.VideoTimes[timeIndex++]);
+                writer.AddVideoSample(pending, alignment.VideoTimes[timeIndex++], packet.IsKeyframe);
                 pending.Clear();
             }
             else if (isVcl)
