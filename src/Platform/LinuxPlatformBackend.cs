@@ -269,14 +269,16 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             {
                 Console.WriteLine("Exiting without saving a clip. Use --save-short / --save-long to save one.");
             }
-
-            return 0;
         }
         finally
         {
             Console.CancelKeyPress -= OnCancel;
             Dispose();
         }
+
+        if (restartExecutable is not null)
+            RestartNow(restartExecutable);
+        return 0;
     }
 
     private bool StartVideo()
@@ -970,46 +972,66 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         hotkeys.Rebind(shortKey, longKey);
     }
 
+    /// <summary>The binary to restart into once Run has wound everything down; null for a plain exit.</summary>
+    private volatile string? restartExecutable;
+
     /// <summary>
-    /// Starts a fresh copy of this executable with the same arguments, then quits this one -- the
-    /// same restart the Windows tray performs: the new process launches BEFORE this one stops, so
-    /// there is no window where nothing is recording, and the user's own arguments are replayed
-    /// verbatim.
-    ///
-    /// The instance lock is the one thing the launch order would otherwise get backwards: the
-    /// replacement boots while this process still holds the lock, and a plain second launch reads
-    /// "already running" from its own predecessor and kills itself -- leaving nothing after this
-    /// process exits. It therefore launches with --restart-handoff (it waits for the lock), and
-    /// the lock is released here as soon as the launch has happened, so the wait is a formality.
+    /// The tray's Restart: this run ends the way Exit ends it, and Run() then puts a new image in
+    /// its place (<see cref="RestartNow"/>). Winding down first is what makes the exec clean -- the
+    /// capture children are gone, the tray item is off the bus and the portal session is closed.
     /// </summary>
     void LinuxTrayIcon.IHost.RestartProcess()
     {
         var exe = Environment.ProcessPath;
-        if (string.IsNullOrEmpty(exe))
+        if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
         {
-            Console.WriteLine("Tray: restart needs a real executable path, which this run does not have.");
+            // Staying alive is the right answer here: quitting without anything to come back as
+            // would take the recorder away over a menu item that did not work.
+            Console.WriteLine("Tray: restart needs a real executable path, which this run does not have; still running.");
             return;
         }
+
+        restartExecutable = exe;
+        Stop("Restart was chosen in the tray");
+    }
+
+    /// <summary>
+    /// Replaces this process with a fresh copy of the executable, replaying the user's own
+    /// arguments. exec rather than a child: under the systemd unit a child lives in this process's
+    /// cgroup and is killed with it, and since this exit is a clean one, Restart=on-failure would
+    /// not bring anything back -- Restart used to mean Exit there.
+    ///
+    /// The instance lock is let go first and the replacement gets --restart-handoff, so it waits
+    /// for the lock instead of taking a predecessor that is still leaving for a second recorder.
+    /// Starting a child stays as the fallback for an exec that fails.
+    /// </summary>
+    private static void RestartNow(string exe)
+    {
+        // The flags of the previous handoff go: --updated would announce the same update again, and
+        // a second --restart-handoff would pile up with every restart.
+        var arguments = Environment.GetCommandLineArgs().Skip(1)
+            .Where(a => !a.Equals("--updated", StringComparison.OrdinalIgnoreCase) &&
+                        !a.Equals("--restart-handoff", StringComparison.OrdinalIgnoreCase))
+            .Append("--restart-handoff")
+            .ToArray();
+
+        LinuxSingleInstance.Release();
+        Console.WriteLine($"Tray: restarting into {exe}.");
+        if (!LinuxProcess.TryExecSelf(exe, arguments))
+            return;
 
         try
         {
             var startInfo = new ProcessStartInfo(exe) { UseShellExecute = false };
-            foreach (var argument in Environment.GetCommandLineArgs().Skip(1))
+            foreach (var argument in arguments)
                 startInfo.ArgumentList.Add(argument);
-            startInfo.ArgumentList.Add("--restart-handoff");
             Process.Start(startInfo);
-            LinuxSingleInstance.Release();
             Console.WriteLine("Tray: a new instance was started; this one is shutting down.");
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
         {
-            // Staying alive is the right answer here: quitting after a failed launch would take
-            // the recorder away over a menu item that did not work.
-            Console.WriteLine($"Tray: could not start a new instance ({ex.Message}); still running.");
-            return;
+            Console.WriteLine($"Tray: could not start a new instance ({ex.Message}).");
         }
-
-        Stop("Restart was chosen in the tray");
     }
 
     public void Dispose()
