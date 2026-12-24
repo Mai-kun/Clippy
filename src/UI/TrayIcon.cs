@@ -398,6 +398,12 @@ public sealed partial class TrayIcon : IDisposable
         };
         thread.Start();
         iconSettled.Wait(TimeSpan.FromSeconds(5));
+
+        // The config is read before there is anything on screen to complain with; this is the first
+        // moment a mistake in it can be shown rather than only logged.
+        if (config.Problem is { } problem)
+            ShowNotification("Clippy settings", problem);
+
         return iconAdded;
     }
 
@@ -940,6 +946,16 @@ public sealed partial class TrayIcon : IDisposable
             return;
         }
 
+        // The other binding may have been edited in the file since startup. It would clash with this one
+        // at the next start, long after anyone remembers this click.
+        var onDisk = ClippyConfig.LoadFrom(ClippyConfig.Path);
+        if (string.Equals(key, isShort ? onDisk.LongClipHotkey : onDisk.ShortClipHotkey, StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine($"Settings: {key} is bound to the other clip in the config file; ignored.");
+            ShowNotification("Clippy", $"{key} is already the key of the other clip in config.json");
+            return;
+        }
+
         var action = isShort ? "Short clip" : "Long clip";
         ApplySetting(
             $"{action} hotkey",
@@ -963,11 +979,10 @@ public sealed partial class TrayIcon : IDisposable
     /// </summary>
     private void ApplyAudioDeviceChoice(string deviceId, string deviceName)
     {
-        config.AudioDevice = deviceId;
-        config.Save();
+        var notice = config.Update(c => c.AudioDevice = deviceId);
         Console.WriteLine($"Settings: audio device set to '{deviceName}' ({deviceId}).");
         switchAudioDevice?.Invoke(deviceId);
-        ShowNotification("Clippy", $"Audio device set to: {deviceName}");
+        ShowNotification("Clippy", notice ?? $"Audio device set to: {deviceName}");
     }
 
     private nint Submenu(nint parent, string title, params (uint Id, string Text, bool Checked)[] items)
@@ -981,8 +996,8 @@ public sealed partial class TrayIcon : IDisposable
     }
 
     /// <summary>
-    /// Applies a settings choice: write it to the config file, keep the in-memory copy in step so
-    /// the check mark moves on the next right-click, and say what happened.
+    /// Applies a settings choice: write that one value to the config file, keep the in-memory copy in
+    /// step so the check mark moves on the next right-click, and say what happened.
     ///
     /// Hotkeys are rebound live because the hook reads its map on every keypress. Encoder and
     /// bitrate cannot be: ffmpeg was started with those arguments and a running instance cannot
@@ -1106,17 +1121,20 @@ public sealed partial class TrayIcon : IDisposable
         if (deleted > 0)
             Console.WriteLine($"Quota: {deleted} clip(s) removed immediately.");
     }
-    private void ApplySetting(string name, string value, Action<ClippyConfig> mutate, bool live, string? notification = null)
+    internal void ApplySetting(string name, string value, Action<ClippyConfig> mutate, bool live, string? notification = null)
     {
-        mutate(config);
-        config.Save();
+        var notice = config.Update(mutate);
         Console.WriteLine($"Settings: {name} = {value}{(live ? "" : " (applies next session)")}");
         ShowNotification("Clippy", notification ?? $"Settings updated: {name} = {value}");
 
         if (live)
             RebindHotkeys();
-        else
+        else if (notice is null)
             ShowNotification("Clippy", "Settings saved. Encoder settings will apply on next session.");
+
+        // Last, so it is the one left on screen.
+        if (notice is not null)
+            ShowNotification("Clippy", notice);
     }
 
     /// <summary>

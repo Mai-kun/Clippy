@@ -32,6 +32,8 @@ internal static class SmokeTest
         failures += Check("Clip stamp: duration rounds to the nearest second", ClipDurationRounding);
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
         failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
+        failures += Check("Config: a tray change leaves the rest of the file alone", ConfigTrayChange);
+        failures += Check("Config: a broken file is kept and reported", ConfigBrokenFile);
 
         Console.WriteLine(failures == 0 ? "SMOKE: OK" : $"SMOKE: FAILED ({failures})");
         return failures;
@@ -282,6 +284,155 @@ private static void FolderPickerApartment()
         {
             Directory.Delete(folder, recursive: true);
         }
+    }
+
+    private static void WithConfigFile(string? content, Action<string> action)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), $"clippy-config-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var path = Path.Combine(folder, "config.json");
+            if (content is not null)
+                File.WriteAllText(path, content);
+            action(path);
+            if (File.Exists(path + ".tmp"))
+                throw new InvalidOperationException("the temporary file was left behind");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>The tray as the menu uses it, minus the icon: notifications go nowhere without one.</summary>
+    private static void ClickBitrate(ClippyConfig config, int mbps)
+    {
+        using var tray = new TrayIcon(config, Path.GetTempPath, () => { });
+        tray.ApplySetting("Bitrate", $"{mbps} Mbps", c => c.VideoBitrateMbps = mbps, live: false);
+    }
+
+    /// <summary>
+    /// The config is read once and the tray lives for days, so by the time something is clicked the
+    /// file may hold edits the process has never seen. Everything but the clicked value has to come
+    /// out byte for byte: edits, comments, keys this version does not know.
+    /// </summary>
+    private static void ConfigTrayChange()
+    {
+        const string before = """
+            {
+              // the big disk
+              "OutputFolder": "D:\\Клипы", /* moved */
+              "ShortClipSeconds": 30,
+              "FutureSetting": { "VideoBitrateMbps": 1, "list": [1, 2,] },
+              "VideoBitrateMbps": 6, // enough for 1080p
+            }
+            """;
+
+        WithConfigFile(before, path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect(config.Problem, null, "problem with a good file");
+
+            var edited = before.Replace("\"ShortClipSeconds\": 30", "\"ShortClipSeconds\": 45");
+            File.WriteAllText(path, edited);
+            ClickBitrate(config, 12);
+            edited = edited.Replace("\"VideoBitrateMbps\": 6", "\"VideoBitrateMbps\": 12");
+            Expect(File.ReadAllText(path), edited, "file after a click");
+            Expect(config.VideoBitrateMbps, 12, "bitrate in memory");
+
+            // The menu still says 12 while the file was edited to 20: picking 12 is a change.
+            File.WriteAllText(path, edited.Replace("\"VideoBitrateMbps\": 12", "\"VideoBitrateMbps\": 20"));
+            ClickBitrate(config, 12);
+            Expect(File.ReadAllText(path), edited, "file after picking the value already in memory");
+
+            // The assign-then-Save form, which the Linux tray uses, and a key the file does not have.
+            config.LongClipHotkey = "F10";
+            config.Save();
+            edited = edited.Replace("12, // enough", "12,\n  \"LongClipHotkey\": \"F10\", // enough".ReplaceLineEndings(
+                before.Contains("\r\n") ? "\r\n" : "\n"));
+            Expect(File.ReadAllText(path), edited, "file after adding a key");
+            Expect(ClippyConfig.LoadFrom(path).LongClipHotkey, "F10", "added key read back");
+        });
+
+        WithConfigFile("{}", path =>
+        {
+            ClickBitrate(ClippyConfig.LoadFrom(path), 8);
+            Expect(ClippyConfig.LoadFrom(path).VideoBitrateMbps, 8, "bitrate added to an empty object");
+        });
+
+        // The example is what users are told to copy, so it is the file this has to work on.
+        var example = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "config.example.json"));
+        WithConfigFile(example, path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect(config.Problem, null, "problem with config.example.json");
+            ClickBitrate(config, 25);
+            Expect(File.ReadAllText(path), example.Replace("\"VideoBitrateMbps\": 6", "\"VideoBitrateMbps\": 25"),
+                "config.example.json after a click");
+        });
+
+        WithConfigFile(null, path =>
+        {
+            ClippyConfig.LoadFrom(path);
+            var text = File.ReadAllText(path);
+            if (!text.Contains("\"VideoBitrateMbps\": 6") || text.Contains("Problem"))
+                throw new InvalidOperationException($"unexpected default file: {text}");
+        });
+
+        Console.WriteLine("       comments, unknown keys and edits made on disk survive a click");
+    }
+
+    /// <summary>
+    /// A missing comma used to cost the user their whole config: the load fell back to the defaults,
+    /// and the next click in the tray wrote those over the file.
+    /// </summary>
+    private static void ConfigBrokenFile()
+    {
+        const string broken = "{\n  \"OutputFolder\": \"D:\\\\Clips\"\n  \"VideoBitrateMbps\": 20\n}";
+        WithConfigFile(broken, path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            if (config.Problem is not { } problem || !problem.Contains("line 3"))
+                throw new InvalidOperationException($"the user is not told where the mistake is: '{config.Problem}'");
+            Expect(File.ReadAllText(path), broken, "broken file after a load");
+
+            File.WriteAllText(path + ".bad", "an earlier one");
+            ClickBitrate(config, 12);
+            Expect(File.ReadAllText(path + ".bad"), "an earlier one", "earlier copy");
+            Expect(File.ReadAllText(path + ".bad2"), broken, "copy of the broken file");
+            Expect(ClippyConfig.LoadFrom(path).VideoBitrateMbps, 12, "bitrate in the new file");
+
+            // The same mistake again needs no second copy.
+            File.WriteAllText(path, broken);
+            ClickBitrate(config, 8);
+            if (File.Exists(path + ".bad3"))
+                throw new InvalidOperationException("an identical copy was made twice");
+        });
+
+        // One value of the wrong type costs that value only, and the file is not rewritten for it.
+        const string wrongType = "{ \"VideoBitrateMbps\": 20, \"PlaySoundNotification\": \"yes\", \"LongClipHotkey\": \"F10\" }";
+        WithConfigFile(wrongType, path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect(config.VideoBitrateMbps, 20, "bitrate beside a wrong value");
+            if (config.Problem?.Contains("PlaySoundNotification") != true)
+                throw new InvalidOperationException($"the wrong value is not named: '{config.Problem}'");
+            ClickBitrate(config, 12);
+            Expect(File.ReadAllText(path), wrongType.Replace("20", "12"), "file after a click");
+        });
+
+        // Written by an editor that saves in the local code page: the edit cannot keep those bytes.
+        WithConfigFile(null, path =>
+        {
+            byte[] ansi = [.. "{ \"VideoBitrateMbps\": 6 } // "u8, 0xCA, 0xEB, 0xE8, 0xEF];
+            File.WriteAllBytes(path, ansi);
+            ClickBitrate(ClippyConfig.LoadFrom(path), 12);
+            if (!File.ReadAllBytes(path + ".bad").AsSpan().SequenceEqual(ansi))
+                throw new InvalidOperationException("the original bytes were not kept");
+        });
+
+        Console.WriteLine("       kept as .bad without touching an earlier copy; a wrong value costs only itself");
     }
 
     /// <summary>
