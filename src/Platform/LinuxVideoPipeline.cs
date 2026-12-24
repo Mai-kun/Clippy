@@ -50,7 +50,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
     private Process? gst;
     private Process? ffmpeg;
-    private StreamWriter? ffmpegDebugLog;
+    private LinuxDebugLog? ffmpegDebugLog;
     private string? fifoPath;
     private readonly Stopwatch stopwatch;
     private readonly LinuxPipelineSupervisor supervisor;
@@ -740,7 +740,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         if (ffmpeg is null)
             return false;
 
-        OpenDebugLog(ffmpeg, LogPaths.Resolve(startLogDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
+        ffmpegDebugLog?.Dispose();
+        ffmpegDebugLog = LinuxDebugLog.Attach(ffmpeg, LogPaths.Resolve(startLogDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
 
         // Same probe idea as everywhere else: a rejected encoder exits within milliseconds.
         if (!encoderName.StartsWith("libx", StringComparison.OrdinalIgnoreCase))
@@ -755,7 +756,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                     $"{ffmpeg.ExitCode}). Falling back to {encoderName}.");
                 ffmpeg.Dispose();
                 ffmpeg = null;
-                CloseDebugLog();
                 return StartFfmpegX11Grab(config);
             }
         }
@@ -836,7 +836,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             if (process is null)
                 return null;
 
-            OpenDebugLog(process, LogPaths.Resolve(logDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
+            ffmpegDebugLog?.Dispose();
+            ffmpegDebugLog = LinuxDebugLog.Attach(process, LogPaths.Resolve(logDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
             return process;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
@@ -978,7 +979,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             gst?.Dispose();
             ffmpeg = null;
             gst = null;
-            CloseDebugLog();
+            ffmpegDebugLog?.Dispose();
+            ffmpegDebugLog = null;
             if (fifoPath is not null)
             {
                 try { File.Delete(fifoPath); } catch (Exception) { /* never created */ }
@@ -1040,43 +1042,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// <summary>Blocks until the drain has consumed what ffmpeg emitted. The drain thread exits of its own when stdout closes.</summary>
     public void WaitForDrain(TimeSpan timeout)
     {
-    }
-
-    /// <summary>The log of the current ffmpeg, whose stderr reader may still be delivering a last line.</summary>
-    private void OpenDebugLog(Process process, string path)
-    {
-        CloseDebugLog();
-        try
-        {
-            var log = LogPaths.CreateCapped(path);
-            ffmpegDebugLog = log;
-            process.ErrorDataReceived += (_, e) =>
-            {
-                if (e.Data is null)
-                    return;
-                lock (log)
-                {
-                    if (ffmpegDebugLog == log)
-                        log.WriteLine(e.Data);
-                }
-            };
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Console.WriteLine($"Video: no ffmpeg debug log this time ({ex.Message}).");
-        }
-        process.BeginErrorReadLine();
-    }
-
-    private void CloseDebugLog()
-    {
-        if (ffmpegDebugLog is not { } log)
-            return;
-        lock (log)
-        {
-            ffmpegDebugLog = null;
-            log.Dispose();
-        }
     }
 
     public void Dispose() => supervisor.Stop();
