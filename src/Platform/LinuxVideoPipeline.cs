@@ -288,6 +288,18 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         }
 
         // Path 2: capture and encode in two processes, pixels through a FIFO.
+        //
+        // The encoder is settled before gst starts. An ffmpeg that opens the FIFO and then gives up
+        // on its encoder takes gst down with a broken pipe, and the next ffmpeg would wait forever
+        // for somebody to open the other end.
+        var encoderName = DesiredFfmpegEncoder(config);
+        if (!IsSoftware(encoderName) && !FfmpegCanEncode(encoderName, config.VideoBitrateMbps))
+        {
+            var failed = encoderName;
+            encoderName = SoftwareEncoder(IsHevc);
+            Console.WriteLine($"Video: {failed} is not available on this machine. Falling back to {encoderName}.");
+        }
+
         MakeVideoFifo();
         var fifo = fifoPath!;
         gst = directCapture
@@ -318,34 +330,68 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         }
         Console.WriteLine($"Video: capture {Width}x{Height} at {Framerate:F0} fps via pipewiresrc fd={pipeWireFd}.");
 
-        var encoderName = DesiredFfmpegEncoder(config);
         ffmpeg = StartFfmpeg(encoderName, config.VideoBitrateMbps, fifo, startLogDirectory);
         if (ffmpeg is null)
             return false;
-
-        // Same probe idea as the Windows StartWithFallback: a rejected encoder (no GPU, no module)
-        // makes ffmpeg exit within milliseconds, so a short window is a reliable signal.
-        if (!encoderName.StartsWith("libx", StringComparison.OrdinalIgnoreCase))
-        {
-            if (supervisor.WaitOrStopped(700))
-                return false;
-            if (ffmpeg.HasExited)
-            {
-                var failed = encoderName;
-                encoderName = SoftwareEncoder(IsHevc);
-                Console.WriteLine($"Video: {failed} is not available on this machine (ffmpeg exited with " +
-                    $"{ffmpeg.ExitCode}). Falling back to {encoderName}.");
-                ffmpeg.Dispose();
-                ffmpeg = StartFfmpeg(encoderName, config.VideoBitrateMbps, fifo, startLogDirectory);
-                if (ffmpeg is null)
-                    return false;
-            }
-        }
 
         Console.WriteLine($"Video: encoding {Width}x{Height} [{encoderName}] at {config.VideoBitrateMbps} Mbit/s, " +
             $"GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
         StartDrain(ffmpeg.StandardOutput.BaseStream, startRing);
         return true;
+    }
+
+    private static bool IsSoftware(string encoderName) =>
+        encoderName.StartsWith("libx", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Encodes one black picture of the real size with the real arguments and throws it away. That
+    /// ffmpeg was built with NVENC says nothing about this machine having an NVIDIA GPU. Asked on
+    /// every start rather than remembered: right after a resume the answer can be a passing no.
+    /// </summary>
+    private bool FfmpegCanEncode(string encoderName, int bitrateMbps)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = FfmpegLocator.Executable,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var argument in new[]
+        {
+            "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{Width}x{Height}", "-i", "/dev/zero",
+            "-frames:v", "1",
+        }
+        .Concat(CodecArguments(encoderName, bitrateMbps))
+        .Concat(["-pix_fmt", "yuv420p", "-f", "null", "-"]))
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        try
+        {
+            using var probe = Process.Start(startInfo);
+            if (probe is null)
+                return false;
+            var errors = DrainGstStderr(probe);
+            if (!probe.WaitForExit(10_000))
+            {
+                probe.Kill(entireProcessTree: true);
+                probe.WaitForExit(3000);
+                return false;
+            }
+            if (probe.ExitCode == 0)
+                return true;
+            while (errors.TryDequeue(out var line))
+                Console.WriteLine($"  {line}");
+            return false;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            Console.WriteLine($"Video: could not start ffmpeg ({ex.GetType().Name}: {ex.Message}).");
+            return false;
+        }
     }
 
     private bool StartNativePipeline(int pipeWireFd, ClippyConfig config)
