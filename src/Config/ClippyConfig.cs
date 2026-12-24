@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -8,7 +9,12 @@ namespace Clippy;
 ///
 /// Every value has a default, so a missing or partial file is always usable: a field that fails to
 /// parse falls back rather than throwing, because a typo in a config file must not stop the recorder
-/// from starting. A malformed file is reported once on the console and then ignored.
+/// from starting. What was wrong is kept in <see cref="Problem"/> for the user to be told.
+///
+/// The file belongs to the user and is read once, so what is in memory can be older than what is on
+/// disk. Writing therefore never puts the whole object back: only the values that were changed here
+/// are replaced in the text of the file, and comments, unknown keys and edits made since stay as they
+/// are.
 /// </summary>
 public sealed class ClippyConfig
 {
@@ -208,15 +214,56 @@ public sealed class ClippyConfig
         AllowTrailingCommas = true,
     };
 
+    private static readonly JsonDocumentOptions DocumentOptions = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    /// <summary>One writer at a time: on Linux the menu and the folder picker save from different threads.</summary>
+    private static readonly Lock WriteGate = new();
+
+    /// <summary>The file this config was read from and is written to; only a test points it elsewhere.</summary>
+    private string file = Path;
+
     /// <summary>
-    /// Loads the config, or returns the defaults when the file is absent. Never throws.
+    /// The values the file is known to hold as far as this object goes, as JSON text by key. Whatever
+    /// differs from it is what was changed here and has to be written.
+    /// </summary>
+    private Dictionary<string, string> synced = [];
+
+    /// <summary>What was wrong with the file when it was read, as a sentence for the user; null when nothing was.</summary>
+    internal string? Problem { get; private set; }
+
+    /// <summary>
+    /// Loads the config, or returns the defaults when the file is absent. Never throws. Also applies
+    /// the clips quota, so it is for a recorder that is starting; <see cref="LoadFrom"/> only reads.
     /// </summary>
     public static ClippyConfig Load()
     {
-        var path = Path;
+        var config = LoadFrom(Path);
+        if (config.Problem is { } problem)
+        {
+            // The console is hidden by default, so the log is where this can be found later.
+            UpdateService.LogDiagnostic($"Config: {problem}");
+            // Not with values that are partly a guess: the folder or the limit may be the broken one,
+            // and the quota deletes for good.
+            return config;
+        }
+
+        // At startup as well as after every save. Startup is the half that matters: it is the only
+        // moment the user is not actively recording, so it is the safe time to reclaim a few hundred
+        // megabytes rather than making a save slow down to pay for last week's backlog.
+        ClipsQuota.Enforce(config.ResolveOutputFolder(), config.MaxClipsFolderSizeGB);
+        return config;
+    }
+
+    /// <summary>Reads the config from <paramref name="path"/> with no other effect than creating it when absent.</summary>
+    internal static ClippyConfig LoadFrom(string path)
+    {
         if (!File.Exists(path))
         {
-            var fresh = new ClippyConfig();
+            var fresh = new ClippyConfig { file = path };
             fresh.Save();
             Console.WriteLine(
                 $"Config: no {path}, wrote defaults "
@@ -226,79 +273,328 @@ public sealed class ClippyConfig
             return fresh;
         }
 
+        ClippyConfig? config = null;
+        string? problem;
         try
         {
-            var config =
-                JsonSerializer.Deserialize(
-                    File.ReadAllText(path),
-                    ClippyConfigContext.Default.ClippyConfig
-                ) ?? new ClippyConfig();
-
-            // A negative clip length would make ExportClip slice an empty window, and a hotkey that
-            // is not a function key can never be pressed, so both are corrected here.
-            if (config.ShortClipSeconds <= 0)
-                config.ShortClipSeconds = 30;
-            if (config.LongClipSeconds <= 0)
-                config.LongClipSeconds = 180;
-            if (!TryParseHotkey(config.ShortClipHotkey, out _))
-                config.ShortClipHotkey = "F8";
-            if (!TryParseHotkey(config.LongClipHotkey, out _))
-                config.LongClipHotkey = "F9";
-            if (config.MaxClipsFolderSizeGB is not (0 or 10 or 20 or 30 or 50))
-                config.MaxClipsFolderSizeGB = 0;
-            if (string.IsNullOrWhiteSpace(config.OutputFolder))
-                config.OutputFolder = "clips";
-            if (string.IsNullOrWhiteSpace(config.LogsFolder))
-                config.LogsFolder = "logs";
-            if (string.IsNullOrWhiteSpace(config.MicrophoneDevice))
-                config.MicrophoneDevice = "default";
-            if (
-                config.VideoBitrateMbps < MinVideoBitrateMbps
-                || config.VideoBitrateMbps > MaxVideoBitrateMbps
-            )
-                config.VideoBitrateMbps = 6;
-            // A codec this build cannot produce falls back to the default rather than reaching the
-            // encoder: a typo in a config file must not stop the recorder, same as everywhere else.
-            if (!SupportedVideoCodecs.Contains(config.VideoCodec, StringComparer.OrdinalIgnoreCase))
-                config.VideoCodec = "hevc";
-            // An unknown notification style falls back to the overlay default, same rationale as the
-            // codec: a typo must not stop the recorder, it just picks the default look.
-            if (!SupportedNotificationTypes.Contains(config.NotificationType, StringComparer.OrdinalIgnoreCase))
-                config.NotificationType = "overlay";
-
-            // At startup as well as after every save. Startup is the half that matters: it is the only
-            // moment the user is not actively recording, so it is the safe time to reclaim a few hundred
-            // megabytes rather than making a save slow down to pay for last week's backlog.
-            ClipsQuota.Enforce(config.ResolveOutputFolder(), config.MaxClipsFolderSizeGB);
-
-            return config;
-        }
-        catch (Exception ex)
-            when (ex is JsonException or IOException or UnauthorizedAccessException)
-        {
-            Console.WriteLine($"Config: {path} could not be read ({ex.Message}), using defaults.");
-            return new ClippyConfig();
-        }
-    }
-
-    /// <summary>Writes the current values so the file can be edited by hand.</summary>
-    public void Save()
-    {
-        try
-        {
-            // Straight through the source-generated context. JsonSerializer.Serialize(this, options)
-            // is annotated RequiresUnreferencedCode/RequiresDynamicCode and is a real IL2026/IL3050
-            // AOT warning; the JsonTypeInfo overload is the AOT-safe one.
-            File.WriteAllText(
-                Path,
-                JsonSerializer.Serialize(this, ClippyConfigContext.Default.ClippyConfig)
-            );
+            config = Parse(File.ReadAllText(path), out problem);
+            if (config is null)
+                problem = $"config.json {problem}, so the default settings are in use. The file was not changed.";
+            else if (problem is not null)
+                problem = $"config.json: {problem} could not be used and has its default value.";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Running from a read-only location is normal; defaults are used and recording proceeds.
-            Console.WriteLine($"Config: could not write {Path} ({ex.Message}).");
+            problem = $"config.json could not be read, so the default settings are in use ({ex.Message}).";
         }
+
+        if (problem is not null)
+            Console.WriteLine($"Config: {problem}");
+
+        config ??= new ClippyConfig();
+        config.file = path;
+        config.Problem = problem;
+        config.Normalize();
+        // After the corrections: a value corrected in memory is not something the user changed, and
+        // writing it back would be an edit nobody asked for.
+        config.synced = Values(config);
+        return config;
+    }
+
+    /// <summary>
+    /// Reads the values out of the text. Null when it is not JSON at all, with <paramref name="problem"/>
+    /// saying where it breaks. A single value of the wrong type costs only itself: it keeps its default
+    /// and <paramref name="problem"/> names it.
+    /// </summary>
+    private static ClippyConfig? Parse(string text, out string? problem)
+    {
+        problem = null;
+        try
+        {
+            using var document = JsonDocument.Parse(text, DocumentOptions);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                problem = "is not a list of settings in { }";
+                return null;
+            }
+
+            try
+            {
+                return JsonSerializer.Deserialize(text, ClippyConfigContext.Default.ClippyConfig);
+            }
+            catch (JsonException)
+            {
+                // Some value has the wrong type; which one is worked out below.
+            }
+
+            var known = ClippyConfigContext.Default.ClippyConfig.Properties.Select(p => p.Name).ToHashSet();
+            var good = new List<string>();
+            var bad = new List<string>();
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (!known.Contains(property.Name))
+                    continue;
+
+                var entry = $"\"{property.Name}\":{property.Value.GetRawText()}";
+                try
+                {
+                    JsonSerializer.Deserialize($"{{{entry}}}", ClippyConfigContext.Default.ClippyConfig);
+                    good.Add(entry);
+                }
+                catch (JsonException)
+                {
+                    bad.Add(property.Name);
+                }
+            }
+
+            problem = string.Join(", ", bad);
+            return JsonSerializer.Deserialize(
+                $"{{{string.Join(',', good)}}}", ClippyConfigContext.Default.ClippyConfig);
+        }
+        catch (JsonException ex)
+        {
+            problem = ex.LineNumber is { } line ? $"has a mistake near line {line + 1}" : "is not valid JSON";
+            return null;
+        }
+    }
+
+    /// <summary>Replaces values that parse but cannot work.</summary>
+    private void Normalize()
+    {
+        // A negative clip length would make ExportClip slice an empty window, and a hotkey that
+        // is not a function key can never be pressed, so both are corrected here.
+        if (ShortClipSeconds <= 0)
+            ShortClipSeconds = 30;
+        if (LongClipSeconds <= 0)
+            LongClipSeconds = 180;
+        if (!TryParseHotkey(ShortClipHotkey, out _))
+            ShortClipHotkey = "F8";
+        if (!TryParseHotkey(LongClipHotkey, out _))
+            LongClipHotkey = "F9";
+        if (MaxClipsFolderSizeGB is not (0 or 10 or 20 or 30 or 50))
+            MaxClipsFolderSizeGB = 0;
+        if (string.IsNullOrWhiteSpace(OutputFolder))
+            OutputFolder = "clips";
+        if (string.IsNullOrWhiteSpace(LogsFolder))
+            LogsFolder = "logs";
+        if (string.IsNullOrWhiteSpace(MicrophoneDevice))
+            MicrophoneDevice = "default";
+        if (VideoBitrateMbps < MinVideoBitrateMbps || VideoBitrateMbps > MaxVideoBitrateMbps)
+            VideoBitrateMbps = 6;
+        // A codec this build cannot produce falls back to the default rather than reaching the
+        // encoder: a typo in a config file must not stop the recorder, same as everywhere else.
+        if (!SupportedVideoCodecs.Contains(VideoCodec, StringComparer.OrdinalIgnoreCase))
+            VideoCodec = "hevc";
+        // An unknown notification style falls back to the overlay default, same rationale as the
+        // codec: a typo must not stop the recorder, it just picks the default look.
+        if (!SupportedNotificationTypes.Contains(NotificationType, StringComparer.OrdinalIgnoreCase))
+            NotificationType = "overlay";
+    }
+
+    /// <summary>
+    /// Writes what was changed on this object since it was loaded or last saved, and nothing else.
+    /// Creates the file with every value in it when there is none, so it can be edited by hand.
+    /// </summary>
+    public void Save()
+    {
+        if (Write(Changes(synced, Values(this))) is { } notice)
+            UpdateService.LogDiagnostic($"Config: {notice}");
+    }
+
+    /// <summary>
+    /// Applies one choice of the user's, here and in the file. Returns null, or a sentence for the user
+    /// when the file could not simply be updated.
+    /// </summary>
+    /// <remarks>
+    /// The change is also tried on what the file holds right now. Picking the value that is already in
+    /// force here is still a change when the file says something else by now, and comparing this object
+    /// with itself would miss it.
+    /// </remarks>
+    public string? Update(Action<ClippyConfig> change)
+    {
+        change(this);
+        var changes = Changes(synced, Values(this));
+        try
+        {
+            if (File.Exists(file) && Parse(File.ReadAllText(file), out _) is { } onDisk)
+            {
+                var before = Values(onDisk);
+                change(onDisk);
+                foreach (var (key, value) in Changes(before, Values(onDisk)))
+                    changes[key] = value;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Write runs into the same problem and reports it.
+        }
+
+        return Write(changes);
+    }
+
+    // Everything below goes through the source-generated context. JsonSerializer.Serialize(this, options)
+    // is annotated RequiresUnreferencedCode/RequiresDynamicCode and is a real IL2026/IL3050 AOT warning;
+    // the JsonTypeInfo overload is the AOT-safe one.
+    private static Dictionary<string, string> Values(ClippyConfig config) =>
+        JsonSerializer.SerializeToElement(config, ClippyConfigContext.Default.ClippyConfig)
+            .EnumerateObject()
+            .ToDictionary(p => p.Name, p => p.Value.GetRawText());
+
+    private static Dictionary<string, string> Changes(
+        Dictionary<string, string> before, Dictionary<string, string> after) =>
+        after.Where(p => !before.TryGetValue(p.Key, out var old) || old != p.Value).ToDictionary();
+
+    /// <summary>Puts the changed values into the file. Returns null, or what the user should know.</summary>
+    private string? Write(Dictionary<string, string> changes)
+    {
+        lock (WriteGate)
+        {
+            try
+            {
+                string? notice = null;
+                string content;
+                Encoding encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+                if (!File.Exists(file))
+                {
+                    content = JsonSerializer.Serialize(this, ClippyConfigContext.Default.ClippyConfig);
+                }
+                else
+                {
+                    string text;
+                    using (var reader = new StreamReader(file, encoding, detectEncodingFromByteOrderMarks: true))
+                    {
+                        text = reader.ReadToEnd();
+                        encoding = reader.CurrentEncoding;
+                    }
+
+                    if (Parse(text, out _) is null)
+                    {
+                        // There is nothing to put a value into, so the file has to be written anew --
+                        // but what is in it is the user's work, one missing comma away from being right.
+                        var copy = KeepCopy();
+                        notice = $"config.json could not be read. It was kept as {copy} and a new one was written.";
+                        content = JsonSerializer.Serialize(this, ClippyConfigContext.Default.ClippyConfig);
+                    }
+                    else
+                    {
+                        content = changes.Aggregate(text, (current, change) => SetValue(current, change.Key, change.Value));
+                        // Not UTF-8: the bytes behind these characters are already lost in the text.
+                        if (content != text && text.Contains('\uFFFD'))
+                            notice = $"config.json was not saved as UTF-8. The original was kept as {KeepCopy()}.";
+                    }
+
+                    if (content == text)
+                    {
+                        synced = Values(this);
+                        return null;
+                    }
+                }
+
+                ReplaceFile(content, encoding);
+                synced = Values(this);
+                if (notice is not null)
+                    Console.WriteLine($"Config: {notice}");
+                return notice;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Running from a read-only location is normal; recording proceeds with what is in memory.
+                Console.WriteLine($"Config: could not write {file} ({ex.Message}).");
+                return $"The change could not be saved to config.json ({ex.Message}).";
+            }
+        }
+    }
+
+    /// <summary>
+    /// Copies the file beside itself as config.json.bad, or .bad2 and so on when an earlier copy with
+    /// other content is already there. Returns the name of the copy.
+    /// </summary>
+    private string KeepCopy()
+    {
+        for (var n = 1; ; n++)
+        {
+            var copy = n == 1 ? $"{file}.bad" : $"{file}.bad{n}";
+            if (!File.Exists(copy))
+                File.Copy(file, copy);
+            else if (!File.ReadAllBytes(copy).AsSpan().SequenceEqual(File.ReadAllBytes(file)))
+                continue;
+
+            return System.IO.Path.GetFileName(copy);
+        }
+    }
+
+    /// <summary>
+    /// Writes a temporary file and renames it over the real one, so a crash or a full disk in the
+    /// middle leaves the old settings rather than half of the new ones.
+    /// </summary>
+    private void ReplaceFile(string content, Encoding encoding)
+    {
+        // A config.json that is a link into someone's dotfiles stays a link; its target is replaced.
+        var target = File.Exists(file)
+            ? new FileInfo(file).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? file
+            : file;
+        var temporary = target + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(encoding.GetPreamble());
+                stream.Write(encoding.GetBytes(content));
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(temporary, target, overwrite: true);
+        }
+        catch
+        {
+            File.Delete(temporary);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Replaces one top-level value in the text of a config file, or adds it after the last one. Works
+    /// on the text rather than on a parsed tree because the tree has no comments, and the file people
+    /// start from is mostly comments.
+    /// </summary>
+    private static string SetValue(string text, string key, string value)
+    {
+        var utf8 = Encoding.UTF8.GetBytes(text);
+        var reader = new Utf8JsonReader(utf8, new JsonReaderOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true,
+        });
+
+        reader.Read(); // the opening brace
+        var lastEnd = (int)reader.BytesConsumed;
+        var empty = true;
+        Range? found = null;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            var matches = reader.ValueTextEquals(key);
+            reader.Read();
+            var start = (int)reader.TokenStartIndex;
+            reader.Skip();
+            lastEnd = (int)reader.BytesConsumed;
+            empty = false;
+            // No early exit: of two entries with one name, the last is the one a load uses.
+            if (matches)
+                found = start..lastEnd;
+        }
+
+        if (found is { } range)
+            return Encoding.UTF8.GetString(utf8[..range.Start]) + value + Encoding.UTF8.GetString(utf8[range.End..]);
+
+        // UseHevc and its kin are written out with the rest but never read back. Where they are present
+        // they are kept true to the setting they come from; there is no reason to add them.
+        if (ClippyConfigContext.Default.ClippyConfig.Properties.First(p => p.Name == key).Set is null)
+            return text;
+
+        var newline = text.Contains("\r\n") ? "\r\n" : "\n";
+        return Encoding.UTF8.GetString(utf8[..lastEnd])
+            + $"{(empty ? "" : ",")}{newline}  \"{key}\": {value}{(empty ? newline : "")}"
+            + Encoding.UTF8.GetString(utf8[lastEnd..]);
     }
 
     /// <summary>

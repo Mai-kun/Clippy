@@ -153,7 +153,7 @@ Right-click the tray icon next to the clock:
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
 
-Settings apply on the fly and `config.json` is rewritten on disk automatically.
+Settings apply on the fly and are saved to `config.json` automatically. Only the value you changed is written: your comments and manual edits stay. If the file has a mistake that makes it unreadable, Clippy says so, runs on the defaults, and keeps your file as `config.json.bad` before writing a new one.
 
 ---
 
