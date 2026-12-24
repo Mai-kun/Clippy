@@ -37,18 +37,26 @@ internal interface ILoopbackEndpoints
     (string Id, bool IsFallback) Resolve(string? target);
 
     ILoopbackRecorder Open(string deviceId, string reason);
+
+    /// <summary>
+    /// Reports changes until disposed. The callbacks run on a Windows audio thread that holds a lock of
+    /// its own: they must return at once and not call back into the audio API.
+    /// </summary>
+    IDisposable Watch(Action defaultChanged, Action deviceArrived);
 }
 
 /// <summary>How long the supervisor waits; the self-test shortens it.</summary>
 /// <param name="Retries">Pauses before consecutive attempts; the last one repeats for as long as it takes.</param>
 /// <param name="StableAfter">A stream that lived this long starts the next recovery from the first pause.</param>
-internal sealed record LoopbackTimings(TimeSpan[] Retries, TimeSpan StableAfter)
+/// <param name="Settle">How long the devices must stay unchanged before a change is acted on.</param>
+internal sealed record LoopbackTimings(TimeSpan[] Retries, TimeSpan StableAfter, TimeSpan Settle)
 {
     // A USB headset comes back several seconds after wake, and a machine may have no output at all for
     // hours: start fast, slow down, never give up.
     public static readonly LoopbackTimings Default = new(
         [.. new[] { 0.1, 0.25, 0.5, 1, 2, 5, 10 }.Select(s => TimeSpan.FromSeconds(s))],
-        TimeSpan.FromSeconds(10));
+        TimeSpan.FromSeconds(10),
+        TimeSpan.FromSeconds(0.5));
 }
 
 /// <summary>
@@ -86,6 +94,7 @@ internal sealed class LoopbackSupervisor : IDisposable
     private int attempt;
     private long? dueAt;
     private string dueReason = "";
+    private long? settlingSince;
     private string? lastFailure;
 
     // Held while a packet is handled, so that once a stream has been replaced here none of its packets
@@ -155,11 +164,76 @@ internal sealed class LoopbackSupervisor : IDisposable
         }
     }
 
+    /// <summary>The config value for "whatever Windows plays to", which nothing at all also means.</summary>
+    public static bool IsDefault(string? target) =>
+        string.IsNullOrWhiteSpace(target) || string.Equals(target, "default", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Windows plays to another device now, and loopback of the old one goes silent without an error. A
+    /// device the user chose by name is not left for that.
+    /// </summary>
+    private void OnDefaultChanged()
+    {
+        lock (gate)
+        {
+            if (IsDefault(target) || current is not { Ended: false, IsFallback: false })
+                Settle("default output changed");
+        }
+    }
+
+    /// <summary>Worth a look only while the device we want is not the one we have.</summary>
+    private void OnDeviceArrived()
+    {
+        lock (gate)
+        {
+            if (current is not { Ended: false, IsFallback: false })
+                Settle("output device appeared");
+        }
+    }
+
+    /// <summary>
+    /// Asks for an attempt once changes stop coming: plugging in a headset reports several within a few
+    /// hundred milliseconds, and the devices in between are gone before they could be opened. Bounded, so
+    /// a device that keeps flapping cannot postpone it for good. The caller holds gate.
+    /// </summary>
+    private void Settle(string reason)
+    {
+        var now = Environment.TickCount64;
+        var settle = (long)timings.Settle.TotalMilliseconds;
+        if (dueAt is { } pending && settlingSince is null && pending <= now + settle)
+            return;
+
+        settlingSince ??= now;
+        attempt = 0;
+        dueAt = Math.Min(now + settle, settlingSince.Value + (4 * settle));
+        dueReason = reason;
+        Monitor.PulseAll(gate);
+    }
+
     private void Run()
     {
+        IDisposable? watch = null;
+        try
+        {
+            watch = endpoints.Watch(OnDefaultChanged, OnDeviceArrived);
+        }
+        catch (Exception ex)
+        {
+            log($"Audio: Windows does not report device changes ({ex.GetType().Name}: {ex.Message}); " +
+                "a new default output is only followed after the old one is gone.");
+        }
+
         while (WaitForRequest(out var reason))
             Reopen(reason);
 
+        try
+        {
+            watch?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[wasapi] unsubscribing: {ex.GetType().Name}: {ex.Message}");
+        }
         Release(prepared);
         Release(current);
     }
@@ -180,6 +254,7 @@ internal sealed class LoopbackSupervisor : IDisposable
                 if (pause <= 0)
                 {
                     dueAt = null;
+                    settlingSince = null;
                     reason = dueReason;
                     return true;
                 }
@@ -326,6 +401,7 @@ internal sealed class LoopbackSupervisor : IDisposable
         if (dueAt is { } earlier && earlier <= due)
             return;
         dueAt = due;
+        settlingSince = null;
         dueReason = reason;
         Monitor.PulseAll(gate);
     }

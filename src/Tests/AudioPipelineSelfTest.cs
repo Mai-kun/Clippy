@@ -35,6 +35,7 @@ internal static class AudioPipelineSelfTest
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
+        FollowsDefaultDevice();
         StopsWhileBusy();
     }
 
@@ -437,7 +438,8 @@ internal static class AudioPipelineSelfTest
 
     private static readonly LoopbackTimings Fast = new(
         [TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(5), TimeSpan.FromMilliseconds(20)],
-        TimeSpan.FromMilliseconds(200));
+        TimeSpan.FromMilliseconds(200),
+        TimeSpan.FromMilliseconds(100));
 
     /// <summary>
     /// Behaves like NAudio's WasapiRecorder where it matters: packets and the end of the stream arrive on
@@ -512,8 +514,18 @@ internal static class AudioPipelineSelfTest
             if (target is not null && Devices.ContainsKey(target))
                 return (target, false);
             return Devices.ContainsKey(Default)
-                ? (Default, target is not null)
+                ? (Default, !LoopbackSupervisor.IsDefault(target))
                 : throw new COMException("Element not found.", unchecked((int)0x80070490));
+        }
+
+        public Action? DefaultChanged;
+        public Action? DeviceArrived;
+
+        public IDisposable Watch(Action defaultChanged, Action deviceArrived)
+        {
+            DefaultChanged = defaultChanged;
+            DeviceArrived = deviceArrived;
+            return new MemoryStream();
         }
 
         public ILoopbackRecorder Open(string deviceId, string reason)
@@ -630,6 +642,61 @@ internal static class AudioPipelineSelfTest
         rig.ExpectSoundFrom("headset", "once it starts");
 
         Console.WriteLine("       device: 50 switches under load, a failed one keeps the old device");
+    }
+
+    private static void FollowsDefaultDevice()
+    {
+        using (var rig = new Rig("default", "speakers", "headset", "monitor"))
+        {
+            rig.ExpectSoundFrom("speakers", "at the start");
+
+            // As Windows reports a headset being plugged in: the default hops over the monitor.
+            var opened = rig.Endpoints.Opened.Count;
+            foreach (var device in new[] { "monitor", "speakers", "monitor", "headset", "headset" })
+            {
+                rig.Endpoints.Default = device;
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                rig.Endpoints.DefaultChanged!();
+                Require(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds < 50, "the notification callback blocked");
+                Thread.Sleep(5);
+            }
+            rig.ExpectSoundFrom("headset", "after it became the default");
+            Require(rig.Endpoints.Opened.Count == opened + 1, $"{rig.Endpoints.Opened.Count - opened} devices were opened for one change");
+
+            // Reported, but still the same device.
+            rig.Endpoints.DefaultChanged!();
+            Thread.Sleep(250);
+            Require(rig.Endpoints.Opened.Count == opened + 1, "the same device was reopened");
+
+            // A device that keeps flapping cannot postpone the switch for good.
+            rig.Endpoints.Default = "monitor";
+            Require(SpinWait.SpinUntil(() =>
+            {
+                rig.Endpoints.DefaultChanged!();
+                Thread.Sleep(10);
+                return rig.Endpoints.Last.DeviceId == "monitor";
+            }, 3000), "constant notifications kept the switch from happening");
+        }
+
+        // Chosen by name: the default is none of its business until the chosen device is gone.
+        using (var rig = new Rig("headset", "speakers", "headset", "monitor"))
+        {
+            rig.ExpectSoundFrom("headset", "at the start");
+            rig.Endpoints.Default = "monitor";
+            rig.Endpoints.DefaultChanged!();
+            rig.Endpoints.DeviceArrived!();
+            Thread.Sleep(250);
+            Require(rig.Endpoints.Opened.Count == 1, "a chosen device was left because the default changed");
+
+            rig.Endpoints.Devices.TryRemove("headset", out _);
+            rig.Endpoints.Last.Fail(new COMException("gone", unchecked((int)0x88890004)));
+            rig.ExpectSoundFrom("monitor", "standing in for the unplugged headset");
+            rig.Endpoints.Devices["headset"] = Stereo;
+            rig.Endpoints.DeviceArrived!();
+            rig.ExpectSoundFrom("headset", "after it was plugged in again");
+        }
+
+        Console.WriteLine("       device: the default is followed once it settles, a chosen device is kept and returned to");
     }
 
     private static void StopsWhileBusy()
