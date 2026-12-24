@@ -133,6 +133,10 @@ internal sealed partial class OverlayNotification : IDisposable
     private nint dib;
     private nint oldBitmap;
     private nint bitsPtr;
+    // The size the DIB was made at. Width and Height are what the next card wants, and Layout() puts
+    // them back to the design size on every show, so they say nothing about the bitmap in memDc.
+    private int bitmapWidth;
+    private int bitmapHeight;
     private nint borderBrush;
     private nint bgBrush;
     private nint trackBrush;
@@ -310,9 +314,9 @@ internal sealed partial class OverlayNotification : IDisposable
     }
 
     /// <summary>
-    /// Rebuilds everything whose size depends on the target monitor's DPI: the DIB and the two fonts.
-    /// Called when the DPI changes, which means a new card on another monitor, or a resolution change
-    /// under a running Clippy. Stretching a 320 px bitmap to 640 would be the blurry result DPI
+    /// Rebuilds the DIB at the card's current size, and the fonts and brushes with it. Called when the
+    /// DPI changes, which means a new card on another monitor, or a resolution change under a running
+    /// Clippy, and when a card needs another size than the last one. Stretching a 320 px bitmap to 640 would be the blurry result DPI
     /// awareness exists to avoid, so the pixels are redrawn at the real size instead.
     /// </summary>
     private unsafe void ResizeGraphics()
@@ -326,11 +330,9 @@ internal sealed partial class OverlayNotification : IDisposable
             DeleteObject(dib);
             dib = 0;
             bitsPtr = 0;
+            bitmapWidth = bitmapHeight = 0;
         }
-        if (titleFont != 0) { DeleteObject(titleFont); titleFont = 0; }
-        if (messageFont != 0) { DeleteObject(messageFont); messageFont = 0; }
-        if (borderBrush != 0) { DeleteObject(borderBrush); borderBrush = 0; }
-        if (bgBrush != 0) { DeleteObject(bgBrush); bgBrush = 0; }
+        FreeFontsAndBrushes();
 
         var header = new BitmapInfoHeader
         {
@@ -344,7 +346,11 @@ internal sealed partial class OverlayNotification : IDisposable
 
         dib = CreateDIBSection(memDc, &header, 0, out bitsPtr, 0, 0);
         if (dib != 0 && bitsPtr != 0)
+        {
             oldBitmap = SelectObject(memDc, dib);
+            bitmapWidth = Width;
+            bitmapHeight = Height;
+        }
 
         borderBrush = CreateSolidBrush(BorderColor);
         bgBrush = CreateSolidBrush(BgColor);
@@ -371,6 +377,12 @@ internal sealed partial class OverlayNotification : IDisposable
         }
 
         if (dib != 0) { DeleteObject(dib); dib = 0; }
+        FreeFontsAndBrushes();
+    }
+
+    /// <summary>One list for the resize and the teardown: two would drift apart, and what a resize misses leaks per card.</summary>
+    private void FreeFontsAndBrushes()
+    {
         if (borderBrush != 0) { DeleteObject(borderBrush); borderBrush = 0; }
         if (bgBrush != 0) { DeleteObject(bgBrush); bgBrush = 0; }
         if (trackBrush != 0) { DeleteObject(trackBrush); trackBrush = 0; }
@@ -554,18 +566,7 @@ internal sealed partial class OverlayNotification : IDisposable
         // noticed -- the DIB and fonts cannot be resized after the fact, they have to be rebuilt.
         var payload = pendingPayload;
         var monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
-        var dpi = MonitorDpi(monitor);
-        Layout(dpi);
-        if (dpi != graphicsDpi)
-        {
-            graphicsDpi = dpi;
-            ResizeGraphics();
-        }
-
-        // The card grows before the work area is consulted, so the position below uses the final
-        // width: text wider than the design width widens the card (up to the screen), and a bar
-        // payload adds its zone to the height.
-        ApplyPayloadSize(payload, WorkAreaWidthOf(monitor));
+        LayoutCard(payload, MonitorDpi(monitor), monitor);
 
         var work = WorkAreaOf(monitor);
         posX = work.right - Margin - Width;
@@ -597,6 +598,23 @@ internal sealed partial class OverlayNotification : IDisposable
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TimerId, TimerIntervalMs, 0);
         Paint();
+    }
+
+    /// <summary>
+    /// Everything about a new card's size: the design units at this DPI, the bitmap and fonts to match,
+    /// then the growth its own text and bar ask for. Before the position is worked out, because that
+    /// needs the final width.
+    /// </summary>
+    private void LayoutCard(NotificationPayload payload, uint dpi, nint monitor)
+    {
+        Layout(dpi);
+        if (dpi != graphicsDpi)
+        {
+            graphicsDpi = dpi;
+            ResizeGraphics();
+        }
+
+        ApplyPayloadSize(payload, WorkAreaWidthOf(monitor));
     }
 
     /// <summary>The work area's width, the card's growth ceiling: never wider than its screen.</summary>
@@ -636,12 +654,13 @@ internal sealed partial class OverlayNotification : IDisposable
         var wanted = TextX * 2 + Math.Max(titleW, messageW);
         var targetWidth = Math.Clamp(wanted, Scaled(BaseWidth), Math.Max(Scaled(BaseWidth), maxWidth));
 
-        if (targetWidth != Width || targetHeight != Height)
-        {
-            Width = targetWidth;
-            Height = targetHeight;
+        // Against the bitmap, not against Width and Height: those were just reset to the design size,
+        // so a plain card after a wide one looked unchanged and was drawn into the wide bitmap, its rows
+        // cut at the wrong length.
+        Width = targetWidth;
+        Height = targetHeight;
+        if (bitmapWidth != Width || bitmapHeight != Height)
             ResizeGraphics();
-        }
     }
 
     /// <summary>The rendered widths of the two lines, via GDI on the card's own fonts.</summary>
@@ -905,6 +924,39 @@ internal sealed partial class OverlayNotification : IDisposable
         new Span<byte>((void*)bitsPtr, pixels.Length).CopyTo(pixels);
         FreeGraphicsResources();
         return pixels;
+    }
+
+    /// <summary>
+    /// Shows the payloads one after another, sized the way <see cref="BeginShow"/> sizes them, and returns
+    /// the last card as the screen would get it: the pixels are read with the row length the bitmap
+    /// really has, which is what UpdateLayeredWindow does. Off-screen, like <see cref="RenderForTest"/>.
+    /// </summary>
+    internal unsafe byte[] RenderSequenceForTest(params ReadOnlySpan<NotificationPayload> payloads)
+    {
+        Layout(96);
+        CreateGraphicsResources();
+        try
+        {
+            var monitor = MonitorFromWindow(0, MONITOR_DEFAULTTONEAREST);
+            foreach (var payload in payloads)
+            {
+                LayoutCard(payload, 96, monitor);
+                RenderCard(payload);
+            }
+
+            if (bitsPtr == 0 || bitmapWidth < Width || bitmapHeight < Height)
+                throw new InvalidOperationException(
+                    $"a {Width}x{Height} card was left with a {bitmapWidth}x{bitmapHeight} bitmap");
+
+            var pixels = new byte[Width * Height * 4];
+            for (var y = 0; y < Height; y++)
+                new ReadOnlySpan<byte>((byte*)bitsPtr + y * bitmapWidth * 4, Width * 4).CopyTo(pixels.AsSpan(y * Width * 4));
+            return pixels;
+        }
+        finally
+        {
+            FreeGraphicsResources();
+        }
     }
 
     /// <summary>The pixel at (x, y) of a DIB rendered by <see cref="RenderForTest"/>.</summary>

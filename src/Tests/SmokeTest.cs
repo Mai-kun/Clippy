@@ -30,6 +30,7 @@ internal static class SmokeTest
         failures += Check("Overlay: card lands on the target monitor and scales with its DPI", OverlayPlacement);
         failures += Check("Overlay: text block is centred and the border is a hairline", OverlayLayout);
         failures += Check("Overlay: rendered card has a neutral hairline and symmetric insets", OverlayPixels);
+        failures += Check("Overlay: a card looks the same whatever was shown before it", OverlaySequence);
         failures += Check("Clip stamp: duration rounds to the nearest second", ClipDurationRounding);
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
         failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
@@ -838,6 +839,56 @@ private static void FolderPickerApartment()
                           $"of insets {overlay.TextX}..{rightLimit}");
         DumpCard(overlay, pixels);
     }
+
+    /// <summary>
+    /// One window and one bitmap serve every card, and cards differ in size. A plain card has to come
+    /// out pixel for pixel the same as on a fresh window, after a wide one and after a tall one, and
+    /// the resizing in between must not leave GDI objects behind: a process has 10,000 of them, and
+    /// this one runs for days.
+    /// </summary>
+    private static void OverlaySequence()
+    {
+        var plain = new NotificationPayload { Title = "Clip Saved", Subtitle = "0:30 · 12.4 MB" };
+        // Capital Ws: the widest text the 38-character limit lets through.
+        var wide = new NotificationPayload { Title = "Clippy Update", Subtitle = new string('W', 38) };
+        var tall = plain with { Progress = 0.5 };
+
+        using var fresh = new OverlayNotification();
+        var expected = fresh.RenderSequenceForTest(plain);
+        using var overlay = new OverlayNotification();
+        overlay.RenderSequenceForTest(wide);
+        if (overlay.Width <= fresh.Width)
+            throw new InvalidOperationException($"the wide card is only {overlay.Width} px, so it proves nothing");
+        var wideWidth = overlay.Width;
+
+        foreach (var (label, before) in new[] { ("a wide card", wide), ("a card with a bar", tall) })
+        {
+            using var reused = new OverlayNotification();
+            var actual = reused.RenderSequenceForTest(before, plain);
+            Expect(reused.Width, fresh.Width, $"width after {label}");
+            Expect(reused.Height, fresh.Height, $"height after {label}");
+            if (!actual.AsSpan().SequenceEqual(expected))
+            {
+                DumpCard(reused, actual);
+                throw new InvalidOperationException($"a plain card after {label} is drawn differently");
+            }
+        }
+
+        var process = System.Diagnostics.Process.GetCurrentProcess().Handle;
+        var sequence = Enumerable.Repeat(new[] { wide, plain, tall }, 50).SelectMany(p => p).ToArray();
+        overlay.RenderSequenceForTest(plain);
+        var gdiBefore = GetGuiResources(process, 0);
+        overlay.RenderSequenceForTest(sequence);
+        var leaked = GetGuiResources(process, 0) - gdiBefore;
+        if (leaked > 10)
+            throw new InvalidOperationException($"{sequence.Length} cards left {leaked} GDI objects behind");
+
+        Console.WriteLine($"       identical after {wideWidth} px and barred cards; {sequence.Length} cards left {leaked} GDI objects");
+    }
+
+    /// <summary>GR_GDIOBJECTS is 0.</summary>
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int GetGuiResources(nint process, int flags);
 
     private static void ExpectNeutral(int expected, byte r, byte g, byte b, string label)
     {
