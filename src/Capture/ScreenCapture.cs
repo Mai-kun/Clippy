@@ -1584,12 +1584,11 @@ internal sealed partial class ScreenCapture : IDisposable
     /// <summary>
     /// Starts whichever video encoder was asked for, falling back to ffmpeg if it cannot run.
     ///
-    /// The fallback is not a nicety. Media Foundation needs a registered hardware H.264 encoder, and a
-    /// machine without one -- an older laptop, a VM, a driver that has not been installed yet -- is a
-    /// normal thing to run Clippy on. Refusing to record there would be a worse failure than recording
-    /// through the slower path, so the choice degrades and says so, and the reason is printed rather
-    /// than swallowed: "media_foundation" silently producing an ffmpeg-encoded clip is exactly the
-    /// kind of surprise that costs an afternoon.
+    /// The fallback is not a nicety. Direct NVENC needs an NVIDIA GPU and its driver, and a machine
+    /// without them -- an older laptop, a VM, a driver that has not been installed yet -- is a normal
+    /// thing to run Clippy on. Refusing to record there would be a worse failure than recording through
+    /// the slower path, so the choice degrades and says so: "media_foundation" silently producing an
+    /// ffmpeg-encoded clip is exactly the kind of surprise that costs an afternoon.
     /// </summary>
     private IVideoEncoder StartVideoEncoder(
         string path, int width, int height, string? preferred,
@@ -1617,36 +1616,15 @@ internal sealed partial class ScreenCapture : IDisposable
             Console.WriteLine("Video encoder: direct NVENC is unavailable on this machine " +
                               "(needs an NVIDIA GPU and clippy_nvenc.dll).");
 
-            // Only "nvenc_direct" is rewritten. A "media_foundation" preference asked for the MFT
-            // encoder, and that path is still reachable below; overwriting it here would quietly turn
-            // one preference into a different one.
-            if (string.Equals(wanted, "nvenc_direct", StringComparison.OrdinalIgnoreCase))
-            {
-                Console.WriteLine("Video encoder: using ffmpeg with h264_nvenc instead -- recording will " +
-                                  "work, but frames pass through system memory and a helper process starts.");
-                wanted = "h264_nvenc";
-            }
+            // Both preferences are rewritten. "media_foundation" asked for no ffmpeg process as well, and
+            // without NVENC nothing in-process is left that encodes video.
+            Console.WriteLine("Video encoder: using ffmpeg with h264_nvenc instead -- recording will " +
+                              "work, but frames pass through system memory and a helper process starts.");
+            wanted = "h264_nvenc";
         }
 
-        if (!string.Equals(wanted, "media_foundation", StringComparison.OrdinalIgnoreCase))
-        {
-            return FfmpegVideoEncoder.StartWithFallback(
-                path, width, height, wanted, config.VideoBitrateMbps, clock, fpsMode, logs);
-        }
-
-        try
-        {
-            var mf = MfVideoEncoder.Create(width, height);
-            Console.WriteLine($"Video encoder: Media Foundation hardware H.264 (no ffmpeg process).");
-            return mf;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"Video encoder: Media Foundation unavailable -> {ex.Message}");
-            Console.WriteLine("Video encoder: falling back to ffmpeg, which is slower and spawns a process.");
-            return FfmpegVideoEncoder.StartWithFallback(
-                path, width, height, "libx264", config.VideoBitrateMbps, clock, fpsMode, logs);
-        }
+        return FfmpegVideoEncoder.StartWithFallback(
+            path, width, height, wanted, config.VideoBitrateMbps, clock, fpsMode, logs);
     }
 
     /// <summary>
