@@ -24,7 +24,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
     private readonly StreamWriter debugLog;
     private readonly string debugLogPath;
     private readonly FfmpegStartupGate gate;
-    private readonly ConcurrentQueue<(byte[] Data, int Length)> queue = new();
+    private readonly ConcurrentQueue<(byte[] Data, int Length, double Seconds, bool AfterLoss)> queue = new();
     private readonly ConcurrentStack<byte[]> bufferPool = new();
     private readonly AutoResetEvent signal = new(false);
     private readonly int queueLimit;
@@ -124,6 +124,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
             gate,
             queueLimit);
         encoder.sampleRate = format.SampleRate;
+        encoder.timeline = new AudioTimeline(format.SampleRate);
         encoder.masterZeroSeconds = masterZeroSeconds;
         encoder.bytesPerSampleFrame = format.BlockAlign;
         timingLog.WriteLine("buffer,swCaptureMs,bytes,totalBytes,qpcPosition");
@@ -137,7 +138,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
     private Thread? drain;
     private RingBuffer? ring;
 
-    // Audio timeline anchor: the shared-clock time of the FIRST audio sample. Every ADTS frame then
+    // The timeline is anchored to the shared-clock time of the FIRST audio sample. Every ADTS frame then
     // gets an exact time from its ordinal, because AAC-LC frames are always 1024 samples:
     //     time(frame k) = anchor + k * 1024 / sampleRate
     //
@@ -146,10 +147,19 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
     // audio offset. It also does NOT need a per-packet FIFO: at 48 kHz a 10 ms WASAPI packet is
     // 480 samples, so packets and AAC frames are not 1:1 (~2.13 packets per frame). One Dequeue per
     // frame would be wrong; the sample counter is exact regardless of packet sizes.
-    private double anchorSeconds;
+    private AudioTimeline timeline = null!;
     private int sampleRate;
     private int frameOrdinal;
-    private int anchorSet;
+    private bool anchorLogged;
+    private bool lostPacket;
+
+    // WASAPI reports qpcPosition in 100 ns units whatever the performance counter's own frequency is.
+    private const double QpcPositionsPerSecond = 10_000_000.0;
+
+    private const int MaxPooledBytes = 256 * 1024;
+
+    // Silence is written in pieces of this one buffer: zero is silence in every PCM format.
+    private static readonly byte[] Silence = new byte[32 * 1024];
 
     /// <summary>The single hardware zero shared with the video track. Set once, at Start.</summary>
     private double masterZeroSeconds;
@@ -199,7 +209,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
                     // on the audio timeline, never from when the bytes happened to be read.
                     parser.Append(buffer.AsSpan(0, read), 0, (frame, t) =>
                     {
-                        ring!.Push(frame, NextFrameTime(), isKeyframe: true);
+                        ring!.Push(frame, timeline.FrameTime(frameOrdinal++), isKeyframe: true);
                     });
                 }
             }
@@ -215,13 +225,6 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
 
     /// <summary>Blocks until the stdout drain thread has finished, or the timeout expires.</summary>
     public void WaitForDrain(TimeSpan timeout) => drain?.Join(timeout);
-
-    /// <summary>Shared-clock time of the next AAC frame, from its ordinal. Never the read time.</summary>
-    private double NextFrameTime()
-    {
-        var k = frameOrdinal++;
-        return anchorSeconds + (k * 1024.0 / sampleRate);
-    }
 
     /// <summary>
     /// Self-test: at 48 kHz AAC-LC, frame k sits at k*1024/48000 seconds, and that must not depend
@@ -262,24 +265,25 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         if (disposed)
             return;
 
-        // Anchor the audio timeline to the first real buffer, on the SAME shared clock the video
-        // uses. Everything after this is derived from the frame ordinal, so ffmpeg's encoder and
-        // pipe latency can never leak into a timestamp.
-        if (Interlocked.CompareExchange(ref anchorSet, 1, 0) == 0)
+        // Both tracks subtract the SAME hardware zero, taken once before WGC and WASAPI existed. Deriving
+        // the zero here instead -- from Stopwatch.GetTimestamp() minus elapsed -- put "zero" hundreds of
+        // milliseconds late, after the audio device had been created, and that entire delay landed in
+        // every audio timestamp.
+        var seconds = (qpcPosition / QpcPositionsPerSecond) - masterZeroSeconds;
+        if (!anchorLogged)
         {
-            // Both tracks subtract the SAME hardware zero, taken once before WGC and WASAPI existed.
-            // Deriving the zero here instead -- from Stopwatch.GetTimestamp() minus elapsed -- put
-            // "zero" hundreds of milliseconds late, after the audio device had been created, and that
-            // entire delay landed in every audio timestamp.
-            anchorSeconds = (qpcPosition / (double)Stopwatch.Frequency) - masterZeroSeconds;
-            Console.WriteLine($"[sync] audio anchored at {anchorSeconds:F3}s from the first packet's " +
+            anchorLogged = true;
+            Console.WriteLine($"[sync] audio anchored at {seconds:F3}s from the first packet's " +
                 $"qpcPosition minus masterZero={masterZeroSeconds:F3}, {sampleRate} Hz");
         }
 
+        // The loss travels with the next packet that does get through, so the timeline can put silence
+        // where the lost one was instead of moving everything after it.
         if (queue.Count >= queueLimit)
         {
             droppedBuffers++;
             Interlocked.Add(ref droppedSamples, samples.Length / bytesPerSampleFrame);
+            lostPacket = true;
             return;
         }
 
@@ -290,7 +294,8 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
 
         samples.CopyTo(buf);
         var now = stopwatch.Elapsed.TotalMilliseconds;
-        queue.Enqueue((buf, samples.Length));
+        queue.Enqueue((buf, samples.Length, seconds, lostPacket));
+        lostPacket = false;
         signal.Set();
 
         lock (timingLog)
@@ -310,13 +315,21 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
             signal.WaitOne(200);
             while (queue.TryDequeue(out var item))
             {
-                Interlocked.Add(ref writtenSamples, item.Length / bytesPerSampleFrame);
                 try
                 {
                     // No Flush: ~100 tiny pipe writes per second was measurably worse for ffmpeg
                     // than letting the pipe coalesce them. The stream is byte-oriented, so both the
                     // content and the order are unchanged.
-                    stdin.Write(item.Data, 0, item.Length);
+                    var placement = timeline.Place(item.Seconds, item.Length / bytesPerSampleFrame, item.AfterLoss);
+                    for (var left = placement.SilenceFrames; left > 0;)
+                    {
+                        var frames = Math.Min(left, Silence.Length / bytesPerSampleFrame);
+                        WritePcm(Silence.AsSpan(0, frames * bytesPerSampleFrame));
+                        left -= frames;
+                    }
+
+                    var skipped = placement.SkipFrames * bytesPerSampleFrame;
+                    WritePcm(item.Data.AsSpan(skipped, item.Length - skipped));
                 }
                 catch (IOException)
                 {
@@ -325,11 +338,18 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
                 }
                 finally
                 {
-                    if (bufferPool.Count < 32)
+                    // The pool never shrinks, so an oversized buffer would stay for good.
+                    if (bufferPool.Count < 32 && item.Data.Length <= MaxPooledBytes)
                         bufferPool.Push(item.Data);
                 }
             }
         }
+    }
+
+    private void WritePcm(ReadOnlySpan<byte> pcm)
+    {
+        stdin.Write(pcm);
+        Interlocked.Add(ref writtenSamples, pcm.Length / bytesPerSampleFrame);
     }
 
     public void Dispose()

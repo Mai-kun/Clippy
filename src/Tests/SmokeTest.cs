@@ -40,6 +40,7 @@ internal static class SmokeTest
         failures += Check("Update: a check that failed does not claim to be up to date", UpdateCheckFailure);
         failures += Check("Config: a tray change leaves the rest of the file alone", ConfigTrayChange);
         failures += Check("Config: a broken file is kept and reported", ConfigBrokenFile);
+        failures += Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
 
         Console.WriteLine(failures == 0 ? "SMOKE: OK" : $"SMOKE: FAILED ({failures})");
         return failures;

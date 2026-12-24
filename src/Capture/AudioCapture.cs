@@ -48,7 +48,6 @@ internal sealed class AudioCapture : IDisposable
     }
 
     private byte[] processBuffer = new byte[65536];
-    private static readonly byte[] SilenceBuffer = new byte[48000 * 8];
 
     private readonly CaptureDataAvailableHandler handler;
 
@@ -59,28 +58,12 @@ internal sealed class AudioCapture : IDisposable
     private long totalBytes;
     private long firstBufferHundredNanos;
 
-    // Gap filling. Packets are ~10 ms and the device clock drifts by tens of ppm, so anything below
-    // the threshold is left alone on purpose: correcting it would nudge every packet and turn a
-    // measured drift into injected error. The cap keeps a multi-minute silence from materialising as
-    // one huge buffer.
-    private const double GapThresholdSeconds = 0.04;
-    private const double MaxGapFillSeconds = 600;
-    private double anchorQpcSeconds;
-    private long samplesSoFar;
-    private int gapAnchorSet;
-    private int BytesPerFrame => BlockAlign;
-
-    // Diagnostic counters for the audio timeline. BytesPerFrame is the endpoint's real frame size
-    // (channels * bits/8), recomputed per callback because the endpoint format is not known until
-    // the first packet arrives.
-
     /// <summary>Bytes per PCM sample frame, from the endpoint's real format.</summary>
     public int BlockAlign
     {
         get { lock (captureSync) { return capture.WaveFormat.BlockAlign; } }
     }
     private int packetsSeen;
-    private double silencePrependedMs;
     private volatile bool disposed;
 
     /// <summary>
@@ -331,17 +314,18 @@ internal sealed class AudioCapture : IDisposable
         }
     }
 
+    /// <summary>Layout of the bytes the sink receives; what the encoder has to be configured for.</summary>
+    public PcmFormat OutputFormat
+    {
+        get
+        {
+            var format = capture.WaveFormat;
+            return new PcmFormat(format.SampleRate, format.Channels, format.BitsPerSample, ReadValidBits(format), IsFloat(format));
+        }
+    }
+
     /// <summary>The endpoint's real sample rate, used to place each AAC frame on the audio timeline.</summary>
     public int SampleRate => capture.WaveFormat.SampleRate;
-
-    /// <summary>The endpoint's real channel count, which the MFT path has to be configured for.</summary>
-    public int Channels => capture.WaveFormat.Channels;
-
-    /// <summary>
-    /// Are the callback's bytes 32-bit float? The MFT wants integer PCM, so the encoder has to know
-    /// which conversion to apply, and guessing produces noise rather than an error.
-    /// </summary>
-    public bool IsFloat32 => IsFloat(capture.WaveFormat);
 
     /// <summary>Sub-format decides under WAVE_FORMAT_EXTENSIBLE; the encoding alone is not enough.</summary>
     private static bool IsFloat(WaveFormat format)
@@ -350,12 +334,6 @@ internal sealed class AudioCapture : IDisposable
             return extensible.SubFormat == IeeeFloatSubtype;
         return format.Encoding == WaveFormatEncoding.IeeeFloat;
     }
-
-    /// <summary>Container width in bits: 24 for a packed studio format, 32 for float32 or 24-in-32.</summary>
-    public int BitsPerSample => capture.WaveFormat.BitsPerSample;
-
-    /// <summary>Bits of real precision in one sample (WAVEFORMATEXTENSIBLE's wValidBitsPerSample).</summary>
-    public int ValidBitsPerSample => ReadValidBits(capture.WaveFormat);
 
     /// <summary>
     /// wValidBitsPerSample, or BitsPerSample for formats that state no separate precision. NAudio
@@ -508,64 +486,14 @@ internal sealed class AudioCapture : IDisposable
                 $"lagBehindArrivalMs={((System.Diagnostics.Stopwatch.GetTimestamp() - qpcPosition) / 10_000.0):F1}");
         }
 
-        // GAP FILLING. Loopback delivers NO packets at all while the system is silent, so a pause
-        // would otherwise vanish from the timeline entirely and every later sound would be placed
-        // that much too early (measured: a 20 s pause compressed a 60 s clip to 32 s of audio).
-        //
-        // The packet's qpcPosition is its real render time, on the same 10 MHz scale as
-        // Stopwatch.GetTimestamp() (verified: both are 10 MHz from system boot). So a discontinuity is
-        // the moment the packet's own time runs ahead of where the accumulated samples say it should
-        // be. Only gaps beyond the threshold are filled; smaller differences are clock drift of a
-        // few tens of ppm and are deliberately NOT corrected, or every packet would get nudged.
-        var packetQpcSeconds = qpcPosition / 10_000_000.0;
-        if (Interlocked.CompareExchange(ref gapAnchorSet, 1, 0) == 0)
-        {
-            anchorQpcSeconds = packetQpcSeconds;
-            samplesSoFar = 0;
-        }
-
-        var expected = anchorQpcSeconds + (samplesSoFar / (double)SampleRate);
-        var gap = packetQpcSeconds - expected;
-        if (gap > GapThresholdSeconds)
-        {
-            var fillSeconds = Math.Min(gap, MaxGapFillSeconds);
-            var fillSamples = (int)Math.Round(fillSeconds * SampleRate);
-            if (fillSamples > 0)
-            {
-                Console.WriteLine($"[gap] {fillSeconds * 1000:F0} ms of silence inserted at " +
-                    $"{stopwatch.Elapsed.TotalSeconds:F3}s (packet was {gap * 1000:F0} ms late)");
-                var fillBytes = fillSamples * BytesPerFrame;
-                var silenceSpan = fillBytes <= SilenceBuffer.Length
-                    ? SilenceBuffer.AsSpan(0, fillBytes)
-                    : new byte[fillBytes];
-                sink?.Invoke(silenceSpan, qpcPosition);
-                samplesSoFar += fillSamples;
-            }
-        }
-
-        samplesSoFar += span.Length / BytesPerFrame;
-
-        // The QPC position is the packet's true capture time on the same system clock that
-        // -use_wallclock_as_timestamps reads, which is what keeps audio on the video timeline.
-        sink?.Invoke(span, qpcPosition);
-    }
-
-    /// <summary>Feeds leading silence so the stream starts `seconds` earlier than the first real packet.</summary>
-    private void PrependSilence(double seconds)
-    {
-        if (seconds <= 0)
-            return;
-
+        // Loopback delivers NO packets at all while the system is silent. The hole that leaves is not
+        // filled here: the packet's qpcPosition is its real render time, on the same clock as
+        // Stopwatch.GetTimestamp(), and the encoder's AudioTimeline turns the distance between two
+        // packets into silence.
         var format = capture.WaveFormat;
-        var frameSize = format.Channels * (format.BitsPerSample / 8);
-        var frames = (int)Math.Round(seconds * format.SampleRate);
-        if (frames <= 0)
-            return;
-
-        var silence = new byte[frames * frameSize]; // all-zero == digital silence for PCM and float
-        silencePrependedMs += seconds * 1000;
-        sink?.Invoke(silence, 0);
-        Console.WriteLine($"Audio: prepended {seconds * 1000:F1} ms of silence to align with the video origin.");
+        var now = (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
+        var duration = span.Length / format.BlockAlign * 10_000_000L / format.SampleRate;
+        sink?.Invoke(span, AudioTimeline.PlausiblePosition(qpcPosition, now, duration));
     }
 
     /// <summary>
@@ -574,9 +502,8 @@ internal sealed class AudioCapture : IDisposable
     ///
     /// Unplugging headphones must not kill the capture or the process, so a new recorder is built on
     /// the CHOSEN device (the current default endpoint when none was selected) and the sink carries
-    /// on. The gap is left to the existing gap-filling path in OnDataAvailable: it is detected from
-    /// qpcPosition, which keeps the timeline honest, and re-anchoring here would discard the sample
-    /// count so far.
+    /// on. The gap needs no handling here: the encoder's AudioTimeline sees it in the qpcPosition of the
+    /// next packet, like any other pause.
     /// </summary>
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
     {
@@ -624,10 +551,9 @@ internal sealed class AudioCapture : IDisposable
     /// Retargets the loopback onto another render endpoint while the recording keeps running --
     /// the tray's Audio Device menu calls this after the config has been updated.
     ///
-    /// The timeline anchors (anchorQpcSeconds, samplesSoFar, gapAnchorSet) are deliberately left
-    /// untouched, and so is the caller's masterZero: qpcPosition is one global hardware clock
-    /// shared by every endpoint, so packets from the new device land on the same timeline, and the
-    /// existing gap-filling path in OnDataAvailable absorbs the switch as if the stream had paused.
+    /// The encoder's timeline is not told, and does not need to be: qpcPosition is one global hardware
+    /// clock shared by every endpoint, so packets from the new device land on the same timeline and the
+    /// switch looks like a stream that had paused.
     /// </summary>
     public void SwitchDevice(string targetDeviceIdOrName)
     {
