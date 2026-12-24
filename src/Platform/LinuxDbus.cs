@@ -175,32 +175,41 @@ internal sealed partial class LinuxDbus : IDisposable
         }
     }
 
+    private readonly List<ReceivedMessage> inbox = [];
+
     /// <summary>
     /// Blocks until a signal on <paramref name="interfaceName"/> whose path equals
     /// <paramref name="signalPath"/> arrives -- the portal's Response for one request handle.
+    /// <paramref name="member"/> narrows it to one signal of an interface that has several on the
+    /// same path. <paramref name="keepOthers"/> false is for a loop that waits on one signal for the
+    /// whole run: nobody will ever ask for the rest, so keeping it would only grow the inbox.
     /// </summary>
-    private readonly List<ReceivedMessage> inbox = [];
-
-    public (uint Response, byte[] Body) WaitForSignal(string interfaceName, string signalPath, int timeoutMs)
+    public (uint Response, byte[] Body) WaitForSignal(string interfaceName, string signalPath, int timeoutMs,
+        string? member = null, bool keepOthers = true)
     {
+        bool Wanted(in ReceivedMessage m) => m.Type == MessageTypeSignal && m.Interface == interfaceName &&
+            m.Path == signalPath && (member is null || m.Member == member);
+
         // Signals read while some Call was waiting for its reply are already in the inbox.
         for (var i = 0; i < inbox.Count; i++)
         {
             var m = inbox[i];
-            if (m.Interface == interfaceName && m.Path == signalPath)
+            if (Wanted(m))
             {
                 inbox.RemoveAt(i);
                 return (m.ResponseCode, m.Body);
             }
         }
+        if (!keepOthers)
+            inbox.Clear();
 
         var deadline = Environment.TickCount64 + timeoutMs;
         while (true)
         {
             var message = ReceiveMessage(deadline);
-            if (message.Type == MessageTypeSignal && message.Interface == interfaceName && message.Path == signalPath)
+            if (Wanted(message))
                 return (message.ResponseCode, message.Body);
-            if (message.Type == MessageTypeSignal)
+            if (message.Type == MessageTypeSignal && keepOthers)
                 inbox.Add(message);
         }
     }

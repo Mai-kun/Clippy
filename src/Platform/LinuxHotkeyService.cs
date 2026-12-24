@@ -824,9 +824,13 @@ internal sealed partial class LinuxHotkeyService : IDisposable
 
             try
             {
-                var (_, body) = bus.WaitForSignal(GlobalShortcutsInterface, sessionPath, 500);
+                // Activated comes from the portal's own object and names the session in its first
+                // argument. Deactivated has the same shape and the portal addresses it to us whether
+                // or not we asked for it, so the member has to be checked: a key release is not a save.
+                var (_, body) = bus.WaitForSignal(GlobalShortcutsInterface, PortalPath, 500, "Activated", keepOthers: false);
                 var reader = new DbusReader(body);
-                reader.ReadObjectPath(); // the session handle, equal to the path we filtered on
+                if (reader.ReadObjectPath() != sessionPath)
+                    continue;
                 var shortcutId = reader.ReadString();
                 var trigger = shortcutId == PortalShortId ? Trigger.Short
                     : shortcutId == PortalLongId ? Trigger.Long
@@ -888,8 +892,11 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             {
                 portalSessionPath = replyPath;
             }
+
+            bus.AddMatch($"type='signal',sender='{PortalDestination}',path='{PortalPath}'," +
+                         $"interface='{GlobalShortcutsInterface}',member='Activated'");
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or TimeoutException)
         {
             Console.WriteLine("Hotkeys: the GlobalShortcuts portal refused a session (" + ex.Message + "). " +
                 "A portal needs to identify the running app; launching through the .desktop entry (autostart, app menu) " +
@@ -897,9 +904,6 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             return false;
         }
 
-        // From here on, Activated deliveries ride the session path.
-        bus.AddMatch($"type='signal',sender='{PortalDestination}',path='{portalSessionPath}'," +
-                     $"interface='{GlobalShortcutsInterface}',member='Activated'");
         return TryBindShortcuts(portalSessionPath, "bind");
     }
 
