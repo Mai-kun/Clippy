@@ -22,6 +22,7 @@ internal static class SmokeTest
         failures += Check("Tray menu: hotkey choices are unique, bindable and do not clash", HotkeyChoices);
         failures += Check("Notification: supported styles and fallback", NotificationTypes);
         failures += Check("Tray menu: last clip is the newest one", LastClip);
+        failures += Check("Tray icon: comes back when the taskbar is recreated", TrayIconReturns);
         failures += Check("Export notification: custom sound path resolution", CustomSoundPath);
         failures += Check("Export notification: embedded default sound plays from memory", EmbeddedSound);
         failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
@@ -285,6 +286,27 @@ private static void FolderPickerApartment()
         {
             Directory.Delete(folder, recursive: true);
         }
+    }
+
+    /// <summary>
+    /// An icon that does not come back leaves a recorder nobody can stop or configure except from Task
+    /// Manager. Shows a second Clippy icon for a moment; the message goes to this window alone.
+    /// </summary>
+    private static void TrayIconReturns()
+    {
+        using var tray = new TrayIcon(new ClippyConfig(), Path.GetTempPath, () => { });
+        if (!tray.Start())
+        {
+            Console.WriteLine("       skipped: this session has no taskbar to put an icon in");
+            return;
+        }
+
+        if (!tray.HasIconAfterTaskbarCreatedForTest(iconLost: true))
+            throw new InvalidOperationException("the icon was not added again after TaskbarCreated");
+
+        // Windows 10 sends the same message on a DPI change, with the icon still in place.
+        if (!tray.HasIconAfterTaskbarCreatedForTest(iconLost: false))
+            throw new InvalidOperationException("the icon was lost to a TaskbarCreated that did not remove it");
     }
 
     /// <summary>

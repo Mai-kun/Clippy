@@ -9,13 +9,13 @@ namespace Clippy;
 /// A system-tray icon with a right-click menu, built on raw Win32.
 ///
 /// ponytail: Windows Forms would have given all of this in twenty lines, but it drags the whole
-/// WinForms stack into a NativeAOT build that currently has none. Shell_NotifyIcon and a
-/// message-only window are a few hundred bytes of interop and keep the binary AOT-clean, which is
-/// the point of doing it this way.
+/// WinForms stack into a NativeAOT build that currently has none. Shell_NotifyIcon and a hidden
+/// window are a few hundred bytes of interop and keep the binary AOT-clean, which is the point of
+/// doing it this way.
 ///
-/// The window is created as HWND_MESSAGE (message-only, parent = -1), so it is never rendered and
-/// never appears on the taskbar. It lives on its own thread with its own message pump, because the
-/// capture thread is parked in a wait and pumps nothing.
+/// The window is top-level but never shown (see <see cref="Pump"/> for why it is not message-only).
+/// It lives on its own thread with its own message pump, because the capture thread is parked in a
+/// wait and pumps nothing.
 /// </summary>
 public sealed partial class TrayIcon : IDisposable
 {
@@ -239,6 +239,13 @@ public sealed partial class TrayIcon : IDisposable
         int extendedStyle, string className, string windowName, int style,
         int x, int y, int width, int height, nint parent, nint menu, nint instance, nint param);
 
+    [LibraryImport("user32.dll", EntryPoint = "RegisterWindowMessageW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int RegisterWindowMessage(string name);
+
+    [LibraryImport("user32.dll", EntryPoint = "ChangeWindowMessageFilterEx")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ChangeWindowMessageFilterEx(nint hWnd, uint message, uint action, nint filterStatus);
+
     [LibraryImport("user32.dll", EntryPoint = "FindWindowW", StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint FindWindow(string className, string? windowName);
 
@@ -370,9 +377,15 @@ public sealed partial class TrayIcon : IDisposable
     private nint window;
     private volatile bool disposed;
 
+    /// <summary>
+    /// The message Explorer broadcasts once its taskbar exists. A new Explorer knows nothing of the
+    /// icons the old one showed, so every owner has to add its icon again when this arrives.
+    /// </summary>
+    private int taskbarCreated;
+
     /// <summary>True only once Shell_NotifyIcon(NIM_ADD) succeeded, so notifications are only
     /// sent when there is an icon to deliver them through.</summary>
-    public bool iconAdded;
+    public volatile bool iconAdded;
 
     // Start() returns as soon as the thread begins, but the icon only exists once NIM_ADD has
     // returned. Without this gate callers would read iconAdded before the tray thread set it.
@@ -479,8 +492,8 @@ public sealed partial class TrayIcon : IDisposable
 
         // A plain TOP-LEVEL window, deliberately not HWND_MESSAGE. A message-only window cannot own a
         // tray icon properly: SetForegroundWindow does nothing for it, so TrackPopupMenuEx cannot
-        // dismiss the menu and it sticks on screen until something else is clicked. hWndParent is
-        // therefore IntPtr.Zero.
+        // dismiss the menu and it sticks on screen until something else is clicked. It also gets no
+        // broadcasts, TaskbarCreated among them. hWndParent is therefore IntPtr.Zero.
         //
         // WS_EX_TOOLWINDOW keeps it out of Alt+Tab, and dwStyle stays 0 (no WS_VISIBLE), so the
         // window is never drawn anywhere -- it exists only to own the icon and pump messages.
@@ -496,6 +509,31 @@ public sealed partial class TrayIcon : IDisposable
             return;
         }
 
+        taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+        // Explorer runs unelevated. When Clippy does not, Windows drops the message on the way unless
+        // it is let through explicitly.
+        const uint MSGFLT_ALLOW = 1;
+        ChangeWindowMessageFilterEx(window, (uint)taskbarCreated, MSGFLT_ALLOW, 0);
+
+        iconAdded = AddIcon();
+        if (iconAdded)
+            Console.WriteLine("Tray: icon added. Right-click for the menu, double-click to open the logs folder.");
+
+        // Only now is the outcome known, so release the caller.
+        iconSettled.Set();
+
+        // Pumped even without an icon: started at logon, this can be here before the taskbar is, and
+        // the message that announces it needs somebody to receive it.
+        while (GetMessage(out var message, 0, 0, 0) > 0)
+        {
+            TranslateMessage(ref message);
+            DispatchMessage(ref message);
+        }
+    }
+
+    /// <summary>Puts the icon into the taskbar. False, with the reason logged, when there is nowhere to put it.</summary>
+    private unsafe bool AddIcon()
+    {
         // The struct lives on the STACK. It is blittable, so there is no GC reference in it and
         // nothing to pin -- &nid is a real address that stays put for the duration of the call.
         NotifyIconData nid = default;
@@ -523,34 +561,58 @@ public sealed partial class TrayIcon : IDisposable
         {
             Console.WriteLine("Tray: no 'Shell_TrayWnd' found -- this session has no taskbar, so no " +
                 "tray icon can be created. The icon works when launched in a normal desktop session.");
-            iconSettled.Set();
-            return;
+            return false;
         }
 
-        var added = Shell_NotifyIcon(NIM_ADD, &nid);
-        if (added == 0)
+        // Adding fails when the icon is already there, which is an ordinary case: Windows 10 sends
+        // TaskbarCreated on a DPI change of the primary display too, with every icon still in place.
+        // Updating it then is exactly right, since the new DPI may call for the other icon size.
+        if (Shell_NotifyIcon(NIM_ADD, &nid) != 0 || Shell_NotifyIcon(NIM_MODIFY, &nid) != 0)
+            return true;
+
+        Console.WriteLine($"Tray: Shell_NotifyIcon(NIM_ADD) failed (error {Marshal.GetLastWin32Error()}, " +
+            $"hIcon={nid.hIcon}, sizeof={sizeof(NotifyIconData)}), continuing without an icon.");
+        return false;
+    }
+
+    /// <summary>
+    /// Delivers the message a new Explorer broadcasts, to this window only, and reports whether there
+    /// is an icon afterwards. With <paramref name="iconLost"/> the icon is first taken away behind this
+    /// object's back, as a dying Explorer does. Explorer itself is not involved.
+    /// </summary>
+    internal unsafe bool HasIconAfterTaskbarCreatedForTest(bool iconLost)
+    {
+        NotifyIconData nid = default;
+        nid.cbSize = (uint)sizeof(NotifyIconData);
+        nid.hWnd = window;
+        nid.uID = IconId;
+
+        if (iconLost)
         {
-            Console.WriteLine($"Tray: Shell_NotifyIcon(NIM_ADD) failed (error {Marshal.GetLastWin32Error()}, " +
-                $"hIcon={nid.hIcon}, sizeof={sizeof(NotifyIconData)}), continuing without an icon.");
-            iconSettled.Set();
-            return;
+            Shell_NotifyIcon(NIM_DELETE, &nid);
+            // With no flags set this changes nothing, and it fails when there is no such icon.
+            if (Shell_NotifyIcon(NIM_MODIFY, &nid) != 0)
+                throw new InvalidOperationException("the icon could not be removed, so its return proves nothing");
         }
 
-        iconAdded = true;
-        Console.WriteLine("Tray: icon added. Right-click for the menu, double-click to open the logs folder.");
-
-        // Only now is the outcome known, so release the caller.
-        iconSettled.Set();
-
-        while (GetMessage(out var message, 0, 0, 0) > 0)
-        {
-            TranslateMessage(ref message);
-            DispatchMessage(ref message);
-        }
+        PostMessage(window, RegisterWindowMessage("TaskbarCreated"), 0, 0);
+        Thread.Sleep(500);
+        return iconAdded && Shell_NotifyIcon(NIM_MODIFY, &nid) != 0;
     }
 
     private nint WndProc(nint hWnd, int message, nint wParam, nint lParam)
     {
+        if (message == taskbarCreated && taskbarCreated != 0)
+        {
+            if (!disposed)
+            {
+                iconAdded = AddIcon();
+                Console.WriteLine($"Tray: the taskbar was recreated; icon {(iconAdded ? "added again" : "not added")}.");
+            }
+
+            return 0;
+        }
+
         if (message == WM_TRAY)
         {
             var mouseMessage = (int)(lParam & 0xFFFF);
