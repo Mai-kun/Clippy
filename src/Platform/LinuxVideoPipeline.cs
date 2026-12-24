@@ -53,13 +53,15 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private StreamWriter? ffmpegDebugLog;
     private string? fifoPath;
     private readonly Stopwatch stopwatch;
-    private volatile bool stopped;
+    private readonly LinuxPipelineSupervisor supervisor;
+    private Thread? drainThread;
     private int accessUnits;
 
     private IntPtr nativeStream = IntPtr.Zero;
     private LinuxNativeBridge.VideoPacketCallback? nativeVideoCallback;
     private AnnexBParser? nativeParser;
     private double nativeLastStamp = -1;
+    private int nativeSource;
 
     /// <summary>
     /// Direct X11 capture mode: the portal could not be reached at all, so the pipeline reads the
@@ -80,12 +82,11 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private string? startLogDirectory;
     private RingBuffer startRing = null!;
 
-    // Consecutive self-restarts without a single frame in between: the backoff grows 2 s, 4 s,
-    // 8 s, 10 s, 10 s... A pipeline that dies the moment the machine wakes is retried politely,
-    // not hammered. Reset to zero the moment the new pipeline delivers a frame.
-    private int restartAttempts;
-
-    public LinuxVideoPipeline(Stopwatch stopwatch) => this.stopwatch = stopwatch;
+    public LinuxVideoPipeline(Stopwatch stopwatch)
+    {
+        this.stopwatch = stopwatch;
+        supervisor = new LinuxPipelineSupervisor("Video", StartPipeline, KillChildren);
+    }
 
     /// <summary>
     /// Which gst encoder element the single-process path wants: the NVENC one matching the
@@ -168,7 +169,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         // is the belt to that brace.
         ClearCloseOnExec(pipeWireFd);
 
-        return StartPipeline();
+        return supervisor.Start();
     }
 
     /// <summary>
@@ -191,7 +192,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         Console.WriteLine($"Video: the portal is unavailable -- capturing display {DirectDisplay} directly at " +
             $"{width}x{height}. On a Wayland session this shows X11 surfaces only; the portal capture " +
             "resumes automatically once it is back.");
-        return StartPipeline();
+        return supervisor.Start();
     }
 
     /// <summary>
@@ -267,7 +268,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 // within a couple of seconds; a live one blocks on stdout. Same probe window the
                 // Windows StartWithFallback uses.
                 var stderrLines = DrainGstStderr(gst);
-                Thread.Sleep(1500);
+                if (supervisor.WaitOrStopped(1500))
+                    return false;
                 if (!gst.HasExited)
                 {
                     Console.WriteLine($"Video: encoding {Width}x{Height} [{nvencElement}] at " +
@@ -305,7 +307,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         // working one blocks on the pipe into ffmpeg. This wait catches the first kind without
         // delaying the second by anything a user could notice.
         var fallbackStderr = DrainGstStderr(gst);
-        Thread.Sleep(1500);
+        if (supervisor.WaitOrStopped(1500))
+            return false;
         if (gst.HasExited)
         {
             Console.WriteLine("Video: gst exited immediately -- the portal stream is dead. Last stderr:");
@@ -324,7 +327,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         // makes ffmpeg exit within milliseconds, so a short window is a reliable signal.
         if (!encoderName.StartsWith("libx", StringComparison.OrdinalIgnoreCase))
         {
-            Thread.Sleep(700);
+            if (supervisor.WaitOrStopped(700))
+                return false;
             if (ffmpeg.HasExited)
             {
                 var failed = encoderName;
@@ -349,6 +353,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         try
         {
             nativeLastStamp = -1;
+            nativeSource = supervisor.NextSource();
             nativeParser = new AnnexBParser(IsHevc);
             nativeVideoCallback = OnNativeVideoPacket;
             var isHevc = config.UseHevc ? 1 : 0;
@@ -416,12 +421,11 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     {
         if (data == IntPtr.Zero || len == 0)
         {
-            if (!stopped)
-                HandlePipelineEnd("native video stream disconnected");
+            supervisor.Ended(nativeSource, "native video stream disconnected");
             return;
         }
 
-        Interlocked.Exchange(ref restartAttempts, 0);
+        supervisor.DataArrived();
         var arrival = stopwatch.Elapsed.TotalSeconds;
 
         unsafe
@@ -685,21 +689,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         if (ffmpeg is null)
             return false;
 
-        ffmpegDebugLog = LogPaths.CreateCapped(
-            LogPaths.Resolve(startLogDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
-        ffmpeg.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data is null || ffmpegDebugLog is null)
-                return;
-            lock (ffmpegDebugLog)
-                ffmpegDebugLog.WriteLine(e.Data);
-        };
-        ffmpeg.BeginErrorReadLine();
+        OpenDebugLog(ffmpeg, LogPaths.Resolve(startLogDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
 
         // Same probe idea as everywhere else: a rejected encoder exits within milliseconds.
         if (!encoderName.StartsWith("libx", StringComparison.OrdinalIgnoreCase))
         {
-            Thread.Sleep(700);
+            if (supervisor.WaitOrStopped(700))
+                return false;
             if (ffmpeg.HasExited)
             {
                 var failed = encoderName;
@@ -708,8 +704,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                     $"{ffmpeg.ExitCode}). Falling back to {encoderName}.");
                 ffmpeg.Dispose();
                 ffmpeg = null;
-                ffmpegDebugLog?.Dispose();
-                ffmpegDebugLog = null;
+                CloseDebugLog();
                 return StartFfmpegX11Grab(config);
             }
         }
@@ -790,16 +785,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             if (process is null)
                 return null;
 
-            ffmpegDebugLog = LogPaths.CreateCapped(
-                LogPaths.Resolve(logDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
-            process.ErrorDataReceived += (_, e) =>
-            {
-                if (e.Data is null || ffmpegDebugLog is null)
-                    return;
-                lock (ffmpegDebugLog)
-                    ffmpegDebugLog.WriteLine(e.Data);
-            };
-            process.BeginErrorReadLine();
+            OpenDebugLog(process, LogPaths.Resolve(logDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
             return process;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
@@ -840,7 +826,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     {
         var parser = new AnnexBParser(IsHevc);
         var buffer = new byte[8 * 1024]; // small reads: 8 KB is ~10 ms of stream at 6 Mbit/s
-        var thread = new Thread(() =>
+        var source = supervisor.NextSource();
+        drainThread = new Thread(() =>
         {
             // Arrival timestamps within one read chunk are identical, and a read can carry several
             // pictures; a muxer fed two identical PTS reports non-monotonic DTS. Each pushed packet
@@ -851,10 +838,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             try
             {
                 var read = 0;
-                while (!stopped && (read = stdout.Read(buffer, 0, buffer.Length)) > 0)
+                while (!supervisor.Stopped && (read = stdout.Read(buffer, 0, buffer.Length)) > 0)
                 {
-                    // Data flows again: whatever killed the previous pipeline, this one lives.
-                    Interlocked.Exchange(ref restartAttempts, 0);
+                    supervisor.DataArrived();
                     var arrival = stopwatch.Elapsed.TotalSeconds;
                     parser.Append(buffer.AsSpan(0, read), arrival, (nal, isIdr, captureSeconds) =>
                     {
@@ -880,45 +866,22 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 // ffmpeg closed stdout on shutdown; what was pushed stays in the ring.
             }
 
-            // An EOF we did NOT cause (stopped stays false during our own Dispose) means the
-            // children died underneath us -- suspend, a PipeWire restart, a mode change. Rebuild
-            // the pipeline instead of silently recording nothing while the tray still shows life.
-            if (!stopped)
-                HandlePipelineEnd(endReason);
+            // An EOF we did NOT cause means the children died underneath us -- suspend, a PipeWire
+            // restart, a mode change. Rebuild the pipeline instead of silently recording nothing
+            // while the tray still shows life; the supervisor knows the ends that were ours.
+            supervisor.Ended(source, endReason);
         })
         { IsBackground = true, Name = "clippy-video-drain" };
-        thread.Start();
+        drainThread.Start();
     }
 
     /// <summary>
-    /// The pipeline ended on its own: wait out the backoff, kill whatever is left of the old
-    /// children, and rebuild. Runs on the ended drain thread, so Run() keeps going undisturbed;
-    /// repeated failures back off 2 s, 4 s, 8 s and then hold at 10 s until the machine (or
-    /// PipeWire) is really back.
+    /// Ends the native stream or the child processes and removes the FIFO -- shared by Dispose and
+    /// the restart. When it returns, no thread of the old pipeline pushes into the ring any more.
     /// </summary>
-    private void HandlePipelineEnd(string reason)
-    {
-        if (stopped)
-            return;
-
-        var attempt = Interlocked.Increment(ref restartAttempts);
-        var delayMs = Math.Min(10_000, 2000 << Math.Min(attempt - 1, 3));
-        Console.WriteLine($"Video: the capture pipeline closed on its own ({reason}); " +
-            $"restarting in {delayMs / 1000.0:F0} s (attempt {attempt}).");
-        Thread.Sleep(delayMs);
-        if (stopped)
-            return;
-
-        KillChildren();
-        if (StartPipeline())
-            Console.WriteLine("Video: the capture pipeline is back; the replay ring kept its history.");
-        else
-            Console.WriteLine("Video: the restart failed; the next drain end retries with a longer backoff.");
-    }
-
-    /// <summary>The child processes and the FIFO, without the stopped flag or the debug log -- shared by Dispose and the restart.</summary>
     private void KillChildren()
     {
+        supervisor.NextSource(); // the ends caused below are ours
         if (nativeStream != IntPtr.Zero)
         {
             try
@@ -953,10 +916,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         }
         finally
         {
+            drainThread?.Join(3000); // reads what is left in the dead child's pipe, then sees EOF
+            drainThread = null;
             ffmpeg?.Dispose();
             gst?.Dispose();
             ffmpeg = null;
             gst = null;
+            CloseDebugLog();
             if (fifoPath is not null)
             {
                 try { File.Delete(fifoPath); } catch (Exception) { /* never created */ }
@@ -1016,17 +982,43 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     {
     }
 
-    public void Dispose()
+    /// <summary>The log of the current ffmpeg, whose stderr reader may still be delivering a last line.</summary>
+    private void OpenDebugLog(Process process, string path)
     {
-        stopped = true;
+        CloseDebugLog();
         try
         {
-            KillChildren();
+            var log = LogPaths.CreateCapped(path);
+            ffmpegDebugLog = log;
+            process.ErrorDataReceived += (_, e) =>
+            {
+                if (e.Data is null)
+                    return;
+                lock (log)
+                {
+                    if (ffmpegDebugLog == log)
+                        log.WriteLine(e.Data);
+                }
+            };
         }
-        finally
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            ffmpegDebugLog?.Dispose();
+            Console.WriteLine($"Video: no ffmpeg debug log this time ({ex.Message}).");
+        }
+        process.BeginErrorReadLine();
+    }
+
+    private void CloseDebugLog()
+    {
+        if (ffmpegDebugLog is not { } log)
+            return;
+        lock (log)
+        {
+            ffmpegDebugLog = null;
+            log.Dispose();
         }
     }
+
+    public void Dispose() => supervisor.Stop();
 }
 #endif

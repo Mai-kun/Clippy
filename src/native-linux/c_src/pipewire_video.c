@@ -121,21 +121,22 @@ static void on_video_process(void* data) {
     pw_stream_queue_buffer(s->stream, b);
 }
 
+// The callback with no data tells the managed side that this stream will deliver nothing more. It
+// runs on the loop thread, so the managed side must only take a note: stopping the stream joins
+// this very thread. Clearing active makes it a one-time report and ends the repeats of the last
+// picture, which would otherwise pass for a live screen. A stream that is being stopped has active
+// cleared already: destroying it ends in UNCONNECTED too, and nobody needs to hear about that.
 static void on_video_state_changed(void* data, enum pw_stream_state old, enum pw_stream_state state, const char* error) {
+    (void)old;
     PipeWireVideoStream* s = (PipeWireVideoStream*)data;
     if (!s) return;
     if (state == PW_STREAM_STATE_STREAMING) {
         fprintf(stderr, "[libclippy_linux] Video Stream state: STREAMING\n");
-    } else if (state == PW_STREAM_STATE_ERROR) {
-        fprintf(stderr, "[libclippy_linux] Video Stream ERROR: %s\n", error ? error : "unknown");
-        if (s->callback) {
-            s->callback(s->user_data, NULL, 0, 0, 0.0);
-        }
-    } else if (state == PW_STREAM_STATE_UNCONNECTED && old == PW_STREAM_STATE_STREAMING) {
-        fprintf(stderr, "[libclippy_linux] Video Stream UNCONNECTED (disconnected)\n");
-        if (s->callback) {
-            s->callback(s->user_data, NULL, 0, 0, 0.0);
-        }
+    } else if (s->active && (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)) {
+        fprintf(stderr, "[libclippy_linux] Video Stream %s: %s\n",
+                state == PW_STREAM_STATE_ERROR ? "ERROR" : "UNCONNECTED", error ? error : "no reason given");
+        s->active = 0;
+        if (s->callback) s->callback(s->user_data, NULL, 0, 0, 0.0);
     }
 }
 
