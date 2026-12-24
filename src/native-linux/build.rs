@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=c_src/nvenc_cuda.h");
     println!("cargo:rerun-if-changed=c_src/nvenc_cuda.c");
+    println!("cargo:rerun-if-changed=c_src/frame_pacing.h");
     println!("cargo:rerun-if-changed=c_src/pipewire_video.h");
     println!("cargo:rerun-if-changed=c_src/pipewire_video.c");
     println!("cargo:rerun-if-changed=c_src/pipewire_audio.h");

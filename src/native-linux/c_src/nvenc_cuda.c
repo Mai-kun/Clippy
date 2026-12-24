@@ -88,6 +88,7 @@ typedef struct {
     size_t input_pitch;
     NV_ENC_REGISTERED_PTR reg_resource;
     NV_ENC_OUTPUT_PTR bitstream_buf;
+    int has_picture; // d_input holds a complete picture
 
     uint8_t seq_params[1024];
     uint32_t seq_params_size;
@@ -380,23 +381,28 @@ int nvenc_cuda_get_sequence_params(void* ctx, const uint8_t** out_params, uint32
 
 int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int force_keyframe,
                       const uint8_t** out_bitstream, uint32_t* out_size, int* out_is_keyframe) {
-    if (!ctx || !frame_data || !out_bitstream || !out_size || !out_is_keyframe) return -1;
+    if (!ctx || !out_bitstream || !out_size || !out_is_keyframe) return -1;
     NvencCudaState* s = (NvencCudaState*)ctx;
+    if (!frame_data && !s->has_picture) return -1;
 
     // 1. Copy host pixels to pitched CUDA VRAM asynchronously
-    CUDA_MEMCPY2D cpy;
-    memset(&cpy, 0, sizeof(cpy));
-    cpy.srcMemoryType = CU_MEMORYTYPE_HOST;
-    cpy.srcHost = frame_data;
-    cpy.srcPitch = stride > 0 ? stride : s->width * 4;
-    cpy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-    cpy.dstDevice = s->d_input;
-    cpy.dstPitch = s->input_pitch;
-    cpy.WidthInBytes = s->width * 4;
-    cpy.Height = s->height;
+    if (frame_data) {
+        CUDA_MEMCPY2D cpy;
+        memset(&cpy, 0, sizeof(cpy));
+        cpy.srcMemoryType = CU_MEMORYTYPE_HOST;
+        cpy.srcHost = frame_data;
+        cpy.srcPitch = stride > 0 ? stride : s->width * 4;
+        cpy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+        cpy.dstDevice = s->d_input;
+        cpy.dstPitch = s->input_pitch;
+        cpy.WidthInBytes = s->width * 4;
+        cpy.Height = s->height;
 
-    if (s->cuMemcpy2DAsync(&cpy, s->cu_stream) != 0) return -2;
-    if (s->cuStreamSynchronize(s->cu_stream) != 0) return -3;
+        s->has_picture = 0;
+        if (s->cuMemcpy2DAsync(&cpy, s->cu_stream) != 0) return -2;
+        if (s->cuStreamSynchronize(s->cu_stream) != 0) return -3;
+        s->has_picture = 1;
+    }
 
     // 2. Map input resource into NVENC
     NV_ENC_MAP_INPUT_RESOURCE map;
