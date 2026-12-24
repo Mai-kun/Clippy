@@ -16,6 +16,12 @@ internal interface ILoopbackRecorder : IDisposable
 
     PcmFormat Format { get; }
 
+    /// <summary>
+    /// The gain that undoes a volume applied before loopback, 1 when there is none. Null when it cannot
+    /// be told right now, and the last one still applies.
+    /// </summary>
+    float? ReadGain();
+
     /// <param name="onPacket">Called on the recorder's own thread.</param>
     /// <param name="onEnded">Called on the recorder's own thread, as the last thing it does.</param>
     void Start(LoopbackPacketHandler onPacket, Action<Exception?> onEnded);

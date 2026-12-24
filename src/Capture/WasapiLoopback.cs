@@ -94,7 +94,7 @@ internal sealed class WasapiLoopback : ILoopbackRecorder
             // -21 dB in every clip. Kept only for those endpoints; hardware-volume ones already loop back
             // at full level and must not be boosted.
             var endpoint = device.AudioEndpointVolume;
-            SoftwareVolume = !endpoint.HardwareSupport.HasFlag(EEndpointHardwareSupport.Volume) && Format.IsFloat
+            softwareVolume = !endpoint.HardwareSupport.HasFlag(EEndpointHardwareSupport.Volume) && Format.IsFloat
                 ? endpoint
                 : null;
 
@@ -104,7 +104,7 @@ internal sealed class WasapiLoopback : ILoopbackRecorder
                 UpdateService.LogDiagnostic(
                     $"Audio volume ({reason}): '{device.FriendlyName}' hardware volume={endpoint.HardwareSupport}, " +
                     $"slider {endpoint.MasterVolumeLevel:F1} dB ({endpoint.MasterVolumeLevelScalar:P0}), mute={endpoint.Mute}, " +
-                    $"compensation {(SoftwareVolume is null ? "OFF" : "ON")}");
+                    $"compensation {(softwareVolume is null ? "OFF" : "ON")}");
             }
             catch (COMException)
             {
@@ -128,7 +128,32 @@ internal sealed class WasapiLoopback : ILoopbackRecorder
     public PcmFormat Format { get; }
 
     /// <summary>Set when the endpoint's volume is software-only, which loopback then records.</summary>
-    public AudioEndpointVolume? SoftwareVolume { get; }
+    private readonly AudioEndpointVolume? softwareVolume;
+
+    // ponytail: 40 dB cap so a near-zero slider does not turn the noise floor into a roar.
+    private const float MaxVolumeCompensationDb = 40f;
+
+    /// <summary>
+    /// Divides the Windows slider back out of a software-volume endpoint's samples, so the clip records
+    /// what the application played rather than what the user chose to hear. Read per packet because the
+    /// slider can move during a recording. Integer mix formats are left alone: shared-mode loopback is
+    /// float32 on every endpoint seen so far.
+    /// </summary>
+    public float? ReadGain()
+    {
+        if (softwareVolume is null)
+            return 1f;
+        try
+        {
+            return softwareVolume.Mute
+                ? null
+                : MathF.Pow(10f, Math.Clamp(-softwareVolume.MasterVolumeLevel, 0f, MaxVolumeCompensationDb) / 20f);
+        }
+        catch (COMException)
+        {
+            return null; // device going away; the supervisor replaces the whole recorder
+        }
+    }
 
     public void Start(LoopbackPacketHandler onPacket, Action<Exception?> onEnded)
     {
