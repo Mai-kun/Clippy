@@ -16,9 +16,8 @@ namespace Clippy;
 ///
 /// Timestamps follow the Windows audio timeline rule: frame k sits at anchor + k * 1024/48000
 /// seconds, where the anchor is the arrival instant of the first frame. AAC-LC frames are always
-/// 1024 samples, so the ordinal is exact regardless of how ffmpeg batches its writes, and a stretch
-/// of digital silence -- which the monitor delivers as real samples, never as a gap -- cannot make
-/// the timeline drift.
+/// 1024 samples, so the ordinal is exact regardless of how ffmpeg batches its writes.
+/// <see cref="LinuxAudioClock"/> keeps that line on this machine's clock over days and across gaps.
 /// </summary>
 internal sealed class LinuxAudioPipeline : IDisposable
 {
@@ -35,8 +34,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
     private readonly Stopwatch stopwatch;
     private volatile bool stopped;
     private int framesIn;
-    private double anchorSeconds;
-    private int anchorSet;
+    private readonly LinuxAudioClock clock = new();
 
     private IntPtr nativeAudio = IntPtr.Zero;
     private LinuxNativeBridge.AudioAdtsCallback? nativeAudioCallback;
@@ -271,6 +269,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
 
     private bool StartPipeline()
     {
+        clock.Restart();
         if (LinuxNativeBridge.IsAvailable)
         {
             if (StartNativeAudio(startMonitorSource, startMicSource))
@@ -336,13 +335,8 @@ internal sealed class LinuxAudioPipeline : IDisposable
         unsafe
         {
             var span = new ReadOnlySpan<byte>((void*)adtsData, (int)len);
-            if (Interlocked.CompareExchange(ref anchorSet, 1, 0) == 0)
-                anchorSeconds = stopwatch.Elapsed.TotalSeconds;
-
-            var k = Interlocked.Increment(ref framesIn) - 1;
-            var time = anchorSeconds + k * SamplesPerFrame / (double)SampleRate;
-
-            startRing.Push(span, time, isKeyframe: true);
+            Interlocked.Increment(ref framesIn);
+            startRing.Push(span, clock.Next(stopwatch.Elapsed.TotalSeconds), isKeyframe: true);
         }
     }
 
@@ -511,16 +505,10 @@ internal sealed class LinuxAudioPipeline : IDisposable
                     var arrival = stopwatch.Elapsed.TotalSeconds;
                     parser.Append(buffer.AsSpan(0, read), arrival, (frame, captureSeconds) =>
                     {
-                        // The timeline anchor is the first frame's arrival; every later frame is
-                        // placed by its ordinal, never by its arrival time.
-                        if (Interlocked.CompareExchange(ref anchorSet, 1, 0) == 0)
-                            anchorSeconds = captureSeconds;
-
-                        var k = Interlocked.Increment(ref framesIn) - 1;
-                        var time = anchorSeconds + k * SamplesPerFrame / (double)SampleRate;
+                        Interlocked.Increment(ref framesIn);
 
                         // ADTS frames are self-contained: every packet is a keyframe.
-                        target.Push(frame, time, isKeyframe: true);
+                        target.Push(frame, clock.Next(captureSeconds), isKeyframe: true);
                     });
                 }
                 if (read == 0)
@@ -543,7 +531,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
 
     /// <summary>The Windows encoder's reconciliation print, fed from the same counters.</summary>
     public void PrintSampleAccounting() =>
-        Console.WriteLine($"[audioacct] adtsFramesOut={framesIn} anchored at {anchorSeconds:F3}s.");
+        Console.WriteLine($"[audioacct] adtsFramesOut={framesIn}.");
 
     public void WaitForDrain(TimeSpan timeout)
     {
