@@ -88,6 +88,7 @@ internal sealed class WasapiLoopback : ILoopbackRecorder
         {
             DeviceId = device.ID;
             Format = ToPcmFormat(recorder.WaveFormat);
+            AudioFormatConverter.RequireSupported(Format);
 
             // An endpoint with no hardware volume (common on USB headsets) applies the Windows slider in
             // software BEFORE loopback, so the clip inherited the listening volume: 23% on the slider was

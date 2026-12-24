@@ -30,6 +30,8 @@ internal static class AudioPipelineSelfTest
         EncoderOverflow();
         LimiterLevels();
         GainChanges();
+        FormatConversion();
+        FormatChangeInCapture();
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
@@ -333,6 +335,104 @@ internal static class AudioPipelineSelfTest
         Console.WriteLine("       gain: slider changes are ramped, a gain of 1 is bit-exact");
     }
 
+    // ---- Format ------------------------------------------------------------------------------------
+
+    /// <summary>The samples a converter makes of a sine in one format, read back from the other.</summary>
+    private static float[] ConvertSine(PcmFormat from, PcmFormat to, double amplitude, double hertz)
+    {
+        var input = Sine(from.SampleRate, amplitude, hertz, from.Channels, from.SampleRate);
+        var bytes = new AudioFormatConverter(PcmFormat.Float32(from.SampleRate, from.Channels), from).Encode(input).ToArray();
+        var converter = new AudioFormatConverter(from, to);
+        var reader = new AudioFormatConverter(to, to);
+        var output = new List<float>();
+        var packet = from.SampleRate / 100 * from.BlockAlign;
+        for (var start = 0; start < bytes.Length; start += packet)
+            output.AddRange(reader.Decode(converter.Encode(converter.Convert(converter.Decode(bytes.AsSpan(start, packet))))));
+        return [.. output];
+    }
+
+    private static void FormatConversion()
+    {
+        PcmFormat[] formats =
+        [
+            PcmFormat.Float32(48000, 2), PcmFormat.Float32(44100, 2), PcmFormat.Float32(96000, 2),
+            new(48000, 2, 16, 16, false), new(44100, 2, 24, 24, false), new(48000, 2, 32, 24, false),
+        ];
+        foreach (var from in formats)
+        {
+            foreach (var to in formats)
+            {
+                var output = ConvertSine(from, to, 0.5, 1000);
+                RequireNear(output.Length / 2, to.SampleRate, to.SampleRate * 0.001, $"frames of one second from {from} to {to}");
+
+                // Against the same sine made at the target's rate: level, pitch and phase in one number.
+                // The edges are left out, where a resampler has only half of its input.
+                var expected = Sine(to.SampleRate, 0.5, 1000, 2, to.SampleRate);
+                var worst = 0.0;
+                for (var i = 2000; i < output.Length - 2000; i++)
+                    worst = Math.Max(worst, Math.Abs(output[i] - expected[i]));
+                Require(worst < 0.005, $"{from} to {to} is off by {worst:F4}");
+            }
+        }
+
+        // Channels: one at a time at full scale, so each has to turn up where it belongs.
+        var surround = new AudioFormatConverter(PcmFormat.Float32(48000, 8), Stereo);
+        (float Left, float Right)[] expectedSides = [(1, 0), (0, 1), (.707f, .707f), (.707f, .707f), (.707f, 0), (0, .707f), (.707f, 0), (0, .707f)];
+        for (var channel = 0; channel < 8; channel++)
+        {
+            var frame = new float[8];
+            frame[channel] = 1;
+            var sides = surround.Convert(frame);
+            Require(sides.Length == 2 && sides[0] == expectedSides[channel].Left && sides[1] == expectedSides[channel].Right,
+                $"channel {channel} of 7.1 went to {sides[0]}/{sides[1]}");
+        }
+        var widened = new AudioFormatConverter(Stereo, PcmFormat.Float32(48000, 6)).Convert(new[] { 0.25f, 0.5f });
+        Require(widened.SequenceEqual([0.25f, 0.5f, 0, 0, 0, 0]), "stereo was not kept in the front pair of 5.1");
+        var mono = new AudioFormatConverter(PcmFormat.Float32(48000, 1), Stereo).Convert(new[] { 0.25f });
+        Require(mono.SequenceEqual([0.25f, 0.25f]), "mono does not play on both sides");
+
+        Console.WriteLine("       format: 36 rate and sample layout pairs, 7.1, 5.1 and mono come out right");
+    }
+
+    private static void FormatChangeInCapture()
+    {
+        // The recording starts on 48 kHz stereo; the headset is 44.1 kHz with 8 channels, all of them at
+        // full scale, which is far more than two channels can hold.
+        var endpoints = new FakeEndpoints
+        {
+            Devices = { ["speakers"] = Stereo, ["headset"] = PcmFormat.Float32(44100, 8) },
+            MakePacket = format => MemoryMarshal.AsBytes(Enumerable.Repeat(0.9f, format.SampleRate / 100 * format.Channels).ToArray().AsSpan()).ToArray(),
+        };
+        var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), 0, "speakers", endpoints, Fast);
+        Require(capture.OutputFormat == Stereo, $"the encoder would be built for {capture.OutputFormat}");
+
+        var frames = 0;
+        var packets = 0;
+        var peak = 0f;
+        capture.Sink = (buffer, _) =>
+        {
+            foreach (var sample in MemoryMarshal.Cast<byte, float>(buffer))
+                peak = Math.Max(peak, Math.Abs(sample));
+            Interlocked.Add(ref frames, buffer.Length / Stereo.BlockAlign);
+            Interlocked.Increment(ref packets);
+        };
+        capture.Start();
+        Require(SpinWait.SpinUntil(() => Volatile.Read(ref packets) > 10, 3000), "no sound before the switch");
+        capture.SwitchDevice("headset");
+        Require(SpinWait.SpinUntil(() => endpoints.Last.DeviceId == "headset" && endpoints.Opened.First().Disposed, 3000), "the switch did not happen");
+
+        // From here on every packet is the headset's: 441 frames at 44.1 kHz have to come out as 480.
+        Volatile.Write(ref frames, 0);
+        Volatile.Write(ref packets, 0);
+        Require(SpinWait.SpinUntil(() => Volatile.Read(ref packets) > 200, 3000), "no sound after the switch");
+        Within(3000, capture.Dispose, "stopping the capture");
+        RequireNear(frames / (double)packets, 480, 5, "frames per 10 ms packet of the new device");
+        Require(capture.OutputFormat == Stereo, "the output format followed the device");
+        Require(peak is > 0.9f and <= 1f, $"the downmix left the capture at {peak}");
+
+        Console.WriteLine("       format: a 44.1 kHz 7.1 device in a 48 kHz stereo recording is converted and limited");
+    }
+
     // ---- Device recovery ---------------------------------------------------------------------------
 
     private static readonly LoopbackTimings Fast = new(
@@ -345,7 +445,9 @@ internal static class AudioPipelineSelfTest
     /// </summary>
     private sealed class FakeRecorder(string deviceId, PcmFormat format) : ILoopbackRecorder
     {
-        private readonly byte[] packet = new byte[format.SampleRate / 100 * format.BlockAlign];
+        /// <summary>10 ms of silence, unless the test has something to say.</summary>
+        public byte[] Packet { get; init; } = new byte[format.SampleRate / 100 * format.BlockAlign];
+
         private Thread? thread;
         private volatile bool stop;
         private volatile bool end;
@@ -366,13 +468,13 @@ internal static class AudioPipelineSelfTest
             {
                 while (!stop && !end)
                 {
-                    onPacket(packet, System.Diagnostics.Stopwatch.GetTimestamp());
+                    onPacket(Packet, System.Diagnostics.Stopwatch.GetTimestamp());
                     Thread.Yield();
                 }
 
                 // What was already in the device buffer still comes out after a stop.
                 for (var i = 0; stop && i < 20; i++)
-                    onPacket(packet, System.Diagnostics.Stopwatch.GetTimestamp());
+                    onPacket(Packet, System.Diagnostics.Stopwatch.GetTimestamp());
                 onEnded(stop ? null : failure);
             }) { IsBackground = true };
             thread.Start();
@@ -400,6 +502,7 @@ internal static class AudioPipelineSelfTest
         public volatile string Default = "speakers";
         public volatile bool StartFails;
         public int Attempts;
+        public Func<PcmFormat, byte[]> MakePacket = format => new byte[format.SampleRate / 100 * format.BlockAlign];
 
         public FakeRecorder Last => Opened.Last();
 
@@ -415,7 +518,8 @@ internal static class AudioPipelineSelfTest
 
         public ILoopbackRecorder Open(string deviceId, string reason)
         {
-            var recorder = new FakeRecorder(deviceId, Devices[deviceId]) { StartFails = StartFails };
+            var format = Devices[deviceId];
+            var recorder = new FakeRecorder(deviceId, format) { StartFails = StartFails, Packet = MakePacket(format) };
             Opened.Enqueue(recorder);
             return recorder;
         }
