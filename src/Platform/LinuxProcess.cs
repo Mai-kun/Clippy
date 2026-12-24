@@ -14,10 +14,9 @@ namespace Clippy;
 ///
 /// The flip side is that no graceful shutdown runs: the recording pipelines die with the image,
 /// exactly as they would in any restart, and the next startup clears the disk spool that was
-/// left behind. The single-instance lock must be released before the call: it is held by an fd
-/// opened WITHOUT close-on-exec (deliberately -- a plain start-then-exit relies on dying to
-/// release it), so an exec would otherwise carry the lock into the successor, which would then
-/// find its own predecessor holding it and exit as a duplicate.
+/// left behind. The single-instance lock should still be released before the call; the descriptors
+/// that would otherwise outlive this image are closed by the exec itself (see
+/// <see cref="CloseDescriptorsOnExec"/>).
 /// </summary>
 internal static partial class LinuxProcess
 {
@@ -25,6 +24,9 @@ internal static partial class LinuxProcess
     /// Replaces this process with <paramref name="path"/> run with <paramref name="arguments"/>
     /// (argv[0] is the path itself) and the current environment. Returns true only when exec
     /// FAILED and this image is still running; on success the call never returns.
+    ///
+    /// A failed call leaves every descriptor marked close-on-exec, so the caller has to be on its
+    /// way out: a capture child started after it would not inherit the portal's stream.
     /// </summary>
     public static unsafe bool TryExecSelf(string path, string[] arguments)
     {
@@ -42,17 +44,50 @@ internal static partial class LinuxProcess
             null,
             allocations);
 
+        CloseDescriptorsOnExec();
         var result = execve(path, argv, envp);
+        var errno = Marshal.GetLastWin32Error();
 
+        // The two pointer arrays are in the list as well: freeing them a second time here aborted
+        // the process, which is to say the start-then-exit fallback never ran.
         foreach (var allocation in allocations)
             Marshal.FreeHGlobal(allocation);
-        Marshal.FreeHGlobal((nint)argv);
-        Marshal.FreeHGlobal((nint)envp);
 
         if (result != 0)
-            Console.WriteLine($"Restart: exec({path}) failed (errno {Marshal.GetLastWin32Error()}); falling back to start-then-exit.");
+            Console.WriteLine($"Restart: exec({path}) failed (errno {errno}); falling back to start-then-exit.");
         return result != 0;
     }
+
+    /// <summary>
+    /// The D-Bus sockets, the portal's PipeWire descriptor and the instance lock are opened without
+    /// close-on-exec, and an exec carries such descriptors along. A D-Bus connection that stays open
+    /// keeps its owner alive on the bus: the old tray icon would remain as a dead twin of the new
+    /// one, and the old capture session would never end. Only stdin, stdout and stderr go across.
+    /// </summary>
+    private static void CloseDescriptorsOnExec()
+    {
+        const int fGetfd = 1;
+        const int fSetfd = 2;
+        const int fdCloexec = 1;
+        try
+        {
+            foreach (var entry in Directory.GetFileSystemEntries("/proc/self/fd"))
+            {
+                if (!int.TryParse(Path.GetFileName(entry), out var fd) || fd <= 2)
+                    continue;
+                var flags = fcntl(fd, fGetfd, 0);
+                if (flags >= 0 && (flags & fdCloexec) == 0)
+                    fcntl(fd, fSetfd, flags | fdCloexec);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Restart: could not list the open descriptors ({ex.Message}); they stay open in the new image.");
+        }
+    }
+
+    [LibraryImport("libc", SetLastError = true)]
+    private static partial int fcntl(int fd, int command, int argument);
 
     /// <summary>
     /// One NULL-terminated array of UTF-8 string pointers; <paramref name="first"/> prepends
