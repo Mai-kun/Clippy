@@ -7,11 +7,12 @@ namespace Clippy;
 /// <summary>
 /// System audio via WASAPI loopback, on the same capture clock as the video.
 ///
-/// ponytail: raw PCM goes to the encoder, so there is no WAV header and nothing to patch. The
-/// endpoint's own mix format is passed through verbatim rather than resampled: typical endpoints are
-/// float32 48 kHz stereo, and 44.1 kHz or multichannel devices are handled by the MFT path (rate
-/// chosen per device, downmix to stereo) instead of a resampler here. The -f/-ar/-ac arguments stay
-/// derived from the format for the ffmpeg fallback.
+/// ponytail: raw PCM goes to the encoder, so there is no WAV header and nothing to patch. The mix
+/// format of the endpoint the recording starts on is passed through verbatim rather than resampled:
+/// typical endpoints are float32 48 kHz stereo, and 44.1 kHz or multichannel devices are handled by the
+/// MFT path (rate chosen per device, downmix to stereo). Only a device that replaces it later and
+/// differs is converted, to the format the encoder was started with. The -f/-ar/-ac arguments stay
+/// derived from that format for the ffmpeg fallback.
 ///
 /// Opening, losing, reopening and switching the device is <see cref="LoopbackSupervisor"/>'s job; this
 /// class only sees the packets of whichever recorder is current.
@@ -38,8 +39,6 @@ internal sealed class AudioCapture : IDisposable
         set => sink = value;
     }
 
-    private byte[] processBuffer = new byte[65536];
-
     // Written on the WASAPI callback thread, read on the recording thread in Dispose, so these need
     // atomic or volatile access. They were plain fields, which is a data race. Note volatile cannot
     // apply to double, so the first-value latch uses Interlocked instead.
@@ -61,8 +60,9 @@ internal sealed class AudioCapture : IDisposable
 
     // Capture thread only, and rebuilt for each recorder.
     private ILoopbackRecorder? currentSource;
-    private GainRamp volumeGain = new();
-    private AudioLimiter limiter = new(48000, 2);
+    private AudioFormatConverter converter = null!;
+    private GainRamp volumeGain = null!;
+    private AudioLimiter? limiter;
 
     // Levels since the last export, for the per-export log line. ponytail: plain floats written on the
     // callback thread and read on export, a torn read only skews one diagnostic line.
@@ -167,18 +167,37 @@ internal sealed class AudioCapture : IDisposable
     /// </summary>
     public void Start() => supervisor.Start();
 
-    /// <summary>Undoes the volume slider and keeps the result within full scale.</summary>
-    private void AdjustLevels(ILoopbackRecorder source, Span<byte> packet)
+    /// <summary>
+    /// Undoes the volume slider, converts to the output format and keeps the result within full scale.
+    /// The result is valid until the next packet.
+    /// </summary>
+    private ReadOnlySpan<byte> Process(ILoopbackRecorder source, ReadOnlySpan<byte> packet)
     {
-        if (!OutputFormat.IsFloat)
-            return;
+        if (!ReferenceEquals(source, currentSource))
+        {
+            currentSource = source;
+            lastGain = 1f;
+            converter = new AudioFormatConverter(source.Format, OutputFormat);
+            volumeGain = new GainRamp();
+            limiter = new AudioLimiter(OutputFormat.SampleRate, OutputFormat.Channels);
+            if (source.Format != OutputFormat)
+                Report($"Audio: the device delivers {source.Format}; converting to {OutputFormat}, which the encoder was started with.");
+        }
 
-        var samples = MemoryMarshal.Cast<byte, float>(packet);
+        // An integer format has no headroom to exceed and no slider to undo: bit-exact is better.
+        if (!source.Format.IsFloat && source.Format == OutputFormat)
+            return packet;
+
+        var samples = converter.Decode(packet);
         rawPeak = Math.Max(rawPeak, Peak(samples));
         lastGain = source.ReadGain() ?? lastGain;
-        volumeGain.Apply(samples, OutputFormat.Channels, lastGain);
-        limiter.Process(samples);
+        volumeGain.Apply(samples, source.Format.Channels, lastGain);
+
+        // Last, because a downmix and the ripple of a resampler can exceed full scale as well.
+        samples = converter.Convert(samples);
+        limiter!.Process(samples);
         outPeak = Math.Max(outPeak, Peak(samples));
+        return converter.Encode(samples);
     }
 
     private static float Peak(ReadOnlySpan<float> samples)
@@ -194,31 +213,18 @@ internal sealed class AudioCapture : IDisposable
     {
         static string Db(float v) => v > 0 ? $"{20 * Math.Log10(v):F1} dBFS" : "silence";
         var report = $"WASAPI buffers={bufferCount}, peak raw {Db(rawPeak)} -> recorded {Db(outPeak)}, " +
-            $"volume compensation +{20 * Math.Log10(lastGain):F1} dB, limiter {20 * Math.Log10(limiter.LowestGain):F1} dB";
+            $"volume compensation +{20 * Math.Log10(lastGain):F1} dB, limiter {20 * Math.Log10(limiter?.LowestGain ?? 1):F1} dB";
         rawPeak = 0f;
         outPeak = 0f;
-        limiter.ResetLowestGain();
+        limiter?.ResetLowestGain();
         return report;
     }
 
-    // The span is only valid for this callback, and read-only: the volume is undone in a copy.
     private void OnDataAvailable(ILoopbackRecorder source, ReadOnlySpan<byte> buffer, long qpcPosition)
     {
-        if (!ReferenceEquals(source, currentSource))
-        {
-            currentSource = source;
-            lastGain = 1f;
-            volumeGain = new GainRamp();
-            limiter = new AudioLimiter(SampleRate, OutputFormat.Channels);
-        }
-
-        if (processBuffer.Length < buffer.Length)
-            Array.Resize(ref processBuffer, Math.Max(processBuffer.Length * 2, buffer.Length));
-        buffer.CopyTo(processBuffer);
-        var span = processBuffer.AsSpan(0, buffer.Length);
-        AdjustLevels(source, span);
+        var span = Process(source, buffer);
         Interlocked.Increment(ref bufferCount);
-        Interlocked.Add(ref totalBytes, span.Length);
+        Interlocked.Add(ref totalBytes, buffer.Length);
         if (firstBufferHundredNanos == 0)
             Interlocked.CompareExchange(ref firstBufferHundredNanos, qpcPosition, 0);
 
@@ -250,7 +256,7 @@ internal sealed class AudioCapture : IDisposable
         // Stopwatch.GetTimestamp(), and the encoder's AudioTimeline turns the distance between two
         // packets into silence.
         var now = (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
-        var duration = span.Length / BlockAlign * 10_000_000L / SampleRate;
+        var duration = buffer.Length / source.Format.BlockAlign * 10_000_000L / source.Format.SampleRate;
         sink?.Invoke(span, AudioTimeline.PlausiblePosition(qpcPosition, now, duration));
     }
 
