@@ -32,6 +32,7 @@ internal static class SmokeTest
         failures += Check("Clip stamp: duration rounds to the nearest second", ClipDurationRounding);
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
         failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
+        failures += Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeyRepeat);
         failures += Check("Config: a tray change leaves the rest of the file alone", ConfigTrayChange);
         failures += Check("Config: a broken file is kept and reported", ConfigBrokenFile);
 
@@ -284,6 +285,91 @@ private static void FolderPickerApartment()
         {
             Directory.Delete(folder, recursive: true);
         }
+    }
+
+    /// <summary>
+    /// The events Windows sends for a held key, fed to the hook's own handler with a made-up clock. No
+    /// hook is installed and no key is sent, so this is safe to run on a desktop somebody is using.
+    /// </summary>
+    private static void HotkeyRepeat()
+    {
+        const int down = 0x0100, up = 0x0101, sysDown = 0x0104, sysUp = 0x0105;
+        const int f7 = 0x76, f8 = 0x77, f9 = 0x78;
+
+        var saved = new List<double>();
+        using var exported = new AutoResetEvent(false);
+        var config = new ClippyConfig();
+        var hotkeys = new HotkeyService(seconds =>
+        {
+            lock (saved)
+                saved.Add(seconds);
+            exported.Set();
+        }, config);
+        hotkeys.StartWorker();
+
+        long now = 1_000_000;
+        void Press(int message, int vk) => hotkeys.OnKey(message, vk, now);
+        void ExpectSaved(int count, string label)
+        {
+            while (exported.WaitOne(60)) { }
+            lock (saved)
+                Expect(saved.Count, count, label);
+        }
+
+        // Given time to export between repeats, as a real hold does: repeats that arrive during an
+        // export collapse into one and would hide the problem.
+        void Hold(int message, int vk)
+        {
+            Press(message, vk);
+            now += 1000; // the longest initial delay Windows offers
+            for (var i = 0; i < 20; i++, now += 33)
+            {
+                Press(message, vk);
+                exported.WaitOne(5);
+            }
+        }
+
+        Hold(down, f8);
+        ExpectSaved(1, "clips from one held key");
+        Press(up, f8);
+        now += 50;
+        Press(down, f8);
+        ExpectSaved(2, "clips after releasing and pressing again");
+        Press(up, f8);
+
+        // With Alt held the messages are the SYS ones.
+        now += 50;
+        Hold(sysDown, f8);
+        Press(sysUp, f8);
+        now += 50;
+        Press(down, f8);
+        ExpectSaved(4, "clips after Alt+key and the key again");
+
+        // That last key-up never arrives, as when the lock screen takes the keyboard.
+        now += 5000;
+        Press(down, f8);
+        ExpectSaved(5, "clips after a lost key-up");
+        Press(up, f8);
+
+        // Rebinding to a key that is being held must neither fire on its repeats nor leave it stuck.
+        Press(down, f7);
+        config.ShortClipHotkey = "F7";
+        hotkeys.Rebind(config);
+        now += 33;
+        Press(down, f7);
+        ExpectSaved(5, "clips from repeats of a key bound while held");
+        Press(up, f7);
+        now += 33;
+        Press(down, f7);
+        ExpectSaved(6, "clips from the new key");
+        Press(down, f8);
+        ExpectSaved(6, "clips from the old key");
+        Press(down, f9);
+        ExpectSaved(7, "clips from the other key while one is held");
+        lock (saved)
+            Expect((int)saved[^1], 180, "length of the long clip");
+
+        Console.WriteLine("       a held key, Alt+key, a lost key-up and a rebind: one clip per press");
     }
 
     private static void WithConfigFile(string? content, Action<string> action)

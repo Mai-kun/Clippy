@@ -15,7 +15,15 @@ public sealed class HotkeyService : IDisposable
 {
     private const int WH_KEYBOARD_LL = 13;
     private const int WM_KEYDOWN = 0x0100;
+    private const int WM_KEYUP = 0x0101;
     private const int WM_SYSKEYDOWN = 0x0104;
+    private const int WM_SYSKEYUP = 0x0105;
+
+    /// <summary>
+    /// How long a key may go without a repeat and still count as held. Windows waits at most a second
+    /// before the first repeat, and two with the accessibility filter keys on.
+    /// </summary>
+    private const long HeldKeyMs = 2500;
 
     // Key codes and clip lengths come from config.json, not from constants, so the F8/F9 bindings
     // and the 30 s / 3 min lengths can be changed without rebuilding. A key the user did not map
@@ -33,6 +41,13 @@ public sealed class HotkeyService : IDisposable
     private long pendingTicks;
     private Thread? worker;
     private Thread? pump;
+
+    // When each key was last reported down, by virtual key; 0 once it is up. Touched only by the hook
+    // callback, so it needs no lock. A time rather than a flag because a key-up can get lost: the hook
+    // is not called on the lock screen or a UAC prompt, and a flag stuck on would leave the hotkey dead
+    // for good. This way a key with no recent repeat counts as released.
+    // Every key is tracked, bound or not, so Rebind cannot leave the state of a key behind.
+    private readonly long[] lastDownMs = new long[256];
     private readonly ManualResetEvent hookReady = new(false);
     // The hook procedure MUST be held in a field, and this is not a style preference.
     //
@@ -111,7 +126,8 @@ public sealed class HotkeyService : IDisposable
         return map;
     }
 
-    public void Start()
+    /// <summary>The export thread on its own, without the system-wide hook; a test drives the keys itself.</summary>
+    internal void StartWorker()
     {
         worker = new Thread(WorkerLoop)
         {
@@ -119,6 +135,11 @@ public sealed class HotkeyService : IDisposable
             Name = "clippy-export",
         };
         worker.Start();
+    }
+
+    public void Start()
+    {
+        StartWorker();
 
         // The hook MUST be installed on a thread that pumps messages. A low-level hook procedure is
         // invoked by posting a message to the installing thread; the capture thread is parked in
@@ -183,24 +204,43 @@ public sealed class HotkeyService : IDisposable
         }
     }
 
+    /// <summary>
+    /// One keyboard event. Holding a key makes Windows send key-down about thirty times a second, and
+    /// only the first of them is a press. This is the hook callback, so it stays trivial.
+    /// </summary>
+    internal void OnKey(int message, int vk, long nowMs)
+    {
+        if ((uint)vk >= (uint)lastDownMs.Length)
+            return;
+
+        if (message is WM_KEYUP or WM_SYSKEYUP)
+        {
+            lastDownMs[vk] = 0;
+            return;
+        }
+
+        if (message is not (WM_KEYDOWN or WM_SYSKEYDOWN))
+            return;
+
+        var last = lastDownMs[vk];
+        lastDownMs[vk] = nowMs;
+        if (last != 0 && nowMs - last < HeldKeyMs)
+            return;
+
+        // One load, then a read: the map reference is swapped by Rebind, never mutated.
+        if (Volatile.Read(ref bindings).TryGetValue(vk, out var seconds))
+        {
+            Interlocked.Exchange(ref pendingTicks, (long)(seconds * 1000));
+            work.Set();
+        }
+    }
+
     private IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam)
     {
         try
         {
-            if (code >= 0 && (wParam.ToInt32() == WM_KEYDOWN || wParam.ToInt32() == WM_SYSKEYDOWN))
-            {
-                var vk = Marshal.ReadInt32(lParam);
-                // One load, then a read: the map reference is swapped by Rebind, never mutated.
-                var map = Volatile.Read(ref bindings);
-                double? seconds = map.TryGetValue(vk, out var configured) ? configured : null;
-
-                if (seconds is { } s)
-                {
-                    // Everything below is the hook callback, so it stays trivial.
-                    Interlocked.Exchange(ref pendingTicks, (long)(s * 1000));
-                    work.Set();
-                }
-            }
+            if (code >= 0)
+                OnKey(wParam.ToInt32(), Marshal.ReadInt32(lParam), Environment.TickCount64);
         }
         catch (Exception ex)
         {
