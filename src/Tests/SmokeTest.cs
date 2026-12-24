@@ -31,6 +31,7 @@ internal static class SmokeTest
         failures += Check("Overlay: rendered card has a neutral hairline and symmetric insets", OverlayPixels);
         failures += Check("Clip stamp: duration rounds to the nearest second", ClipDurationRounding);
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
+        failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
 
         Console.WriteLine(failures == 0 ? "SMOKE: OK" : $"SMOKE: FAILED ({failures})");
         return failures;
@@ -276,6 +277,71 @@ private static void FolderPickerApartment()
                 if (File.ReadAllLines(path)[^1] != "last")
                     throw new InvalidOperationException($"{Path.GetFileName(path)} lost its newest line");
             }
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// The quota deletes for good, and the folder it works in may be the user's own video library.
+    /// Every foreign file here is older than every clip, so a quota that goes by extension or by a
+    /// loose clip* pattern takes those first.
+    /// </summary>
+    private static void QuotaOwnClipsOnly()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), $"clippy-quota-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var epoch = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Local);
+            string Add(string name, DateTime written)
+            {
+                var path = Path.Combine(folder, name);
+                File.WriteAllBytes(path, new byte[1000]);
+                File.SetCreationTime(path, written);
+                File.SetLastWriteTime(path, written);
+                return path;
+            }
+
+            string[] foreign =
+            [
+                "holiday.mp4", "clip.mp4", "clip_final.mp4", "clip_2026-10-10.mp4",
+                "clip_2026-13-40_21-14-33.mp4", "clip_2026-10-10_21-14-33 (1).mp4",
+                "clip_2026-10-10_21-14-33-1.mp4", "clip_2026-10-10_21-14-33-02.mp4",
+                "clip_2026-10-10_21-14-33-edit.mp4", "my clip_2026-10-10_21-14-33.mp4",
+                "clip-1.mp4", "clip-990000000.mp4",
+                // A valid time of day, but not the time this file was written: somebody's numeric id.
+                "clip-103000123.mp4",
+            ];
+            for (var i = 0; i < foreign.Length; i++)
+                Add(foreign[i], epoch.AddMinutes(i));
+
+            // Oldest first: both retired formats, then the current one with and without its suffix.
+            string[] ours =
+            [
+                Add("clip-235959900.mp4", epoch.Date.AddDays(2).AddSeconds(1)),
+                Add("clip-20260110-101112.mp4", epoch.AddDays(9)),
+                Add("clip_2026-02-01_10-00-00.mp4", epoch.AddDays(31)),
+                Add("clip_2026-02-01_10-00-00-2.mp4", epoch.AddDays(31).AddSeconds(1)),
+                Add(Path.GetFileName(ScreenCapture.ClipPath(folder, epoch.AddDays(60))), epoch.AddDays(60)),
+                Add(Path.GetFileName(PlatformClipPath.ClipPath(folder, epoch.AddDays(61))), epoch.AddDays(61)),
+            ];
+
+            // The foreign files weigh more than this limit on their own; they must not count.
+            Expect(ClipsQuota.TrimTo(folder, ours.Length * 1000), 0, "clips removed while under the limit");
+            Expect(ClipsQuota.TrimTo(folder, 2500), 4, "clips removed down to 2.5 clips' worth");
+
+            foreach (var name in foreign)
+                if (!File.Exists(Path.Combine(folder, name)))
+                    throw new InvalidOperationException($"the quota deleted '{name}', which this app never wrote");
+            for (var i = 0; i < ours.Length; i++)
+                if (File.Exists(ours[i]) != i >= 4)
+                    throw new InvalidOperationException(
+                        $"{Path.GetFileName(ours[i])} was {(i >= 4 ? "deleted" : "kept")}; the oldest clips go first");
+
+            Console.WriteLine($"       {foreign.Length} foreign files kept, 4 of {ours.Length} own clips trimmed");
         }
         finally
         {

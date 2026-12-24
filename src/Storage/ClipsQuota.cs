@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Clippy;
 
 /// <summary>
@@ -9,30 +11,87 @@ namespace Clippy;
 /// into something the user chose, with the oldest going first because the newest is the one they are
 /// most likely to still want.
 /// <para>
-/// Only *.mp4 is counted and only *.mp4 is deleted. The folder may legitimately hold other files, and
-/// deleting a user's unrelated downloads to satisfy a video quota is not a trade worth making.
+/// Only clips this app wrote are counted and deleted, recognised by name (<see cref="IsOwnClip"/>).
+/// The folder is the user's choice and may be the one that already holds their other recordings: an
+/// .mp4 extension alone does not make a file ours to delete, and deletion here is permanent.
+/// </para>
 /// <para>
 /// A ceiling of 0 disables all of this, which is the default: a quota that deletes files by default
 /// would be a dangerous default to ship.
+/// </para>
 /// </remarks>
 internal static class ClipsQuota
 {
     /// <summary>
     /// Enforces the ceiling. Returns how many files were deleted, for the log and the toast.
     /// </summary>
-    public static int Enforce(string folder, int maxSizeGB)
-    {
-        if (maxSizeGB <= 0)
-            return 0;
+    public static int Enforce(string folder, int maxSizeGB) =>
+        maxSizeGB <= 0 ? 0 : TrimTo(folder, (long)maxSizeGB * 1024 * 1024 * 1024);
 
+    /// <summary>
+    /// True for the names this app has given its clips, and for nothing else.
+    /// </summary>
+    /// <remarks>
+    /// clip_yyyy-MM-dd_HH-mm-ss[-N].mp4 is what ScreenCapture.ClipPath and PlatformClipPath write.
+    /// Releases before v1.3.8 wrote clip-HHmmssfff.mp4 for an export and clip-yyyyMMdd-HHmmss.mp4 for
+    /// a --record run; those are still counted, or the clips of a long-time user would never be
+    /// trimmed. Nine bare digits are also what a downloaded clip's numeric id looks like, so that
+    /// form has to agree with the file's own write time as well: it was named just before it was
+    /// written. A copy that lost its write time is then left alone, which is the safe way to be wrong.
+    /// </remarks>
+    internal static bool IsOwnClip(string name, DateTime lastWriteLocal)
+    {
+        const string extension = ".mp4";
+        const string stampFormat = "yyyy-MM-dd_HH-mm-ss";
+        if (!name.EndsWith(extension, StringComparison.Ordinal))
+            return false;
+
+        var stem = name.AsSpan(0, name.Length - extension.Length);
+        if (stem.StartsWith("clip_", StringComparison.Ordinal))
+        {
+            var rest = stem["clip_".Length..];
+            if (rest.Length < stampFormat.Length || !IsStamp(rest[..stampFormat.Length], stampFormat, out _))
+                return false;
+
+            // The suffix counts from 2 and is never padded, exactly as ClipPath writes it.
+            var suffix = rest[stampFormat.Length..];
+            return suffix.IsEmpty
+                || (suffix[0] == '-'
+                    && int.TryParse(suffix[1..], NumberStyles.None, CultureInfo.InvariantCulture, out var n)
+                    && n >= 2 && suffix[1] != '0');
+        }
+
+        if (!stem.StartsWith("clip-", StringComparison.Ordinal))
+            return false;
+
+        var legacy = stem["clip-".Length..];
+        if (IsStamp(legacy, "yyyyMMdd-HHmmss", out _))
+            return true;
+
+        if (!IsStamp(legacy, "HHmmssfff", out var named))
+            return false;
+
+        // The name has no date, so an export started just before midnight wraps around.
+        var written = lastWriteLocal.TimeOfDay - named.TimeOfDay;
+        if (written < TimeSpan.Zero)
+            written += TimeSpan.FromDays(1);
+        return written < TimeSpan.FromMinutes(2);
+    }
+
+    private static bool IsStamp(ReadOnlySpan<char> text, string format, out DateTime when) =>
+        DateTime.TryParseExact(text, format, CultureInfo.InvariantCulture, DateTimeStyles.None, out when);
+
+    /// <summary>The same, with the ceiling in bytes, so a test does not need gigabytes of files.</summary>
+    internal static int TrimTo(string folder, long limit)
+    {
         try
         {
             if (!Directory.Exists(folder))
                 return 0;
 
-            var limit = (long)maxSizeGB * 1024 * 1024 * 1024;
             var clips = new DirectoryInfo(folder)
                 .GetFiles("*.mp4", SearchOption.TopDirectoryOnly)
+                .Where(f => IsOwnClip(f.Name, f.LastWriteTime))
                 .OrderBy(f => f.CreationTimeUtc)
                 .ToList();
 
