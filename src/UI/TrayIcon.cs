@@ -811,8 +811,11 @@ public sealed partial class TrayIcon : IDisposable
     internal async Task RunUpdateCheck(bool userInitiated)
     {
         // The shared pipeline: the same words and the same card as on Linux, live progress bar
-        // included (Checking → Downloading → Installing ride one in-place card).
-        NotificationCenter.CheckingForUpdates();
+        // included (Checking → Downloading → Installing ride one in-place card). Only for a check
+        // somebody asked for: this card stays until another replaces it and shows even in Sound Only
+        // mode, and a startup check that finds nothing has no other card to follow.
+        if (userInitiated)
+            NotificationCenter.CheckingForUpdates();
         var info = await UpdateService.CheckForUpdateAsync().ConfigureAwait(false);
 
         if (!info.Available)
