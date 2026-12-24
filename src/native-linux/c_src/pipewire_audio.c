@@ -157,21 +157,19 @@ static void on_mic_audio_process(void* data) {
     pw_stream_queue_buffer(s->mic_stream, b);
 }
 
+// Same contract as on_video_state_changed: one report per stream, none while it is being stopped,
+// and the managed side must not stop the stream from inside the callback.
 static void on_audio_state_changed(void* data, enum pw_stream_state old, enum pw_stream_state state, const char* error) {
+    (void)old;
     PipeWireAudioState* s = (PipeWireAudioState*)data;
     if (!s) return;
     if (state == PW_STREAM_STATE_STREAMING) {
         fprintf(stderr, "[libclippy_linux] Audio Stream state: STREAMING\n");
-    } else if (state == PW_STREAM_STATE_ERROR) {
-        fprintf(stderr, "[libclippy_linux] Audio Stream ERROR: %s\n", error ? error : "unknown");
-        if (s->callback) {
-            s->callback(s->user_data, NULL, 0, 0);
-        }
-    } else if (state == PW_STREAM_STATE_UNCONNECTED && old == PW_STREAM_STATE_STREAMING) {
-        fprintf(stderr, "[libclippy_linux] Audio Stream UNCONNECTED (disconnected)\n");
-        if (s->callback) {
-            s->callback(s->user_data, NULL, 0, 0);
-        }
+    } else if (s->active && (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)) {
+        fprintf(stderr, "[libclippy_linux] Audio Stream %s: %s\n",
+                state == PW_STREAM_STATE_ERROR ? "ERROR" : "UNCONNECTED", error ? error : "no reason given");
+        s->active = 0;
+        if (s->callback) s->callback(s->user_data, NULL, 0, 0);
     }
 }
 

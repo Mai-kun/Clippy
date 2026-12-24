@@ -32,7 +32,9 @@ internal sealed class LinuxAudioPipeline : IDisposable
     private Process? ffmpeg;
     private StreamWriter? debugLog;
     private readonly Stopwatch stopwatch;
-    private volatile bool stopped;
+    private readonly LinuxPipelineSupervisor supervisor;
+    private Thread? drainThread;
+    private int nativeSource;
     private int framesIn;
     private readonly LinuxAudioClock clock = new();
 
@@ -46,11 +48,11 @@ internal sealed class LinuxAudioPipeline : IDisposable
     private string? startLogDirectory;
     private RingBuffer startRing = null!;
 
-    // Consecutive self-restarts without a single AAC frame in between: the backoff grows 2 s,
-    // 4 s, 8 s and holds at 10 s. Reset the moment the new pipeline delivers a frame.
-    private int restartAttempts;
-
-    public LinuxAudioPipeline(Stopwatch stopwatch) => this.stopwatch = stopwatch;
+    public LinuxAudioPipeline(Stopwatch stopwatch)
+    {
+        this.stopwatch = stopwatch;
+        supervisor = new LinuxPipelineSupervisor("Audio", StartPipeline, KillFfmpeg);
+    }
 
     /// <summary>
     /// The monitor source for the system's sound: "&lt;default-sink&gt;.monitor". An explicit
@@ -264,7 +266,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
         startMicSource = micSource;
         startLogDirectory = logDirectory;
         startRing = ring;
-        return StartPipeline();
+        return supervisor.Start();
     }
 
     private bool StartPipeline()
@@ -284,6 +286,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
         try
         {
             nativeAudioCallback = OnNativeAudioPacket;
+            nativeSource = supervisor.NextSource();
             var recordMic = micSource is not null ? 1 : 0;
             var res = LinuxNativeBridge.AudioStart(
                 string.IsNullOrEmpty(monitorSource) ? null : monitorSource,
@@ -325,12 +328,11 @@ internal sealed class LinuxAudioPipeline : IDisposable
     {
         if (adtsData == IntPtr.Zero || len == 0)
         {
-            if (!stopped)
-                HandlePipelineEnd("native audio stream disconnected");
+            supervisor.Ended(nativeSource, "native audio stream disconnected");
             return;
         }
 
-        Interlocked.Exchange(ref restartAttempts, 0);
+        supervisor.DataArrived();
 
         unsafe
         {
@@ -408,14 +410,25 @@ internal sealed class LinuxAudioPipeline : IDisposable
             return false;
         }
 
-        debugLog = LogPaths.CreateCapped(LogPaths.Resolve(startLogDirectory, "clippy-audio", ".ffmpeg-debug.log"));
-        ffmpeg.ErrorDataReceived += (_, e) =>
+        try
         {
-            if (e.Data is null)
-                return;
-            lock (debugLog)
-                debugLog.WriteLine(e.Data);
-        };
+            var log = LogPaths.CreateCapped(LogPaths.Resolve(startLogDirectory, "clippy-audio", ".ffmpeg-debug.log"));
+            debugLog = log;
+            ffmpeg.ErrorDataReceived += (_, e) =>
+            {
+                if (e.Data is null)
+                    return;
+                lock (log)
+                {
+                    if (debugLog == log)
+                        log.WriteLine(e.Data);
+                }
+            };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Audio: no ffmpeg debug log this time ({ex.Message}).");
+        }
         ffmpeg.BeginErrorReadLine();
 
         if (withMic && startMicSource is not null)
@@ -423,7 +436,8 @@ internal sealed class LinuxAudioPipeline : IDisposable
             // Same probe idea as the video pipeline: a rejected input (mic gone, busy device)
             // makes ffmpeg exit within a moment. Roll back to system-sound-only rather than
             // leaving the recording without any audio at all.
-            Thread.Sleep(700);
+            if (supervisor.WaitOrStopped(700))
+                return false;
             if (ffmpeg.HasExited)
             {
                 Console.WriteLine($"Audio: the microphone mix failed to start (ffmpeg exited with {ffmpeg.ExitCode}); " +
@@ -440,8 +454,10 @@ internal sealed class LinuxAudioPipeline : IDisposable
         return true;
     }
 
+    /// <summary>Ends the native stream or ffmpeg. When it returns, nothing of it pushes into the ring any more.</summary>
     private void KillFfmpeg()
     {
+        supervisor.NextSource(); // the ends caused below are ours
         if (nativeAudio != IntPtr.Zero)
         {
             try
@@ -458,33 +474,18 @@ internal sealed class LinuxAudioPipeline : IDisposable
             try { process.Kill(entireProcessTree: true); process.WaitForExit(3000); }
             catch (Exception) { /* already gone */ }
         }
+        drainThread?.Join(3000); // reads what is left in the dead child's pipe, then sees EOF
+        drainThread = null;
         ffmpeg?.Dispose();
         ffmpeg = null;
-    }
-
-    /// <summary>
-    /// The audio pipeline ended on its own -- suspend/resume, a PipeWire restart. Wait out the
-    /// backoff and rebuild; repeated failures back off 2 s, 4 s, 8 s
-    /// and hold at 10 s until the sound server is really back.
-    /// </summary>
-    private void HandlePipelineEnd(string reason)
-    {
-        if (stopped)
-            return;
-
-        var attempt = Interlocked.Increment(ref restartAttempts);
-        var delayMs = Math.Min(10_000, 2000 << Math.Min(attempt - 1, 3));
-        Console.WriteLine($"Audio: the capture pipeline closed on its own ({reason}); " +
-            $"restarting in {delayMs / 1000.0:F0} s (attempt {attempt}).");
-        Thread.Sleep(delayMs);
-        if (stopped)
-            return;
-
-        KillFfmpeg();
-        if (StartPipeline())
-            Console.WriteLine("Audio: the capture pipeline is back.");
-        else
-            Console.WriteLine("Audio: the restart failed; the next drain end retries with a longer backoff.");
+        if (debugLog is { } log)
+        {
+            lock (log)
+            {
+                debugLog = null;
+                log.Dispose();
+            }
+        }
     }
 
     private void StartDrain(Process ffmpegProcess, RingBuffer target)
@@ -492,16 +493,16 @@ internal sealed class LinuxAudioPipeline : IDisposable
         var stdout = ffmpegProcess.StandardOutput.BaseStream;
         var parser = new AdtsFrameParser();
         var buffer = new byte[32 * 1024];
-        var thread = new Thread(() =>
+        var source = supervisor.NextSource();
+        drainThread = new Thread(() =>
         {
             var endReason = "stdout closed";
             try
             {
                 var read = 0;
-                while (!stopped && (read = stdout.Read(buffer, 0, buffer.Length)) > 0)
+                while (!supervisor.Stopped && (read = stdout.Read(buffer, 0, buffer.Length)) > 0)
                 {
-                    // Data flows again: this pipeline lives, reset the restart backoff.
-                    Interlocked.Exchange(ref restartAttempts, 0);
+                    supervisor.DataArrived();
                     var arrival = stopwatch.Elapsed.TotalSeconds;
                     parser.Append(buffer.AsSpan(0, read), arrival, (frame, captureSeconds) =>
                     {
@@ -520,13 +521,12 @@ internal sealed class LinuxAudioPipeline : IDisposable
                 // ffmpeg closed stdout on shutdown; packets already pushed stay in the ring.
             }
 
-            // An EOF we did NOT cause (stopped is set only by our own Dispose) means ffmpeg died
-            // underneath us. Rebuild instead of silently recording no sound at all.
-            if (!stopped)
-                HandlePipelineEnd(endReason);
+            // An EOF we did NOT cause means ffmpeg died underneath us. Rebuild instead of silently
+            // recording no sound at all; the supervisor knows the ends that were ours.
+            supervisor.Ended(source, endReason);
         })
         { IsBackground = true, Name = "clippy-audio-drain" };
-        thread.Start();
+        drainThread.Start();
     }
 
     /// <summary>The Windows encoder's reconciliation print, fed from the same counters.</summary>
@@ -537,14 +537,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
     {
     }
 
-    public void Dispose()
-    {
-        stopped = true;
-        // KillFfmpeg waits for the exit: without it a killed ffmpeg would sit as a zombie until
-        // we exit. The debug log's descriptor follows.
-        KillFfmpeg();
-        debugLog?.Dispose();
-        debugLog = null;
-    }
+    /// <summary>Waits for ffmpeg's exit: without that a killed child would sit as a zombie until we exit.</summary>
+    public void Dispose() => supervisor.Stop();
 }
 #endif
