@@ -517,7 +517,7 @@ public sealed partial class TrayIcon : IDisposable
 
         iconAdded = AddIcon();
         if (iconAdded)
-            Console.WriteLine("Tray: icon added. Right-click for the menu, double-click to open the logs folder.");
+            Console.WriteLine("Tray: icon added. Right-click for the menu, double-click to open the clips folder.");
 
         // Only now is the outcome known, so release the caller.
         iconSettled.Set();
@@ -619,7 +619,7 @@ public sealed partial class TrayIcon : IDisposable
             if (mouseMessage is WM_RBUTTONUP or WM_CONTEXTMENU)
                 ShowContextMenu();
             else if (mouseMessage == WM_LBUTTONDBLCLK)
-                OpenLogsFolder();
+                OpenOutputFolder();
 
             return 0;
         }
