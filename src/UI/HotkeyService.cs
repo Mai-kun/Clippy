@@ -193,6 +193,7 @@ public sealed class HotkeyService : IDisposable
 
             // Only the failure is logged: a failure here used to end the process with nothing on
             // screen. A normal export already leaves its "Export:" line in update.log.
+            UpdateService.ExportSlot.Wait();
             try
             {
                 export(seconds / 1000.0);
@@ -200,6 +201,10 @@ public sealed class HotkeyService : IDisposable
             catch (Exception ex)
             {
                 CrashLog.Write($"hotkey: export threw {ex.GetType().FullName}: {ex.Message}\n{ex.StackTrace}");
+            }
+            finally
+            {
+                UpdateService.ExportSlot.Release();
             }
         }
     }
