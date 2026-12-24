@@ -1,7 +1,6 @@
 ﻿using System.Diagnostics;
 using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
-using NAudio.Wave;
 
 namespace Clippy;
 
@@ -12,23 +11,15 @@ namespace Clippy;
 /// endpoint's own mix format is passed through verbatim rather than resampled: typical endpoints are
 /// float32 48 kHz stereo, and 44.1 kHz or multichannel devices are handled by the MFT path (rate
 /// chosen per device, downmix to stereo) instead of a resampler here. The -f/-ar/-ac arguments stay
-/// derived from Format for the ffmpeg fallback.
+/// derived from the format for the ffmpeg fallback.
+///
+/// Opening, losing, reopening and switching the device is <see cref="LoopbackSupervisor"/>'s job; this
+/// class only sees the packets of whichever recorder is current.
 /// </summary>
 internal sealed class AudioCapture : IDisposable
 {
-    private static readonly Guid PcmSubtype = new("00000001-0000-0010-8000-00aa00389b71");
-    private static readonly Guid IeeeFloatSubtype = new("00000003-0000-0010-8000-00aa00389b71");
-
-    // WAVEFORMATEX is 18 bytes; wValidBitsPerSample is the first field of the extensible tail that
-    // follows it in memory (WaveFormatExtensible is sequential, Pack=2).
-    private const int ValidBitsOffset = 18;
-
     private readonly Stopwatch stopwatch;
-    // Not readonly: Phase 7 scenario B. When the output device disappears, WASAPI fails the capture
-    // with AUDCLNT_E_DEVICE_INVALIDATED and the recorder cannot be restarted -- a new one has to be
-    // built on the configured device (the current default endpoint when none was chosen).
-    private WasapiRecorder capture;
-    private readonly object captureSync = new();
+    private readonly LoopbackSupervisor supervisor;
     // Wallclock reading (same Stopwatch as the video) of the first video frame written. Audio that
     // starts later must be shifted back onto the video's origin, otherwise the muxer rebases each
     // stream to its own zero and the real A/V offset is lost. Measured per run, never hardcoded.
@@ -49,8 +40,6 @@ internal sealed class AudioCapture : IDisposable
 
     private byte[] processBuffer = new byte[65536];
 
-    private readonly CaptureDataAvailableHandler handler;
-
     // Written on the WASAPI callback thread, read on the recording thread in Dispose, so these need
     // atomic or volatile access. They were plain fields, which is a data race. Note volatile cannot
     // apply to double, so the first-value latch uses Interlocked instead.
@@ -58,25 +47,20 @@ internal sealed class AudioCapture : IDisposable
     private long totalBytes;
     private long firstBufferHundredNanos;
 
-    /// <summary>Bytes per PCM sample frame, from the endpoint's real format.</summary>
-    public int BlockAlign
-    {
-        get { lock (captureSync) { return capture.WaveFormat.BlockAlign; } }
-    }
+    /// <summary>Layout of the bytes the sink receives; what the encoder has to be configured for.</summary>
+    public PcmFormat OutputFormat { get; }
+
+    /// <summary>Bytes per PCM sample frame.</summary>
+    public int BlockAlign => OutputFormat.BlockAlign;
+
+    /// <summary>Used to place each AAC frame on the audio timeline.</summary>
+    public int SampleRate => OutputFormat.SampleRate;
+
     private int packetsSeen;
-    private volatile bool disposed;
+    private bool disposed;
 
-    /// <summary>
-    /// The endpoint the user asked for (config AudioDevice / tray Audio Device menu): null, empty
-    /// or "default" means the system default, anything else is an endpoint ID or friendly name.
-    /// Kept so a reconnect after a device loss returns to the CHOSEN device instead of silently
-    /// following the system default into a monitor or a virtual cable.
-    /// </summary>
-    private string? preferredDevice;
-
-    /// <summary>Set when the endpoint's volume is software-only; see CreateRecorder.</summary>
+    /// <summary>Set when the endpoint's volume is software-only; see WasapiLoopback.</summary>
     private volatile AudioEndpointVolume? softwareVolume;
-    private volatile bool captureIsFloat;
 
     // Levels since the last export, for the per-export log line. ponytail: plain floats written on the
     // callback thread and read on export, a torn read only skews one diagnostic line.
@@ -87,101 +71,37 @@ internal sealed class AudioCapture : IDisposable
     // ponytail: 40 dB cap so a near-zero slider does not turn the noise floor into a roar.
     private const float MaxVolumeCompensationDb = 40f;
 
+    /// <param name="targetDeviceIdOrName">
+    /// The raw config/tray value: null, empty or "default" is the system default output; anything else
+    /// is matched against the active endpoints' ID or friendly name.
+    /// </param>
     public AudioCapture(Stopwatch stopwatch, double videoStartSeconds, string? targetDeviceIdOrName = null)
+        : this(stopwatch, videoStartSeconds, targetDeviceIdOrName, new WasapiEndpoints())
+    {
+    }
+
+    /// <summary>For the self-test, which has no device to plug in and out.</summary>
+    internal AudioCapture(
+        Stopwatch stopwatch,
+        double videoStartSeconds,
+        string? targetDeviceIdOrName,
+        ILoopbackEndpoints endpoints,
+        LoopbackTimings? timings = null)
     {
         this.stopwatch = stopwatch;
         this.videoStartSeconds = videoStartSeconds;
-        preferredDevice = targetDeviceIdOrName;
+        supervisor = new LoopbackSupervisor(endpoints, targetDeviceIdOrName, OnDataAvailable, Report, timings);
 
-        handler = (buffer, flags, devicePosition, qpcPosition) => OnDataAvailable(buffer, qpcPosition);
-        capture = CreateRecorder(handler, preferredDevice, "capture start");
-        capture.RecordingStopped += OnRecordingStopped;
+        // The encoder is configured once, before the first packet, so the format has to be known here.
+        // With no output device to ask, the common one: the clip gets its sound when a device appears.
+        OutputFormat = supervisor.Prepare()?.Format ?? PcmFormat.Float32(48000, 2);
     }
 
-    /// <summary>
-    /// Builds a loopback recorder on the chosen render endpoint. <paramref name="targetDeviceIdOrName"/>
-    /// is the raw config/tray value: null, empty or "default" follows the system default output;
-    /// anything else is matched against the active endpoints' ID or friendly name. An unknown device
-    /// warns and falls back to the default rather than killing the capture -- a headset unplugged
-    /// between the menu being drawn and the click must not end the recording in silence.
-    /// </summary>
-    private WasapiRecorder CreateRecorder(CaptureDataAvailableHandler handler, string? targetDeviceIdOrName, string reason)
+    /// <summary>The console is hidden once the recorder lives in the tray, so the log gets it too.</summary>
+    private static void Report(string message)
     {
-        var render = ResolveDevice(targetDeviceIdOrName);
-        // WasapiRecorderBuilder is the supported path in NAudio 3.1; the older
-        // WasapiLoopbackCapture type delivered zero buffers when its WaveFormat was overridden.
-        var recorder = new WasapiRecorderBuilder()
-            .WithDevice(render)
-            .WithLoopbackCapture()
-            // NOTE: NAudio's WasapiRecorderBuilder exposes no way to change the buffer size (no
-            // BufferMilliseconds, and WithLoopbackCapture takes none), so the 100 ms default stays.
-            // It is not needed: the FfmpegAudioEncoder now anchors on qpcPosition rather than on arrival,
-            // which removes the buffer age from the timeline instead of trying to shrink it.
-            .Build();
-        recorder.DataAvailable += handler;
-
-        // An endpoint with no hardware volume (common on USB headsets) applies the Windows slider in
-        // software BEFORE loopback, so the clip inherited the listening volume: 23% on the slider was
-        // -21 dB in every clip. Kept only for those endpoints; hardware-volume ones already loop back
-        // at full level and must not be boosted.
-        var endpoint = render.AudioEndpointVolume;
-        softwareVolume = !endpoint.HardwareSupport.HasFlag(EEndpointHardwareSupport.Volume) && IsFloat(recorder.WaveFormat)
-            ? endpoint
-            : null;
-        captureIsFloat = IsFloat(recorder.WaveFormat);
-
-        // Every "clip is silent/quiet" report needs these three facts, so they go to the persistent log.
-        try
-        {
-            UpdateService.LogDiagnostic(
-                $"Audio volume ({reason}): '{render.FriendlyName}' hardware volume={endpoint.HardwareSupport}, " +
-                $"slider {endpoint.MasterVolumeLevel:F1} dB ({endpoint.MasterVolumeLevelScalar:P0}), mute={endpoint.Mute}, " +
-                $"compensation {(softwareVolume is null ? "OFF" : "ON")}");
-        }
-        catch (COMException)
-        {
-        }
-
-        // The one line that answers "what exactly is being captured". Every audio bug report starts
-        // with a device whose rate or channel count nobody logged, and a 44.1 kHz or 5.1 endpoint
-        // looks identical to a 48 kHz stereo one from the outside. That line, plus the full endpoint
-        // list, goes to disk in logs/audio.log -- see LogDeviceDiagnostic.
-        LogDeviceDiagnostic(reason, render, recorder.WaveFormat);
-        return recorder;
-    }
-
-    /// <summary>
-    /// The endpoint behind the user's choice. "default" (or nothing) is the system default render
-    /// endpoint; anything else is matched, case-insensitively, against the ID first (stable across
-    /// reboots and Windows language changes) and then the friendly name (what a hand-edited config
-    /// may hold). No match falls back to the default with a warning: a stale value in the config
-    /// must cost at most one device, not the whole soundtrack.
-    /// </summary>
-    private static MMDevice ResolveDevice(string? targetDeviceIdOrName)
-    {
-        var enumerator = new MMDeviceEnumerator();
-
-        if (string.IsNullOrWhiteSpace(targetDeviceIdOrName)
-            || string.Equals(targetDeviceIdOrName, "default", StringComparison.OrdinalIgnoreCase))
-        {
-            return enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        }
-
-        using (var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
-        {
-            foreach (var dev in devices)
-            {
-                if (string.Equals(dev.ID, targetDeviceIdOrName, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(dev.FriendlyName, targetDeviceIdOrName, StringComparison.OrdinalIgnoreCase))
-                {
-                    return dev;
-                }
-            }
-        }
-
-        Console.WriteLine(
-            $"[wasapi] audio device '{targetDeviceIdOrName}' is not among the active render endpoints; falling back to the system default.");
-        return enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+        Console.WriteLine(message);
+        UpdateService.LogDiagnostic(message);
     }
 
     /// <summary>All active sound-output endpoints, as (ID, friendly name) -- for the tray menu and the log.</summary>
@@ -192,171 +112,29 @@ internal sealed class AudioCapture : IDisposable
         using var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
         foreach (var dev in devices)
         {
-            result.Add((dev.ID, dev.FriendlyName));
+            using (dev)
+                result.Add((dev.ID, dev.FriendlyName));
         }
         return result;
     }
 
-    /// <summary>
-    /// The audio diagnostic trail, written at capture start and at every device switch: which
-    /// endpoint was chosen (name and ID), the stream format it delivers, and every OTHER active
-    /// render endpoint. On a machine where the browser plays into the headphones while the default
-    /// endpoint is a monitor or a virtual cable, this file is the whole bug report -- and the
-    /// console is hidden once the recorder lives in the tray, so it is also mirrored through
-    /// UpdateService.LogDiagnostic (update.log + event log + crash log).
-    /// </summary>
-    private static void LogDeviceDiagnostic(string reason, MMDevice device, WaveFormat format)
-    {
-        var isFloat = IsFloat(format);
-        var sampleKind = isFloat ? "float" : "int";
-        // The line every "no sound" bug report needs: rate, channels, container width and whether the
-        // samples are float. Valid bits appear when they differ from the container, because a 24-bit
-        // studio format padded into a 32-bit container would otherwise read as a plain 32-bit one.
-        var validBits = ReadValidBits(format);
-        var validNote = !isFloat && validBits != format.BitsPerSample ? $", valid={validBits}" : "";
-        Console.WriteLine(
-            $"[audio] {reason}: '{device.FriendlyName}' ({device.ID}), " +
-            $"{format.SampleRate}Hz, {format.Channels}ch, {format.BitsPerSample}bit{validNote} (Float={isFloat})");
-
-        var lines = new List<string>
-        {
-            $"=== {reason} ===",
-            $"Selected device: '{device.FriendlyName}' ({device.ID})",
-            $"Stream format: {format.SampleRate} Hz, {format.Channels} ch, {format.BitsPerSample} bit {sampleKind} ({format.Encoding})",
-            "Other active render endpoints:",
-        };
-
-        var others = 0;
-        foreach (var (id, name) in GetActivePlaybackDevices())
-        {
-            if (string.Equals(id, device.ID, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            lines.Add($"  - '{name}' ({id})");
-            others++;
-        }
-        if (others == 0)
-            lines.Add("  (none)");
-
-        try
-        {
-            var logDir = LogPaths.LogsDirectory;
-            Directory.CreateDirectory(logDir);
-            LogPaths.AppendCapped(
-                Path.Combine(logDir, "audio.log"),
-                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {string.Join(Environment.NewLine, lines)}{Environment.NewLine}{Environment.NewLine}");
-        }
-        catch
-        {
-            // A diagnostic that cannot be written must never take the capture down with it.
-        }
-
-        UpdateService.LogDiagnostic(
-            $"Audio ({reason}): '{device.FriendlyName}' ({device.ID}), {format.SampleRate} Hz, " +
-            $"{format.Channels} ch, {format.BitsPerSample} bit {sampleKind}, {others} other render endpoints");
-    }
-
-    /// <summary>ffmpeg input arguments for the endpoint's real PCM layout, e.g. "-f f32le -ar 48000 -ac 2".</summary>
+    /// <summary>ffmpeg input arguments for the PCM layout, e.g. "-f f32le -ar 48000 -ac 2".</summary>
     public IEnumerable<string> FormatArguments
     {
         get
         {
-            var format = capture.WaveFormat;
-            var sampleFormat = ToFfmpegSampleFormat(format);
-            return [$"-f", sampleFormat, "-ar", format.SampleRate.ToString(), "-ac", format.Channels.ToString()];
-        }
-    }
-
-    /// <summary>
-    /// Maps a WASAPI mix format onto an ffmpeg raw sample format. Loopback endpoints usually report
-    /// WAVE_FORMAT_EXTENSIBLE with a 32-bit float sub-format, which has no direct ffmpeg name, so the
-    /// sub-format GUID decides. Fails loudly rather than guessing: a wrong -f silently plays noise.
-    /// </summary>
-    private static string ToFfmpegSampleFormat(WaveFormat format)
-    {
-        if (format.Encoding == WaveFormatEncoding.Extensible && format is WaveFormatExtensible extensible)
-        {
-            // KSDATAFORMAT_SUBTYPE_PCM and _IEEE_FLOAT. Written out rather than taken from a NAudio
-            // helper: the GUIDs are fixed by the Windows SDK and must match or ffmpeg reads noise.
-            if (extensible.SubFormat == IeeeFloatSubtype)
-                return "f32le";
-
-            if (extensible.SubFormat == PcmSubtype)
-                return format.BitsPerSample switch
-                {
-                    24 => "s24le",   // packed 3-byte samples, exactly as the endpoint delivers them
-                    > 16 => "s32le",
-                    _ => "s16le",
-                };
-
-            throw new NotSupportedException($"Unsupported extensible sub-format {extensible.SubFormat}.");
-        }
-
-        return format.Encoding switch
-        {
-            WaveFormatEncoding.IeeeFloat => "f32le",
-            WaveFormatEncoding.Pcm when format.BitsPerSample == 24 => "s24le",
-            WaveFormatEncoding.Pcm when format.BitsPerSample > 16 => "s32le",
-            WaveFormatEncoding.Pcm => "s16le",
-            _ => throw new NotSupportedException($"Unsupported WASAPI sample encoding {format.Encoding}."),
-        };
-    }
-
-    public string Format
-    {
-        get
-        {
-            lock (captureSync)
+            var sampleFormat = OutputFormat switch
             {
-                var format = capture.WaveFormat;
-                return $"{format.Encoding} {format.SampleRate} Hz, {format.Channels} ch, {format.BitsPerSample} bit";
-            }
+                { IsFloat: true } => "f32le",
+                { BitsPerSample: 24 } => "s24le", // packed 3-byte samples, exactly as the endpoint delivers them
+                { BitsPerSample: > 16 } => "s32le",
+                _ => "s16le",
+            };
+            return ["-f", sampleFormat, "-ar", $"{OutputFormat.SampleRate}", "-ac", $"{OutputFormat.Channels}"];
         }
     }
 
-    /// <summary>Layout of the bytes the sink receives; what the encoder has to be configured for.</summary>
-    public PcmFormat OutputFormat
-    {
-        get
-        {
-            var format = capture.WaveFormat;
-            return new PcmFormat(format.SampleRate, format.Channels, format.BitsPerSample, ReadValidBits(format), IsFloat(format));
-        }
-    }
-
-    /// <summary>The endpoint's real sample rate, used to place each AAC frame on the audio timeline.</summary>
-    public int SampleRate => capture.WaveFormat.SampleRate;
-
-    /// <summary>Sub-format decides under WAVE_FORMAT_EXTENSIBLE; the encoding alone is not enough.</summary>
-    private static bool IsFloat(WaveFormat format)
-    {
-        if (format.Encoding == WaveFormatEncoding.Extensible && format is WaveFormatExtensible extensible)
-            return extensible.SubFormat == IeeeFloatSubtype;
-        return format.Encoding == WaveFormatEncoding.IeeeFloat;
-    }
-
-    /// <summary>
-    /// wValidBitsPerSample, or BitsPerSample for formats that state no separate precision. NAudio
-    /// keeps the field private, so it is read from the marshalled layout: WaveFormatExtensible is
-    /// sequential (Pack=2) and wValidBitsPerSample sits right after WAVEFORMATEX's 18 bytes.
-    /// </summary>
-    private static int ReadValidBits(WaveFormat format)
-    {
-        if (format is not WaveFormatExtensible extensible)
-            return format.BitsPerSample;
-
-        var handle = GCHandle.Alloc(extensible, GCHandleType.Pinned);
-        try
-        {
-            var validBits = Marshal.ReadInt16(handle.AddrOfPinnedObject(), ValidBitsOffset);
-            // 0 appears on drivers that leave the field blank; the container width is the honest answer.
-            return validBits > 0 ? validBits : format.BitsPerSample;
-        }
-        finally
-        {
-            handle.Free();
-        }
-    }
+    public string Format => OutputFormat.ToString();
 
     /// <summary>Isolates the loopback from ffmpeg: proves whether WASAPI delivers buffers at all.</summary>
     public static int RunAudioProbe()
@@ -384,10 +162,12 @@ internal sealed class AudioCapture : IDisposable
         return buffers > 0 ? 0 : 1;
     }
 
-    public void Start() => capture.StartRecording();
+    /// <summary>
+    /// Returns at once: the device is started, and replaced whenever that is needed, on the supervisor's
+    /// own thread.
+    /// </summary>
+    public void Start() => supervisor.Start();
 
-    // WasapiRecorder hands over a ReadOnlySpan that is only valid for this callback, plus the
-    // packet's QPC position. The span is copied because the queued write outlives the callback.
     /// <summary>
     /// Divides the Windows slider back out of a software-volume endpoint's float samples, so the clip
     /// records what the application played rather than what the user chose to hear. Read per packet
@@ -396,7 +176,7 @@ internal sealed class AudioCapture : IDisposable
     /// </summary>
     private void UndoSoftwareVolume(Span<byte> samples)
     {
-        if (!captureIsFloat)
+        if (!OutputFormat.IsFloat)
             return;
         var floats = MemoryMarshal.Cast<byte, float>(samples);
         var peak = 0f;
@@ -451,8 +231,10 @@ internal sealed class AudioCapture : IDisposable
         return report;
     }
 
-    private void OnDataAvailable(ReadOnlySpan<byte> buffer, long qpcPosition)
+    // The span is only valid for this callback, and read-only: the volume is undone in a copy.
+    private void OnDataAvailable(ILoopbackRecorder source, ReadOnlySpan<byte> buffer, long qpcPosition)
     {
+        softwareVolume = (source as WasapiLoopback)?.SoftwareVolume;
         if (processBuffer.Length < buffer.Length)
             Array.Resize(ref processBuffer, Math.Max(processBuffer.Length * 2, buffer.Length));
         buffer.CopyTo(processBuffer);
@@ -490,163 +272,28 @@ internal sealed class AudioCapture : IDisposable
         // filled here: the packet's qpcPosition is its real render time, on the same clock as
         // Stopwatch.GetTimestamp(), and the encoder's AudioTimeline turns the distance between two
         // packets into silence.
-        var format = capture.WaveFormat;
         var now = (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
-        var duration = span.Length / format.BlockAlign * 10_000_000L / format.SampleRate;
+        var duration = span.Length / BlockAlign * 10_000_000L / SampleRate;
         sink?.Invoke(span, AudioTimeline.PlausiblePosition(qpcPosition, now, duration));
     }
 
     /// <summary>
-    /// Phase 7 scenario B: the output device was unplugged or the default changed, and WASAPI ended
-    /// the stream with AUDCLNT_E_DEVICE_INVALIDATED (0x88890004).
-    ///
-    /// Unplugging headphones must not kill the capture or the process, so a new recorder is built on
-    /// the CHOSEN device (the current default endpoint when none was selected) and the sink carries
-    /// on. The gap needs no handling here: the encoder's AudioTimeline sees it in the qpcPosition of the
-    /// next packet, like any other pause.
-    /// </summary>
-    private void OnRecordingStopped(object? sender, StoppedEventArgs e)
-    {
-        lock (captureSync)
-        {
-            if (disposed)
-                return;
-
-            var failure = e.Exception;
-            Console.WriteLine($"[wasapi] capture stopped: {failure?.GetType().Name ?? "no error"} " +
-                $"({failure?.Message ?? "clean stop"})");
-
-            if (failure is not null)
-            {
-                var hresult = failure.HResult & 0xFFFFFFFF;
-                var invalidated = hresult == 0x88890004 || hresult == 0x88890008;
-                Console.WriteLine(invalidated
-                    ? "[wasapi] device invalidated -- reconnecting to the preferred render endpoint"
-                    : "[wasapi] unexpected failure -- not reconnecting, capture stays dead");
-
-                if (!invalidated)
-                    return;
-            }
-
-            try
-            {
-                DetachRecorder();
-
-                var replacement = CreateRecorder(handler, preferredDevice, "reconnect after device loss");
-                replacement.RecordingStopped += OnRecordingStopped;
-                capture = replacement;
-                capture.StartRecording();
-                Console.WriteLine($"[wasapi] reconnected, format now [{Format}]");
-            }
-            catch (Exception ex)
-            {
-                // No render endpoint at all (all outputs disabled). Leave the capture dead but keep
-                // the process alive: video recording continues, and the video ring still exports.
-                Console.WriteLine($"[wasapi] reconnect failed: {ex.GetType().Name}: {ex.Message}");
-            }
-        }
-    }
-
-    /// <summary>
     /// Retargets the loopback onto another render endpoint while the recording keeps running --
-    /// the tray's Audio Device menu calls this after the config has been updated.
+    /// the tray's Audio Device menu calls this after the config has been updated. Returns at once.
     ///
     /// The encoder's timeline is not told, and does not need to be: qpcPosition is one global hardware
     /// clock shared by every endpoint, so packets from the new device land on the same timeline and the
     /// switch looks like a stream that had paused.
     /// </summary>
-    public void SwitchDevice(string targetDeviceIdOrName)
-    {
-        lock (captureSync)
-        {
-            if (disposed)
-                return;
+    public void SwitchDevice(string targetDeviceIdOrName) => supervisor.SwitchTo(targetDeviceIdOrName);
 
-            var previousTarget = preferredDevice;
-            var oldFormat = capture.WaveFormat;
-
-            try
-            {
-                DetachRecorder();
-                preferredDevice = targetDeviceIdOrName;
-                capture = CreateRecorder(handler, preferredDevice, "device switch");
-                capture.RecordingStopped += OnRecordingStopped;
-                capture.StartRecording();
-
-                // The audio encoder was configured with the FIRST device's layout. A device that
-                // disagrees on rate or channels would be fed frames it was never set up for, which
-                // sounds wrong rather than failing loudly -- so say it where the user will look.
-                var newFormat = capture.WaveFormat;
-                if (newFormat.SampleRate != oldFormat.SampleRate || newFormat.Channels != oldFormat.Channels)
-                {
-                    var warning =
-                        $"Audio: switched device but the mix format changed " +
-                        $"({oldFormat.SampleRate} Hz/{oldFormat.Channels} ch -> {newFormat.SampleRate} Hz/{newFormat.Channels} ch); " +
-                        "the encoder keeps the layout it started with, audio after the switch may sound off.";
-                    Console.WriteLine(warning);
-                    UpdateService.LogDiagnostic(warning);
-                }
-            }
-            catch (Exception ex)
-            {
-                // The menu snapshot can go stale between opening and clicking (headset unplugged).
-                // The old recorder is already gone, so rebuild the previous device rather than leave
-                // the recording without any sound at all.
-                preferredDevice = previousTarget;
-                Console.WriteLine(
-                    $"[wasapi] switch to '{targetDeviceIdOrName}' failed: {ex.GetType().Name}: {ex.Message}; restoring '{previousTarget ?? "default"}'");
-                try
-                {
-                    capture = CreateRecorder(handler, preferredDevice, "fallback after failed switch");
-                    capture.RecordingStopped += OnRecordingStopped;
-                    capture.StartRecording();
-                }
-                catch (Exception fallbackEx)
-                {
-                    UpdateService.LogDiagnostic(
-                        $"Audio: switch to '{targetDeviceIdOrName}' failed ({ex.GetType().Name}: {ex.Message}) " +
-                        $"and the fallback device is gone too ({fallbackEx.GetType().Name}); audio capture is dead until restart.");
-                }
-            }
-        }
-    }
-
-    /// <summary>Unsubscribes and releases the current recorder; the caller holds captureSync.</summary>
-    private void DetachRecorder()
-    {
-        capture.DataAvailable -= handler;
-        capture.RecordingStopped -= OnRecordingStopped;
-        try
-        {
-            capture.Dispose();
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
-        {
-            // Already torn down by the OS; nothing left to release.
-        }
-    }
-
+    /// <summary>The sink is not called again after this returns.</summary>
     public void Dispose()
     {
-        lock (captureSync)
-        {
-            if (disposed)
-                return;
-            disposed = true;
-
-            capture.DataAvailable -= handler;
-            capture.RecordingStopped -= OnRecordingStopped;
-            try
-            {
-                capture.StopRecording();
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
-            {
-                // Recording already stopped, or the endpoint disappeared; nothing left to flush.
-            }
-
-            capture.Dispose();
-        }
+        if (disposed)
+            return;
+        disposed = true;
+        supervisor.Dispose();
 
         Console.WriteLine(
             $"Audio: {bufferCount} buffers, {totalBytes} bytes, started at {Interlocked.Read(ref firstBufferHundredNanos) / 10_000.0:F3}s on the capture clock.");
