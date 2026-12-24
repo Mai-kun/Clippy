@@ -35,6 +35,7 @@ internal static class SmokeTest
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
         failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
         failures += Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeyRepeat);
+        failures += Check("Update: a stalled download fails, a slow one does not", DownloadStall);
         failures += Check("Config: a tray change leaves the rest of the file alone", ConfigTrayChange);
         failures += Check("Config: a broken file is kept and reported", ConfigBrokenFile);
 
@@ -393,6 +394,76 @@ private static void FolderPickerApartment()
             Expect((int)saved[^1], 180, "length of the long clip");
 
         Console.WriteLine("       a held key, Alt+key, a lost key-up and a rebind: one clip per press");
+    }
+
+    /// <summary>
+    /// A local server that announces a body and stops halfway, then one that takes several times the
+    /// limit but never pauses that long.
+    /// </summary>
+    private static void DownloadStall()
+    {
+        var limit = TimeSpan.FromMilliseconds(600);
+        var target = Path.Combine(Path.GetTempPath(), $"clippy-download-{Guid.NewGuid():N}.bin");
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var url = $"http://127.0.0.1:{((System.Net.IPEndPoint)listener.LocalEndpoint).Port}/";
+
+        async Task Serve(int chunks, CancellationToken stop)
+        {
+            using var client = await listener.AcceptTcpClientAsync(stop);
+            var stream = client.GetStream();
+            _ = await stream.ReadAsync(new byte[4096], stop);
+            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n"u8.ToArray(), stop);
+            for (var i = 0; i < chunks; i++)
+            {
+                await stream.WriteAsync(new byte[1000], stop);
+                await Task.Delay(200, stop);
+            }
+
+            await Task.Delay(Timeout.Infinite, stop);
+        }
+
+        TimeSpan Download(int chunks)
+        {
+            using var stop = new CancellationTokenSource();
+            var server = Serve(chunks, stop.Token);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                // Not awaited without a limit of its own: a download that never ends is what is tested for.
+                if (!UpdateService.DownloadReleaseAsync("test", url, target, "test file", limit).Wait(8000))
+                    throw new InvalidOperationException("the download was still waiting for a silent server after 8 s");
+                return clock.Elapsed;
+            }
+            finally
+            {
+                stop.Cancel();
+                try { server.Wait(1000); } catch (AggregateException) { }
+            }
+        }
+
+        try
+        {
+            try
+            {
+                Download(chunks: 3);
+                throw new InvalidOperationException("a download that stopped halfway was reported as complete");
+            }
+            catch (AggregateException ex) when (ex.InnerException is IOException stalled)
+            {
+                Console.WriteLine($"       {stalled.Message}");
+            }
+
+            var took = Download(chunks: 10);
+            Expect((int)new FileInfo(target).Length, 10000, "size of the slow download");
+            if (took < limit * 2)
+                throw new InvalidOperationException($"the slow download took {took.TotalSeconds:F1} s, too little to prove anything");
+            Console.WriteLine($"       slow download finished in {took.TotalSeconds:F1} s with a {limit.TotalSeconds:F1} s limit");
+        }
+        finally
+        {
+            File.Delete(target);
+        }
     }
 
     private static void WithConfigFile(string? content, Action<string> action)
