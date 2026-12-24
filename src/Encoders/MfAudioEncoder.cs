@@ -76,6 +76,13 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     // ~50 s of audio at 100 ms packets. Overflow is counted, never silent: a dropped buffer is a hole
     // in the recording and pretending otherwise hides it in the sample accounting.
     private const int QueueLimit = 512;
+    private const int MaxPooledBytes = 256 * 1024;
+
+    // WASAPI reports qpcPosition in 100 ns units whatever the performance counter's own frequency is.
+    private const double QpcPositionsPerSecond = 10_000_000.0;
+
+    // Silence is encoded in pieces of this one buffer: zero is silence in every PCM format.
+    private static readonly byte[] Silence = new byte[32 * 1024];
 
     private readonly IMFTransform transform;
     private readonly int sourceRate;
@@ -94,27 +101,34 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     // device delivers.
     private readonly long frameDuration100ns;
 
-    private readonly BlockingCollection<(byte[] Pcm, int Length, long Qpc)> queue =
-        new(new ConcurrentQueue<(byte[], int, long)>());
+    private readonly BlockingCollection<(byte[] Pcm, int Length, double Seconds, bool AfterLoss)> queue =
+        new(new ConcurrentQueue<(byte[], int, double, bool)>());
     private readonly ConcurrentStack<byte[]> bufferPool = new();
     private readonly object gate = new();
     private Thread? worker;
-    private volatile bool running;
-    private bool disposed;
+    private volatile bool disposed;
 
     private RingBuffer? ring;
 
-    // Audio timeline anchor, identical in method to FfmpegAudioEncoder: the shared-clock time of the
-    // first sample, after which every frame's time comes from its ordinal. Never from when bytes came
-    // back out of an encoder, which is what put a constant offset into every timestamp before.
-    private double anchorSeconds;
+    // Worker thread only.
+    private readonly byte[] carry = new byte[FrameBytes];
+    private int carryLength;
+    private byte[] conversionBuffer = new byte[65536];
+    private bool accepting = true;
+
+    // Identical in method to FfmpegAudioEncoder: anchored to the shared-clock time of the first sample,
+    // after which every frame's time comes from its ordinal. Never from when bytes came back out of an
+    // encoder, which is what put a constant offset into every timestamp before.
+    private readonly AudioTimeline timeline;
     private long framesFed;
     private int frameOrdinal;
-    private int anchorSet;
+    private bool anchorLogged;
+    private bool lostPacket;
 
     private long queuedSamples;
     private long fedSamples;
     private long droppedSamples;
+    private long silentSamples;
     private int buffersWritten;
 
     private MfAudioEncoder(
@@ -134,7 +148,12 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         this.sourceBytesPerSample = sourceBytesPerSample;
         this.masterZeroSeconds = masterZeroSeconds;
         frameDuration100ns = SamplesPerFrame * 10_000_000L / sourceRate;
+        timeline = new AudioTimeline(sourceRate);
     }
+
+    /// <summary>Packets refused because the queue was full, and packets waiting in it; for the self-test.</summary>
+    internal int DroppedPackets { get; private set; }
+    internal int QueuedPackets => queue.Count;
 
     /// <summary>
     /// Bytes per source sample: 4 for float32, 2 for 16-bit integer, 3 for packed 24-bit, 4 for
@@ -163,20 +182,24 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         if (disposed)
             return;
 
-        // Anchor the audio timeline to the first real buffer, on the SAME shared clock the video uses.
-        // Both tracks subtract the same hardware zero, taken before any capture existed; deriving the
-        // zero here instead put it hundreds of milliseconds late and that delay landed in every
-        // audio timestamp.
-        if (Interlocked.CompareExchange(ref anchorSet, 1, 0) == 0)
+        // On the SAME shared clock the video uses. Both tracks subtract the same hardware zero, taken
+        // before any capture existed; deriving the zero here instead put it hundreds of milliseconds
+        // late and that delay landed in every audio timestamp.
+        var seconds = (qpcPosition / QpcPositionsPerSecond) - masterZeroSeconds;
+        if (!anchorLogged)
         {
-            anchorSeconds = (qpcPosition / (double)Stopwatch.Frequency) - masterZeroSeconds;
-            Console.WriteLine($"[sync] MFT audio anchored at {anchorSeconds:F3}s from the first packet's " +
+            anchorLogged = true;
+            Console.WriteLine($"[sync] MFT audio anchored at {seconds:F3}s from the first packet's " +
                               $"qpcPosition minus masterZero={masterZeroSeconds:F3}, {sourceRate} Hz");
         }
 
+        // The loss travels with the next packet that does get through, so the timeline can put silence
+        // where the lost one was instead of moving everything after it.
         if (queue.Count >= QueueLimit)
         {
             droppedSamples += samples.Length / (sourceChannels * SourceBytesPerSample);
+            DroppedPackets++;
+            lostPacket = true;
             return;
         }
 
@@ -187,15 +210,26 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
         samples.CopyTo(buf);
 
-        if (!queue.TryAdd((buf, samples.Length, qpcPosition)))
+        if (!queue.TryAdd((buf, samples.Length, seconds, lostPacket)))
         {
             droppedSamples += samples.Length / (sourceChannels * SourceBytesPerSample);
-            if (bufferPool.Count < 32)
-                bufferPool.Push(buf);
+            lostPacket = true;
+            Recycle(buf);
             return;
         }
 
+        lostPacket = false;
         buffersWritten++;
+    }
+
+    /// <summary>
+    /// Back to the pool, unless the buffer is far beyond packet size: the pool never shrinks, so one
+    /// oversized packet would stay allocated for as long as the recorder runs.
+    /// </summary>
+    private void Recycle(byte[] buffer)
+    {
+        if (bufferPool.Count < 32 && buffer.Length <= MaxPooledBytes)
+            bufferPool.Push(buffer);
     }
 
     public void Write(byte[] samples, long qpcPosition) => Write(samples.AsSpan(), qpcPosition);
@@ -205,7 +239,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     /// cannot do it, because the caller's response is to fall back to ffmpeg and a vague failure makes
     /// that fallback look like a bug rather than a decision.
     /// </summary>
-    public static MfAudioEncoder Start(AudioCapture format, double masterZeroSeconds)
+    public static MfAudioEncoder Start(PcmFormat format, double masterZeroSeconds)
     {
         // MFStartup's only argument is "use the light-weight version of the platform", NOT an MF
         // version number: MF_VERSION is chosen by the library, and passing one here does not compile.
@@ -224,16 +258,16 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             // used to be read as 16-bit integer silently -- samples shifted by a byte or two, the
             // encoder fed garbage, the clip recorded with no sound. Refused outright instead; the
             // caller falls back to ffmpeg and logs this reason.
-            if (format.IsFloat32)
+            if (format.IsFloat)
             {
                 if (format.BitsPerSample != 32)
                     throw new NotSupportedException(
                         $"endpoint is {format.BitsPerSample}-bit float; the MFT path supports 32-bit float only.");
             }
             else if (format.BitsPerSample is not (16 or 24)
-                     && !(format.BitsPerSample == 32 && format.ValidBitsPerSample == 24))
+                     && !(format.BitsPerSample == 32 && format.ValidBits == 24))
             {
-                var valid = format.ValidBitsPerSample;
+                var valid = format.ValidBits;
                 throw new NotSupportedException(
                     $"endpoint is {format.BitsPerSample}-bit integer" +
                     (valid == format.BitsPerSample ? "" : $" with {valid} valid bits") +
@@ -285,7 +319,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
     private static MfAudioEncoder Configure(
         IMFActivate activate,
-        AudioCapture format,
+        PcmFormat format,
         double masterZeroSeconds)
     {
         // The built-in encoder has no friendly name at all, so the CLSID is the only identifier
@@ -310,17 +344,16 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         // Layout of the source stream, per the check in Start: float32, 16-bit int, packed 24-bit, or
         // 24 valid bits in a 32-bit container. The bytes-per-sample figure is the container width, so
         // a packed 24-bit endpoint steps 3 bytes per sample (6 per stereo frame) through ToInt16.
-        var isFloat = format.IsFloat32;
+        var isFloat = format.IsFloat;
         var encoder = new MfAudioEncoder(
             transform,
             format.SampleRate,
             format.Channels,
             isFloat,
-            sourceValidBits: isFloat ? 0 : Math.Min(format.ValidBitsPerSample, 24),
+            sourceValidBits: isFloat ? 0 : Math.Min(format.ValidBits, 24),
             sourceBytesPerSample: format.BitsPerSample / 8,
             masterZeroSeconds);
 
-        encoder.running = true;
         encoder.worker = new Thread(encoder.Pump) { IsBackground = true, Name = "clippy-mft-audio" };
         encoder.worker.Start();
         return encoder;
@@ -336,48 +369,72 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     /// </summary>
     private void Pump()
     {
-        var carry = new byte[FrameBytes];
-        var carryLength = 0;
-        var conversionBuffer = new byte[65536];
-
-        while (running || !queue.IsCompleted)
+        // CompleteAdding ends the loop, and only once the queue is empty: whatever is left in it is real
+        // audio that arrived before shutdown, and stopping early would cut the tail of every recording.
+        foreach (var item in queue.GetConsumingEnumerable())
         {
-            if (!queue.TryTake(out var item, running ? 200 : 0))
-                continue;
-
-            var pcm = ToInt16(item.Pcm.AsSpan(0, item.Length), carry, ref carryLength, ref conversionBuffer, out var frames);
-            if (bufferPool.Count < 32)
-                bufferPool.Push(item.Pcm);
-
-            for (var f = 0; f < frames; f++)
+            try
             {
-                if (!Feed(pcm.Slice(f * FrameBytes, FrameBytes)))
-                {
-                    Console.WriteLine("[mft] encoder stopped accepting input; abandoning the rest of the queue");
-                    running = false;
-                    break;
-                }
-
-                DrainOutput();
+                if (accepting && !EncodePacket(item.Pcm.AsSpan(0, item.Length), item.Seconds, item.AfterLoss))
+                    StopAccepting("it stopped accepting input");
             }
+            catch (SharpGenException ex)
+            {
+                // Unhandled on this thread it would take the whole recorder down, video included.
+                StopAccepting(ex.Message);
+            }
+            Recycle(item.Pcm);
         }
 
-        // Whatever is left is real audio that arrived before shutdown. It is encoded, not discarded:
-        // stopping early here would silently cut the tail of every recording.
-        while (queue.TryTake(out var item))
-        {
-            var pcm = ToInt16(item.Pcm.AsSpan(0, item.Length), carry, ref carryLength, ref conversionBuffer, out var frames);
-            if (bufferPool.Count < 32)
-                bufferPool.Push(item.Pcm);
-
-            for (var f = 0; f < frames && Feed(pcm.Slice(f * FrameBytes, FrameBytes)); f++)
-                DrainOutput();
-        }
+        if (!accepting)
+            return;
 
         // Drain the encoder's own look-ahead so its last frames are not stranded inside it.
         for (var i = 0; i < 8 && DrainOutput(); i++)
         {
         }
+    }
+
+    private void StopAccepting(string reason)
+    {
+        accepting = false;
+        UpdateService.LogDiagnostic($"Audio: the AAC encoder failed ({reason}); no sound is recorded until restart.");
+    }
+
+    /// <summary>Encodes one packet, preceded by the silence that belongs between it and the last one.</summary>
+    private bool EncodePacket(ReadOnlySpan<byte> packet, double seconds, bool afterLoss)
+    {
+        var blockAlign = sourceChannels * SourceBytesPerSample;
+        var placement = timeline.Place(seconds, packet.Length / blockAlign, afterLoss);
+
+        if (placement.SilenceFrames > 0)
+        {
+            silentSamples += placement.SilenceFrames;
+            Console.WriteLine($"[gap] {placement.SilenceFrames * 1000.0 / sourceRate:F0} ms of silence " +
+                              $"inserted before the packet at {seconds:F3}s");
+        }
+
+        for (var left = placement.SilenceFrames; left > 0;)
+        {
+            var frames = Math.Min(left, Silence.Length / blockAlign);
+            if (!EncodePcm(Silence.AsSpan(0, frames * blockAlign)))
+                return false;
+            left -= frames;
+        }
+
+        return EncodePcm(packet[(placement.SkipFrames * blockAlign)..]);
+    }
+
+    private bool EncodePcm(ReadOnlySpan<byte> source)
+    {
+        var pcm = ToInt16(source, carry, ref carryLength, ref conversionBuffer, out var frames);
+        for (var f = 0; f < frames; f++)
+        {
+            if (!Feed(pcm.Slice(f * FrameBytes, FrameBytes)))
+                return false;
+            DrainOutput();
+        }
+        return true;
     }
 
     /// <summary>
@@ -581,16 +638,20 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         sample.SampleDuration = frameDuration100ns;
         fedSamples += SamplesPerFrame;
 
-        try
+        while (true)
         {
-            transform.ProcessInput(0, sample, 0);
-            return true;
-        }
-        catch (SharpGenException ex) when (ex.HResult == NotAccepting)
-        {
-            // Input queue full: drain it and retry. The frame is NOT dropped, because losing it would
-            // put a permanent gap in the audio track.
-            return DrainOutput();
+            try
+            {
+                transform.ProcessInput(0, sample, 0);
+                return true;
+            }
+            catch (SharpGenException ex) when (ex.HResult == NotAccepting)
+            {
+                // Input queue full: drain it and offer the SAME frame again. Output times come from the
+                // frame ordinal, so a frame lost here would move everything after it.
+                if (!DrainOutput())
+                    return false;
+            }
         }
     }
 
@@ -622,7 +683,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
                 unsafe
                 {
                     var adtsSpan = new ReadOnlySpan<byte>((void*)src, length);
-                    target.Push(adtsSpan, NextFrameTime(), isKeyframe: true);
+                    target.Push(adtsSpan, timeline.FrameTime(frameOrdinal++), isKeyframe: true);
                 }
             }
         }
@@ -632,16 +693,6 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         }
 
         return true;
-    }
-
-    /// <summary>
-    /// Shared-clock time of the next AAC frame, from its ordinal. Never the time the bytes appeared,
-    /// which would carry the whole encoder and queue latency into every timestamp.
-    /// </summary>
-    private double NextFrameTime()
-    {
-        var k = frameOrdinal++;
-        return anchorSeconds + (k * (double)SamplesPerFrame / sourceRate);
     }
 
     /// <summary>
@@ -727,7 +778,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     {
         var expectedFrames = (double)fedSamples / SamplesPerFrame;
         Console.WriteLine($"[audioacct] buffers={buffersWritten} queued={queuedSamples} fed={fedSamples} " +
-                          $"dropped={droppedSamples} adtsFramesOut={frameOrdinal} " +
+                          $"silence={silentSamples} dropped={droppedSamples} adtsFramesOut={frameOrdinal} " +
                           $"fed/1024={expectedFrames:F2} " +
                           $"diff={frameOrdinal - expectedFrames:F2} " +
                           $"(one AAC frame is {SamplesPerFrame} samples)");
@@ -742,7 +793,6 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             return;
         disposed = true;
 
-        running = false;
         queue.CompleteAdding();
         worker?.Join(TimeSpan.FromSeconds(10));
 

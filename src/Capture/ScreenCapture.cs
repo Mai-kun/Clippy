@@ -1741,7 +1741,7 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             try
             {
-                return MfAudioEncoder.Start(audio, masterZeroSeconds);
+                return MfAudioEncoder.Start(audio.OutputFormat, masterZeroSeconds);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
             {
