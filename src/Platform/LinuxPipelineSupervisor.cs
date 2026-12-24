@@ -35,6 +35,9 @@ internal sealed class LinuxPipelineSupervisor(string name, Func<bool> build, Act
     // pipeline that dies the moment the machine wakes is retried politely, not hammered.
     private int attempts;
 
+    /// <summary>Restarts since the last data, the running one included. 0 during the first build.</summary>
+    public int Attempts => attempts;
+
     public bool Stopped => stop.IsSet;
 
     /// <summary>Data flows: whatever ended the previous pipeline, this one lives.</summary>

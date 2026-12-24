@@ -85,6 +85,14 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// <summary>What the running source delivers, as <see cref="LinuxVideoHistory"/> tells streams apart.</summary>
     private string format = "";
 
+    /// <summary>
+    /// The portal session behind this pipeline is dead, and rebuilding against it cannot help: after
+    /// PipeWire itself was restarted the descriptor leads nowhere. Raised once, on a pipeline
+    /// thread, so the handler must not wait for this pipeline to stop.
+    /// </summary>
+    public Action? SessionLost;
+    private bool sessionLostRaised;
+
     public LinuxVideoPipeline(Stopwatch stopwatch)
     {
         this.stopwatch = stopwatch;
@@ -248,6 +256,17 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     {
         var pipeWireFd = startFd;
         var config = startConfig;
+
+        // The third restart without a picture counts as well: the connection can be alive while the
+        // stream behind it is gone, which is how a restarted compositor looks from here.
+        if (!directCapture && !sessionLostRaised && supervisor.Attempts > 0 &&
+            (supervisor.Attempts >= 3 || RemoteIsGone(pipeWireFd)))
+        {
+            sessionLostRaised = true;
+            Console.WriteLine("Video: the portal's stream is gone for good; a new session is needed.");
+            SessionLost?.Invoke();
+            return false;
+        }
 
         // Path 0: native in-process capture + CUDA NVENC encoding via libclippy_linux.so.
         var nvencElement = DesiredNvencElement(config);
@@ -1032,6 +1051,25 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         if (flags >= 0 && (flags & 1) != 0)
             fcntl(fd, fSetfd, flags & ~1);
     }
+
+    /// <summary>True once PipeWire has closed its end of the portal's connection.</summary>
+    private static bool RemoteIsGone(int fd)
+    {
+        const short pollErr = 0x8, pollHup = 0x10, pollNval = 0x20;
+        var request = new PollFd { Fd = fd };
+        return poll(ref request, 1, 0) > 0 && (request.Returned & (pollErr | pollHup | pollNval)) != 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PollFd
+    {
+        public int Fd;
+        public short Events;
+        public short Returned;
+    }
+
+    [LibraryImport("libc", SetLastError = true)]
+    private static partial int poll(ref PollFd fds, nuint count, int timeoutMs);
 
     [LibraryImport("libc", SetLastError = true)]
     private static partial int fcntl(int fd, int command, int arguments = 0);
