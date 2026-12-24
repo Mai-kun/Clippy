@@ -121,8 +121,8 @@ internal sealed class LinuxPlatformBackend : IPlatformBackend
 }
 
 /// <summary>
-/// One recording run on Linux. Owns the hybrid buffer (the same 32 s RAM head and 190 s total
-/// replay depth as Windows), both pipelines, every clip trigger, and the export that turns ring
+/// One recording run on Linux. Owns the hybrid buffer (the same RAM head and disk tail
+/// as Windows), both pipelines, every clip trigger, and the export that turns ring
 /// contents into an MP4 -- the same algorithm, step for step, as ScreenCapture.ExportClip.
 /// </summary>
 internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
@@ -194,7 +194,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
 
         Console.WriteLine($"Recording [{config.VideoEncoder}] into a hybrid ring: " +
-            $"{LinuxVideoPipeline.RamHeadSeconds:F0}s RAM head + disk spool to {LinuxVideoPipeline.RingSeconds:F0}s total.");
+            $"{LinuxVideoPipeline.RamHeadSeconds:F0}s RAM head + disk spool to {DiskSpooler.ReplayHistorySeconds(config):F0}s total.");
         Console.WriteLine("Nothing is written until an export happens (--save-short saves " +
             $"{config.ShortClipSeconds:F0} s, --save-long saves {config.LongClipSeconds:F0} s).");
 
@@ -202,8 +202,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
         // Tier 2 first: the rings need their eviction sink at construction time, because the very
         // first trim can happen on the very first push. Identical wiring to ScreenCapture.
-        videoSpool = new DiskSpooler("video", LinuxVideoPipeline.RingSeconds - LinuxVideoPipeline.RamHeadSeconds);
-        audioSpool = new DiskSpooler("audio", LinuxVideoPipeline.RingSeconds - LinuxVideoPipeline.RamHeadSeconds);
+        Func<double> diskHistory = () => DiskSpooler.ReplayHistorySeconds(config) - LinuxVideoPipeline.RamHeadSeconds;
+        videoSpool = new DiskSpooler("video", diskHistory);
+        audioSpool = new DiskSpooler("audio", diskHistory);
         videoRing = new RingBuffer(LinuxVideoPipeline.RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
         audioRing = new RingBuffer(LinuxVideoPipeline.RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
         videoHistory = new LinuxVideoHistory(videoRing, videoSpool);
@@ -215,6 +216,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // announces. Unset (and its window torn down) in Dispose.
             presenter = new LinuxNotificationPresenter(() => config);
             NotificationCenter.SetPresenter(presenter);
+            if (config.Problem is { } problem)
+                NotificationCenter.Info("Clippy settings", problem);
 
             // The tray FIRST: the icon is the one promise the process must always keep, portal or
             // no portal. Exports against a not-yet-started video pipeline answer "nothing to
@@ -585,6 +588,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             exporting = true;
         }
 
+        // An update that is about to replace this process waits for the slot and then keeps it.
+        UpdateService.ExportSlot.Wait();
         try
         {
             var path = ExportClip(seconds);
@@ -594,13 +599,22 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         {
             Console.WriteLine($"Export failed: {ex.GetType().Name}: {ex.Message}");
             ReleaseExportMemory();
+            NotificationCenter.ClipNotSaved(ex.Message);
             return $"ERR export failed: {ex.Message.ReplaceLineEndings(" ")}";
         }
         finally
         {
+            UpdateService.ExportSlot.Release();
             lock (exportGate)
                 exporting = false;
         }
+    }
+
+    /// <summary>A refusal the player gets to see: a hotkey that does nothing looks like a saved clip.</summary>
+    private static string? NotSaved(string reason)
+    {
+        NotificationCenter.ClipNotSaved(reason);
+        return null;
     }
 
     /// <summary>
@@ -613,7 +627,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (video is not { Sps: not null, Pps: not null } || videoRing is null || videoHistory is null)
         {
             Console.WriteLine("Export: nothing to export yet (recorder not started or no SPS/PPS seen).");
-            return null;
+            return NotSaved("Recording has not started yet");
         }
 
         // Snapshot the clock first, then both slices. Slice copies, so the packets stay valid even
@@ -631,7 +645,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                 Console.WriteLine($"Export: capture pipeline FROZEN -- the newest frame is " +
                     $"{staleFor:F1}s old (limit {MaxCaptureStalenessSeconds:F0}s). " +
                     "Refusing to export stale frames; the encoder or the capture source has stopped.");
-                return null;
+                return NotSaved("The screen capture has stopped");
             }
         }
 
@@ -641,17 +655,14 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         // A 3-minute clip is a few hundred MB, and a half-written mp4 is worse than no clip.
         try
         {
-            var root = Path.GetPathRoot(Path.GetFullPath(outputDirectory));
-            if (root is not null)
+            // Asked about the folder itself: the root says nothing about a home or a media mount.
+            var free = new DriveInfo(Path.GetFullPath(outputDirectory)).AvailableFreeSpace;
+            if (free < MinFreeSpaceBytes)
             {
-                var free = new DriveInfo(root).AvailableFreeSpace;
-                if (free < MinFreeSpaceBytes)
-                {
-                    Console.WriteLine($"Export: not enough free space on {root} -- " +
-                        $"{free / 1048576:F0} MB available, " +
-                        $"{MinFreeSpaceBytes / 1048576:F0} MB required. Clip not written.");
-                    return null;
-                }
+                Console.WriteLine($"Export: not enough free space for {outputDirectory} -- " +
+                    $"{free / 1048576:F0} MB available, " +
+                    $"{MinFreeSpaceBytes / 1048576:F0} MB required. Clip not written.");
+                return NotSaved($"Only {free / 1048576:F0} MB free for the clips folder");
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
@@ -671,7 +682,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             if (video is not { Sps: { } currentSps, Pps: { } currentPps } current)
             {
                 Console.WriteLine("Export: the capture is being restarted, nothing to export yet.");
-                return null;
+                return NotSaved("The screen capture is restarting");
             }
             (pipeline, sps, pps, vps) = (current, currentSps, currentPps, current.Vps);
             videoPackets = DiskSpooler.SliceHybrid(videoRing!, videoSpool, from, to);
@@ -686,7 +697,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         {
             Console.WriteLine("Export: video slice is empty, nothing to write.");
             ReleaseExportMemory();
-            return null;
+            return NotSaved("Nothing has been recorded yet");
         }
 
         var audioMissing = audioPackets.Count == 0;
@@ -706,7 +717,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         {
             Console.WriteLine("Export: no keyframe in the requested window, refusing to write.");
             ReleaseExportMemory();
-            return null;
+            return NotSaved("Nothing has been recorded yet");
         }
 
         var writer = new Mp4Writer();

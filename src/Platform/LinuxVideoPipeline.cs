@@ -27,7 +27,6 @@ namespace Clippy;
 internal sealed partial class LinuxVideoPipeline : IDisposable
 {
     public const double RamHeadSeconds = 32;
-    public const double RingSeconds = 190;
 
     public RingBuffer Ring { get; } = new(RamHeadSeconds, isVideo: true);
 
