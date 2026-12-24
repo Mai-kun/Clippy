@@ -40,7 +40,7 @@ typedef struct NvencContext
 // Defined further down, called from Nvenc_Open's failure paths, so the three entry points are
 // declared up front rather than letting C infer them.
 __declspec(dllexport) int  Nvenc_Open(void* device, int w, int h, int fps, int bitrate, int hevc, NvencContext** out);
-__declspec(dllexport) int  Nvenc_EncodeTexture(NvencContext* c, void* texture, int64_t ts, uint8_t* out, int maxOut, int* isKey);
+__declspec(dllexport) int  Nvenc_EncodeTexture(NvencContext* c, void* texture, int64_t ts, uint8_t* out, int maxOut, int* isKey, int forceIdr);
 __declspec(dllexport) void Nvenc_Close(NvencContext* c);
 __declspec(dllexport) int  Nvenc_GetSequenceParams(NvencContext* c, uint8_t* out, int maxOut, int* outLen);
 __declspec(dllexport) const char* Nvenc_LastError(void);
@@ -420,7 +420,7 @@ static int EnsureRegistered(NvencContext* c, void* pD3DTexture)
 }
 
 int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t timestamp100ns,
-                        uint8_t* pOut, int maxOutSize, int* pIsKeyframe)
+                        uint8_t* pOut, int maxOutSize, int* pIsKeyframe, int forceIdr)
 {
     if (!c || !pD3DTexture || !pOut || maxOutSize <= 0) { SetError("null argument"); return -1; }
     if (pIsKeyframe) *pIsKeyframe = 0;
@@ -428,7 +428,7 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t timestamp100
     int rc = EnsureRegistered(c, pD3DTexture);
     if (rc != 0) return rc;
 
-    const int isIdr = (c->frameIndex == 0);
+    int isIdr = 0;
     void* out = c->bitstream[c->frameIndex % c->bitstreamCount];
 
     NV_ENC_MAP_INPUT_RESOURCE map;
@@ -450,6 +450,9 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t timestamp100
     // is answered with NV_ENC_ERR_UNSUPPORTED_PARAM.
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;   // 1 = progressive
     pic.completionEvent = NULL;                     // synchronous mode
+    // The caller asks for this once enough CAPTURE time has gone by since the last IDR. idrPeriod
+    // counts pictures, and on a still screen sixty pictures can take minutes to arrive.
+    if (forceIdr) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
 
     st = c->api.nvEncEncodePicture(c->encoder, &pic);
     if (st != NV_ENC_SUCCESS)
@@ -480,6 +483,8 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t timestamp100
             {
                 memcpy(pOut, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
                 copied = (int)lock.bitstreamSizeInBytes;
+                // Read back rather than assumed: with enablePTD the driver places IDRs of its own.
+                isIdr = (lock.pictureType == NV_ENC_PIC_TYPE_IDR);
             }
             else if (lock.bitstreamSizeInBytes > 0)
             {

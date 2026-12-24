@@ -473,7 +473,7 @@ internal sealed partial class ScreenCapture : IDisposable
     private IVideoEncoder? encoder;
     /// <summary>True once the audio side has been wired on the first frame.</summary>
     private bool audioInitialised;
-    /// <summary>True once the first frame has reached the encoder (after any calibration).</summary>
+    /// <summary>True once the first frame has reached the encoder.</summary>
     private bool firstFrameEncoded;
 
     // Phase 4: the encoders feed these in-memory rings instead of writing files, and a clip is
@@ -614,51 +614,32 @@ internal sealed partial class ScreenCapture : IDisposable
     private int frameCount;
     private bool disposed;
 
-    // ---- Frame limiter: at most ~60 fps reach the encoder ----
+    // ---- Frame limiter: at most MaxFps frames per second reach the encoder ----
     // Passthrough used to compress every delivered frame, so on a high-refresh display the NVENC
     // chip worked at the display's rate even though replay clips never need more than 60. A frame
     // arriving closer than MinFrameIntervalMs to the last ADMITTED one is dropped in
-    // OnFrameArrivedCore before any GPU copy -- and before the capture-rate calibration, which
-    // must measure the admitted rate, or the encoder would be told the raw delivery rate and fed
-    // a fraction of it, silently mis-scaling the bitrate.
+    // OnFrameArrivedCore before any GPU copy.
     private TimeSpan? lastEncodedFrameTime;
-    private const double MinFrameIntervalMs = 16.0;
-
-    // ---- Capture rate calibration, for the direct NVENC path only ----
-    //
-    // NVENC is told a frame rate (init.frameRateNum) and splits the requested bitrate across it. If it
-    // is told 30 while Windows.Graphics.Capture actually delivers 48, it grants each of the 48 frames
-    // per second a 30fps-sized budget and the clip comes out at 48/30 = 1.6x the number the user asked
-    // for. Measured on 2026-10-01 with a 4 Mbit/s setting: 6.49 Mbit/s written, x1.62 over, and the
-    // same x1.60 at 10 Mbit/s. Passing the real rate fixed it exactly -- 4.00 Mbit/s, x0.999.
-    //
-    // The rate cannot come from the display mode. On the machine that was measured on, the monitor
-    // reports 144 Hz through EnumDisplaySettings while WGC delivers 48 -- asking the display would have
-    // overshot by 4.8x instead of 1.6x. Only frames that actually arrived are worth anything.
-    //
-    // Which is the problem this solves: frames arrive only after StartCapture, and the encoder is
-    // deliberately built before it (see Capture, for the Media Foundation ordering). So the encoder is
-    // opened from the first frame callback instead, and only for NVENC. Media Foundation and ffmpeg
-    // keep the old eager path, because there the ordering is not optional.
-    private int rateControlFps = 30;
-    private bool rateControlFpsMeasured;
-    private bool prefersDirectNvenc;
-    private int fpsCalibrationFrames;
-    private TimeSpan fpsCalibrationStart;
 
     /// <summary>
-    /// Frames of calibration before the NVENC session is opened.
+    /// The most frames per second the encoder is ever given, and the rate NVENC is told.
     /// </summary>
     /// <remarks>
-    /// Forty frames is about eight tenths of a second at 48 Hz and two thirds at 60 Hz. Enough for the
-    /// average to be stable, short enough that a user pressing F8 moments after launch still finds the
-    /// ring already full -- the ring holds RingSeconds anyway, so these frames would have been thrown
-    /// away regardless.
+    /// NVENC grants every picture bitrate / fps bits, whatever the clock says: it has no VFR rate
+    /// control. A declared rate below the delivered one therefore multiplies the bitrate by
+    /// delivered/declared, so the only safe number to declare is the ceiling the limiter enforces.
+    /// <para>
+    /// It used to be measured over the first frames after startup. Windows.Graphics.Capture delivers
+    /// a frame only when the screen changes, so a start at logon, on a still desktop, measured 1 fps
+    /// and kept it for the whole session: a 6 Mbit/s setting then wrote 300 Mbit/s in a 60 fps game.
+    /// </para>
+    /// Content slower than this comes out under the requested bitrate, with the same bits per frame.
     /// </remarks>
-    private const int FpsCalibrationFrames = 40;
+    private const int MaxFps = 60;
 
-    private const int MinRateControlFps = 1;
-    private const int MaxRateControlFps = 360;
+    // 4% under the nominal period (16.0 ms at 60 fps), so that jitter on a 60 Hz display does not
+    // push every other frame below the limit.
+    private const double MinFrameIntervalMs = 960.0 / MaxFps;
 
     private ScreenCapture(string outputDirectory, ClippyConfig? config = null)
     {
@@ -828,32 +809,19 @@ internal sealed partial class ScreenCapture : IDisposable
             videoRing = new RingBuffer(RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
             audioRing = new RingBuffer(RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
 
-            // "nvenc_direct" and "media_foundation" both mean "no ffmpeg process", but only the first
-            // can wait for the capture rate: NVENC is told a frame rate and divides the bitrate by it,
-            // and a wrong one inflates every clip by delivered/declared. It has no opinion about being
-            // created after StartCapture, so it is opened from the first frame callback instead. The
-            // Media Foundation and ffmpeg paths keep the eager order above, which is not optional there.
-            var wanted = videoEncoder ?? config.VideoEncoder;
-            prefersDirectNvenc = string.Equals(wanted, "nvenc_direct", StringComparison.OrdinalIgnoreCase) ||
-                                 string.Equals(wanted, "media_foundation", StringComparison.OrdinalIgnoreCase);
-
-            if (!prefersDirectNvenc)
-            {
-                encoder = StartVideoEncoder(
-                    withAudio ? Path.ChangeExtension(videoPath, ".video.h264") : videoPath,
-                    videoWidth,
-                    videoHeight,
-                    wanted,
-                    stopwatch,
-                    fpsMode,
-                    logsDirectory);
-                encoder.StartDrain(videoRing);
-            }
+            encoder = StartVideoEncoder(
+                withAudio ? Path.ChangeExtension(videoPath, ".video.h264") : videoPath,
+                videoWidth,
+                videoHeight,
+                videoEncoder ?? config.VideoEncoder,
+                stopwatch,
+                fpsMode,
+                logsDirectory);
+            encoder.StartDrain(videoRing);
 
             Console.WriteLine($"Encoding {videoWidth}x{videoHeight} into ring, " +
                 (withAudio ? "with audio" : "no audio") + $" (RAM {RamHeadSeconds:F0}s, disk to {RingSeconds:F0}s), " +
-                $"codec {(config.UseHevc ? "HEVC" : "H.264")}, " +
-                (prefersDirectNvenc ? "after the capture rate is measured" : "before StartCapture"));
+                $"codec {(config.UseHevc ? "HEVC" : "H.264")}");
         }
 
             session.StartCapture();
@@ -1117,7 +1085,7 @@ internal sealed partial class ScreenCapture : IDisposable
             LogFrameTiming();
 
             // Frame limiter: nothing closer than MinFrameIntervalMs (16.0 ms ~ 60 fps) to the last
-            // admitted frame goes any further -- no GPU copy, no calibration tick, no encode. The
+            // admitted frame goes any further -- no GPU copy, no encode. The
             // `using var frame` above disposes the frame on this return, so the pool slot is
             // released exactly as it would be on any other early exit.
             if (videoPath is not null)
@@ -1138,20 +1106,13 @@ internal sealed partial class ScreenCapture : IDisposable
                 return;
             }
 
-            // The direct NVENC session waits here until the real delivery rate is known, because a
-            // wrong rate silently multiplies the bitrate by delivered/declared. Frames that arrive
-            // during the calibration are dropped rather than stored: they are the newest frames in a
-            // 180-second ring, so nobody can miss them. See the fields above for the measurements.
-            if (videoPath is not null && encoder is null && !OpenDeferredNvencEncoder(stopwatch.Elapsed))
-                return;
-
             if (videoPath is not null)
             {
                 // The video origin on the shared Stopwatch, taken before anything else in this frame.
                 // AudioCapture needs it at construction to prepend the right amount of silence, and the
                 // GPU copy below costs milliseconds that would otherwise land in the measured gap.
-                // NOT currentFrame == 1: the direct NVENC calibration drops the first ~40 frames, so
-                // frame 1 never gets here and audio.Start() below was never called -- silent clips.
+                // A flag, NOT currentFrame == 1: any early return above that drops frame 1 would keep
+                // audio.Start() below from ever being called -- silent clips.
                 var isFirstFrame = !firstFrameEncoded;
                 firstFrameEncoded = true;
                 if (isFirstFrame)
@@ -1259,10 +1220,8 @@ internal sealed partial class ScreenCapture : IDisposable
                     {
                         audio.Start();
                         Console.WriteLine("Both encoders are reading; recording.");
-                        // Fix check: before the fix this never ran when calibration dropped frame 1.
                         UpdateService.LogDiagnostic(
-                            $"Audio: WASAPI started on the first encoded frame (capture frame #{currentFrame}, " +
-                            $"{currentFrame - 1} calibration frames skipped).");
+                            $"Audio: WASAPI started on the first encoded frame (capture frame #{currentFrame}).");
                     }
                 }
 
@@ -1447,75 +1406,6 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     /// <summary>
-    /// The frame rate handed to the encoder for rate control and keyframe interval.
-    /// </summary>
-    /// <remarks>
-    /// It does not set the output frame rate and must not be read as if it did. Windows.Graphics.Capture
-    /// delivers frames at the display's refresh rate, and the ffmpeg path is run in passthrough mode
-    /// for the same reason: the timeline comes from the per-frame capture timestamps queued in this
-    /// class, which is what makes the recorded clip variable-frame-rate and A/V aligned. This number
-    /// only tells the encoder how to spread the bitrate and how often to emit a keyframe, so being out
-    /// of step with the display costs a denser GOP, not a wrong duration.
-    /// </remarks>
-    private const int RateControlFps = 48;
-
-    /// <summary>
-    /// Opens the NVENC session once the capture rate is known, or reports that the frame is still calibration.
-    /// </summary>
-    /// <remarks>
-    /// Returns false while frames are still being counted, which tells the caller to drop the frame.
-    /// Returns true once the encoder exists, and also when there is nothing pending -- the caller may be
-    /// on the eager Media Foundation or ffmpeg path, or there may be no video -- so neither is disturbed.
-    /// </remarks>
-    private bool OpenDeferredNvencEncoder(TimeSpan now)
-    {
-        // Not ours to open: the encoder already exists, or the eager path owns this one.
-        if (rateControlFpsMeasured || !prefersDirectNvenc)
-            return true;
-
-        if (fpsCalibrationFrames == 1)
-            fpsCalibrationStart = now;
-        fpsCalibrationFrames++;
-
-        // Measured over the SECOND window only. Windows.Graphics.Capture delivers its first frames in
-        // a burst while the pool fills, and that burst drags the average: measured across both windows
-        // it read 49 fps against a steady 48 and wrote 19% under the requested bitrate. Discarding the
-        // first window costs about a second of startup and removes the burst.
-        if (fpsCalibrationFrames == FpsCalibrationFrames)
-        {
-            fpsCalibrationStart = now;
-            return false;
-        }
-
-        if (fpsCalibrationFrames < 2 * FpsCalibrationFrames)
-            return false;
-
-        var seconds = (now - fpsCalibrationStart).TotalSeconds;
-        if (seconds <= 0)
-            return false;
-
-        // Only the frames inside this window. fpsCalibrationFrames is cumulative, so dividing it by
-        // the window's own elapsed time would count the discarded window twice and report twice the
-        // rate -- which is exactly what 98 fps against a steady 48 looked like.
-        var windowFrames = fpsCalibrationFrames - FpsCalibrationFrames;
-
-        rateControlFps = Math.Clamp((int)Math.Round(windowFrames / seconds), MinRateControlFps, MaxRateControlFps);
-        rateControlFpsMeasured = true;
-        Console.WriteLine($"Capture rate measured at {rateControlFps} fps over {FpsCalibrationFrames} frames; " +
-                          $"opening NVENC for {config.VideoBitrateMbps} Mbit/s at that rate.");
-
-        // The same call Capture makes, minus the Media Foundation ordering that forced it there.
-        var target = (withAudio ? Path.ChangeExtension(videoPath, ".video.h264") : videoPath) ?? videoPath;
-        if (target is null)
-            return false;
-        encoder = StartVideoEncoder(target, videoWidth, videoHeight, videoEncoder ?? config.VideoEncoder,
-                                    stopwatch, fpsMode, logsDirectory);
-        if (encoder is not null)
-            encoder.StartDrain(videoRing!);
-        return true;
-    }
-
-    /// <summary>
     /// Opens the direct NVENC session on the capture's own D3D11 device, or returns null.
     /// </summary>
     /// <remarks>
@@ -1526,7 +1416,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </remarks>
     private IVideoEncoder? TryCreateNvencDirect(int width, int height) =>
         NvencDirectVideoEncoder.TryCreate(
-            d3d11Device, width, height, rateControlFps, config.VideoBitrateMbps * 1_000_000, config.UseHevc);
+            d3d11Device, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, config.UseHevc);
 
     /// <summary>Stages a GPU texture into system RAM as tightly packed BGRA rows.</summary>
     private byte[] CopyTextureToCpu(ID3D11Texture2D texture, out int width, out int height)
