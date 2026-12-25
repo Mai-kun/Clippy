@@ -1,4 +1,4 @@
-using System.Buffers;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
@@ -45,50 +45,89 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     }
 
     /// <summary>
-    /// Rate-control arguments for the chosen encoder.
-    ///
-    /// The two families need genuinely different options. NVENC wants a preset name and a VBR
-    /// triple; libx264 wants its own preset and CRF, and passing NVENC's "-preset p1" to it is a hard
-    /// error. Keeping them apart here is what makes the software fallback possible at all.
+    /// Everything between the input and the output: what happens to a picture on its way into the
+    /// encoder, and the encoder's own options. Shared with <see cref="EncoderOpens"/>, whose answer is
+    /// worth nothing unless it asks about exactly what the recording is going to use.
+    /// </summary>
+    private static IEnumerable<string> EncodingArguments(string encoder, int bitrateMbps) =>
+    [
+        // One picture out for every picture in: the capture times wait in a queue and are matched to
+        // the encoded pictures in order. vfr resamples onto the frame rate the input claims and drops
+        // what does not fit.
+        "-an", "-fps_mode", "passthrough",
+
+        // ffmpeg converts RGB with the BT.601 matrix unless told otherwise, and says nothing about it in
+        // the stream. Players assume BT.709 for HD, so saturated colours came out wrong. setparams puts
+        // the label there: scale only fills in the matrix and the range.
+        // The crop makes the size even, which 4:2:0 needs: a desktop can be 1367 pixels wide.
+        "-vf",
+        "crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p," +
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+
+        .. CodecArguments(encoder, bitrateMbps),
+
+        // -g is a FRAME count, and WGC delivers a variable frame rate (measured 11-55 fps), so a
+        // keyframe every N frames would land at an unpredictable interval in seconds. Clips are cut in
+        // real time, so the I-frame interval is forced in seconds.
+        "-force_key_frames", "expr:gte(t,n_forced*1)",
+    ];
+
+    /// <summary>
+    /// The options of one encoder family. Each has its own names for the same things, and a name from
+    /// another family is a hard error that ffmpeg reports only once the first picture has arrived.
     /// </summary>
     private static IEnumerable<string> CodecArguments(string encoder, int bitrateMbps)
     {
-        var isSoftware = encoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase);
-
-        if (isSoftware)
+        if (IsSoftware(encoder))
         {
-            return new[]
-            {
-                "-c:v", encoder,
-                // ultrafast, not a quality setting for its own sake: this is a real-time recorder and
-                // a slow preset drops frames on the pipe. crf 20 is visually clean for gameplay.
-                // No bitrate here on purpose: a CRF target IS the quality setting, and adding -b:v
-                // on top of it would only fight it.
-                // No B-frames: pictures are timed in the order they leave the encoder, and libx265 uses
-                // them even at ultrafast.
-                "-preset", "ultrafast", "-crf", "20", "-bf", "0",
-            };
+            // ultrafast, not a quality setting for its own sake: this is a real-time recorder and a slow
+            // preset drops frames on the pipe. crf 20 is visually clean for gameplay. No bitrate here on
+            // purpose: a CRF target IS the quality setting, and adding -b:v would only fight it.
+            // No B-frames: pictures are timed in the order they leave the encoder, and libx265 uses them
+            // even at ultrafast.
+            return ["-c:v", encoder, "-preset", "ultrafast", "-crf", "20", "-bf", "0"];
         }
+
+        // Without a forced IDR the hardware encoders ignore -force_key_frames or answer it with an
+        // I-frame that later pictures may refer past, and a clip can start on neither.
+        string[] options =
+            encoder.Contains("amf", StringComparison.OrdinalIgnoreCase) ? ["-quality", "speed", "-forced_idr", "1", "-bf", "0"]
+            : encoder.Contains("qsv", StringComparison.OrdinalIgnoreCase) ? ["-preset", "veryfast", "-forced_idr", "1", "-bf", "0"]
+            : ["-preset", "p1", "-forced-idr", "1"];
 
         // maxrate and bufsize scale with the target so the VBR window keeps the same 1.5x/2x ratio it
         // had at the old fixed 8M/12M/16M, instead of staying at constants that mean something quite
         // different at 2 Mbps than at 50.
-        return new[]
+        return
+        [
+            "-c:v", encoder, .. options,
+            "-b:v", $"{bitrateMbps}M", "-maxrate", $"{bitrateMbps * 1.5:F0}M", "-bufsize", $"{bitrateMbps * 2}M",
+        ];
+    }
+
+    private static bool IsSoftware(string encoder) =>
+        encoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A bare Win32Exception names neither ffmpeg nor what to do about it.</summary>
+    private static Process Launch(ProcessStartInfo startInfo)
+    {
+        try
         {
-            "-c:v", encoder, "-preset", "p1", "-b:v", $"{bitrateMbps}M",
-            "-maxrate", $"{bitrateMbps * 1.5:F0}M", "-bufsize", $"{bitrateMbps * 2}M",
-            // REQUIRED for the hardware encoders and unknown to libx264, so it lives here rather
-            // than in the shared argument list. Without it h264_nvenc silently ignores
-            // -force_key_frames and produces 2 I-frames where 15 are asked for.
-            "-forced-idr", "1",
-        };
+            return Process.Start(startInfo) ?? throw new InvalidOperationException("ffmpeg did not start.");
+        }
+        catch (Win32Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"ffmpeg could not be started ({ex.Message}). Put ffmpeg.exe next to Clippy.exe or on PATH.", ex);
+        }
     }
 
     /// <param name="clipPath">Only names the logs; the encoded stream leaves through stdout.</param>
-    public static FfmpegVideoEncoder Start(
+    private static FfmpegVideoEncoder Start(
         string clipPath,
         int width,
         int height,
+        int fps,
         string encoder,
         int bitrateMbps,
         Stopwatch stopwatch,
@@ -120,34 +159,20 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             // Confirmed over three 40-60 s runs: 0 dropped frames, PTS drift -0.71 us/frame, and a
             // constant ~9 ms pipeline delay (GPU copy + 8 MB write) against the capture instant.
             // That offset is constant, so it shifts the whole timeline without accumulating.
-            // It is a demuxer option, so it must precede the -i it applies to.
+            // They are demuxer options, so they must precede the -i they apply to.
             // Per-frame wallclock PTS, unchanged from parts A-C: confirmed 0 dropped frames, no PTS
             // drift (-0.71 us/frame) and a constant ~9 ms pipeline delay. Phase 4.2 briefly removed it
             // to test whether absolute timestamps broke -force_key_frames; it did not, so it stays.
             "-use_wallclock_as_timestamps", "1",
+            // The rate control plans its bits per picture from this. Raw video claims 25 when nobody
+            // says otherwise, and a recording at 60 then runs at twice the bitrate that was asked for.
+            "-framerate", $"{fps}",
             "-thread_queue_size", "1024",
             "-i", "-",
-            // One picture out for every picture in: the capture times wait in a queue and are matched to
-            // the encoded pictures in order. vfr resamples onto the 1/25 grid implied by the rawvideo
-            // 25 tbr default and drops what does not fit: measured 658 captured -> 346 encoded.
-            "-an", "-fps_mode", "passthrough",
         }
-        .Concat(CodecArguments(encoder, bitrateMbps))
+        .Concat(EncodingArguments(encoder, bitrateMbps))
         .Concat(new[]
         {
-            // -g is a FRAME count, and WGC delivers a variable frame rate (measured 11-55 fps), so a
-            // keyframe every N frames would land at an unpredictable interval in seconds. Phase 4.2
-            // needs clip cutting accurate in real time, so the I-frame interval is forced in seconds.
-            //
-            // -forced-idr is REQUIRED with h264_nvenc: without it this ffmpeg build silently ignores
-            // -force_key_frames. Measured on a clean CFR source, 15 s at 25 fps:
-            //   h264_nvenc + -force_key_frames            ->  2 I-frames  (broken)
-            //   h264_nvenc + -force_key_frames -forced-idr 1 -> 15 I-frames  (correct)
-            //   libx264    + -force_key_frames            -> 15 I-frames  (correct, so it is NVENC-specific)
-            //
-            // -forced-idr is unknown to libx264, so it is only passed to the hardware encoders.
-            "-force_key_frames", "expr:gte(t,n_forced*1)",
-            "-pix_fmt", "yuv420p",
             // Raw Annex B elementary stream, not an MP4 container. Phase 4: an elementary stream has
             // no container timestamps at all, which is exactly the problem mp4 caused in B/C (it
             // rebased start_time to 0 while m4a kept epoch, destroying the A/V relationship).
@@ -160,8 +185,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             startInfo.ArgumentList.Add(argument);
         }
 
-        var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to start ffmpeg. Is it installed and on PATH?");
+        var process = Launch(startInfo);
 
         // ffmpeg's debug log is the evidence for where frames go; it goes to the log directory under
         // the name this run was given, and Dispose reads it back to say why ffmpeg stopped.
@@ -185,21 +209,20 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     }
 
     /// <summary>
-    /// Starts ffmpeg, falling back to a software encoder if the requested one is rejected.
+    /// Starts ffmpeg, falling back to a software encoder if the requested one cannot be used here.
     ///
-    /// h264_nvenc needs an NVIDIA GPU. It used to be that ffmpeg rejected it at initialisation, so a
-    /// 700 ms "is it still alive" probe was a reliable signal. Measured on an Intel-only laptop, that
-    /// is not true: ffmpeg accepted the arguments, stayed alive through the probe, and only failed
-    /// when the first frame reached the encoder -- mid-recording, with the process dying on an
-    /// unhandled exception. So the question is asked twice before any frame is captured: no NVIDIA
-    /// driver at all means the answer in microseconds, and a driver that cannot actually open the
-    /// encoder means one throwaway ffmpeg frame. Either way the recorder lands on libx264 instead of
-    /// vanishing, which is the difference between "records at 30 fps in software" and "crashes".
+    /// That has to be known before the recording starts. ffmpeg opens its encoder only when the first
+    /// picture arrives, so it accepts any arguments, stays alive, and then dies in the middle of the
+    /// recording. So the question is asked twice before any picture is captured: no NVIDIA driver at all
+    /// means the answer in microseconds, and one throwaway picture through the real arguments says the
+    /// rest. Either way the recorder lands on libx264 instead of vanishing, which is the difference
+    /// between "records at 30 fps in software" and "crashes".
     /// </summary>
     public static FfmpegVideoEncoder StartWithFallback(
         string clipPath,
         int width,
         int height,
+        int fps,
         string encoder,
         int bitrateMbps,
         Stopwatch stopwatch,
@@ -207,57 +230,25 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     {
         const string software = "libx264";
 
-        // Already a software encoder: there is nothing to fall back to.
-        if (encoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase))
-            return Start(clipPath, width, height, encoder, bitrateMbps, stopwatch, logDirectory);
-
-        // Ask the driver, not ffmpeg, for the cheap half of the question. ffmpeg needs ~9 seconds to
-        // admit there is no NVIDIA driver at all (it retries every CUDA DLL), which is too long to
-        // spend on the frame thread; LoadLibrary answers the same thing in microseconds.
-        if (encoder.Contains("nvenc", StringComparison.OrdinalIgnoreCase) && !NvidiaDriverPresent())
+        if (!IsSoftware(encoder))
         {
-            Console.WriteLine($"Video: {encoder} needs an NVIDIA driver, which this machine does not have. " +
-                              $"Falling back to {software} -- recording works, just on the CPU.");
-            return Start(clipPath, width, height, software, bitrateMbps, stopwatch, logDirectory);
+            // Ask the driver, not ffmpeg, for the cheap half of the question. ffmpeg needs ~9 seconds to
+            // admit there is no NVIDIA driver at all (it retries every CUDA DLL), which is too long to
+            // spend on the frame thread; LoadLibrary answers the same thing in microseconds.
+            var problem = encoder.Contains("nvenc", StringComparison.OrdinalIgnoreCase) && !NvidiaDriverPresent()
+                ? "it needs an NVIDIA driver, which this machine does not have"
+                : EncoderOpens(encoder, width, height, fps, bitrateMbps);
+            if (problem is not null)
+            {
+                var report = $"Video: {encoder} cannot encode {width}x{height} here ({problem}). " +
+                             $"Falling back to {software} -- recording works, just on the CPU.";
+                Console.WriteLine(report);
+                UpdateService.LogDiagnostic(report);
+                encoder = software;
+            }
         }
 
-        // Driver present is not the same as NVENC usable: an old chip, a disabled discrete GPU or a
-        // driver that refuses the session all fail here. The liveness probe below cannot see those,
-        // because ffmpeg only opens the encoder when the first frame arrives -- measured: the process
-        // stayed alive through the whole probe and then died on frame one, taking the recording with
-        // it. Now that the no-driver case is out of the way, asking ffmpeg is fast in both directions.
-        if (!encoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase) && !EncoderOpens(encoder))
-        {
-            Console.WriteLine($"Video: falling back to {software} -- recording works, just on the CPU.");
-            return Start(clipPath, width, height, software, bitrateMbps, stopwatch, logDirectory);
-        }
-
-        var attempt = Start(clipPath, width, height, encoder, bitrateMbps, stopwatch, logDirectory);
-        if (attempt.Probe(TimeSpan.FromMilliseconds(700)))
-        {
-            Console.WriteLine($"Video: encoder {encoder} started.");
-            return attempt;
-        }
-
-        Console.WriteLine($"Video: encoder {encoder} is not available on this machine " +
-            $"(ffmpeg exited immediately). Falling back to {software}.");
-        attempt.Dispose();
-
-        return Start(clipPath, width, height, software, bitrateMbps, stopwatch, logDirectory);
-    }
-
-    /// <summary>
-    /// True if ffmpeg is still alive after the window, i.e. it accepted its arguments and is waiting
-    /// for the first frame.
-    /// </summary>
-    private bool Probe(TimeSpan window)
-    {
-        Thread.Sleep(window);
-        if (!process.HasExited)
-            return true;
-
-        Console.WriteLine($"Video: ffmpeg exited with code {process.ExitCode} while probing the encoder.");
-        return false;
+        return Start(clipPath, width, height, fps, encoder, bitrateMbps, stopwatch, logDirectory);
     }
 
     /// <summary>
@@ -305,12 +296,13 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     }
 
     /// <summary>
-    /// True if ffmpeg can actually open this encoder here, asked with one throwaway frame.
-    ///
-    /// This is the check the liveness probe cannot make. Only worth its cost once the NVIDIA driver
-    /// question is answered, because "no driver" is the answer ffmpeg takes ~9 seconds to reach.
+    /// Encodes one throwaway picture of the real size with the real arguments. Null when that works,
+    /// otherwise what ffmpeg said. The size matters as much as the options: H.264 on NVENC ends at 4096
+    /// pixels, and an encoder that opens for a small picture says nothing about a wide desktop.
+    /// Only worth its cost once the NVIDIA driver question is answered, because "no driver" is the answer
+    /// ffmpeg takes ~9 seconds to reach.
     /// </summary>
-    private static bool EncoderOpens(string encoder)
+    private static string? EncoderOpens(string encoder, int width, int height, int fps, int bitrateMbps)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -323,20 +315,17 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
 
         foreach (var argument in new[]
         {
-            "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "lavfi", "-i", "nullsrc=s=256x144:d=0.1",
-            "-frames:v", "1", "-c:v", encoder, "-f", "null", "-",
-        })
+            "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "lavfi", "-i", $"color=black:s={width}x{height}:r={fps},format=bgra",
+            "-frames:v", "1",
+        }
+        .Concat(EncodingArguments(encoder, bitrateMbps))
+        .Concat(["-f", "null", "-"]))
         {
             startInfo.ArgumentList.Add(argument);
         }
 
-        using var probe = Process.Start(startInfo);
-        if (probe is null)
-        {
-            Console.WriteLine($"Video: {encoder} probe could not start ffmpeg ({FfmpegLocator.Executable}).");
-            return false;
-        }
+        using var probe = Launch(startInfo);
 
         // Reading starts before the wait: a probe that fills the pipe buffer would otherwise block
         // forever against a caller that is not reading yet.
@@ -349,20 +338,17 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             }
             catch (InvalidOperationException)
             {
-                // It exited between the timeout and the kill; the exit code below decides.
+                // It exited between the timeout and the kill, which is still far too late.
             }
 
-            Console.WriteLine($"Video: {encoder} did not answer the probe within 15 s.");
-            return false;
+            return "no answer within 15 s";
         }
 
         if (probe.ExitCode == 0)
-            return true;
+            return null;
 
         var reason = stderr.GetAwaiter().GetResult().Trim();
-        var firstLine = reason.Length == 0 ? "no reason given" : reason.Split('\n')[0].Trim();
-        Console.WriteLine($"Video: {encoder} cannot be opened on this machine ({firstLine}).");
-        return false;
+        return reason.Length == 0 ? "no reason given" : reason.Split('\n')[0].Trim();
     }
 
     private Thread? drain;

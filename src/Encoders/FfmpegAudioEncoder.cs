@@ -55,7 +55,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
     }
 
     /// <param name="clipPath">Only names the logs; the encoded stream leaves through stdout.</param>
-    public static FfmpegAudioEncoder Start(string clipPath, AudioCapture format, Stopwatch stopwatch, RingBuffer ring, double masterZeroSeconds, int queueLimit = 512, string? logDirectory = null)
+    public static FfmpegAudioEncoder Start(string clipPath, AudioCapture format, Stopwatch stopwatch, double masterZeroSeconds, int queueLimit = 512, string? logDirectory = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -126,7 +126,6 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         encoder.pumpRunning = true;
         encoder.pump = new Thread(encoder.Drain) { IsBackground = true, Name = "clippy-audio-encoder" };
         encoder.pump.Start();
-        encoder.StartDrain(ring);
         return encoder;
     }
 

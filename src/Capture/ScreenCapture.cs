@@ -1082,7 +1082,7 @@ internal sealed partial class ScreenCapture : IDisposable
                     {
                         audio = new AudioCapture(stopwatch, config.AudioDevice);
                         ArgumentNullException.ThrowIfNull(audioRing);
-                        audioEncoder = StartAudioEncoder(config, audio, videoPath, stopwatch, audioRing, masterZeroSeconds, logsDirectory);
+                        audioEncoder = StartAudioEncoder(config, audio, videoPath, stopwatch, masterZeroSeconds, logsDirectory);
                         audio.Sink = (buffer, qpc) => audioEncoder!.Write(buffer, qpc);
                         audioEncoder.WaitForReady(TimeSpan.FromSeconds(15));
                         audioEncoder.StartDrain(audioRing);
@@ -1469,7 +1469,7 @@ internal sealed partial class ScreenCapture : IDisposable
         }
 
         return FfmpegVideoEncoder.StartWithFallback(
-            clipPath, width, height, wanted, config.VideoBitrateMbps, clock, logs);
+            clipPath, width, height, MaxFps, wanted, config.VideoBitrateMbps, clock, logs);
     }
 
     /// <summary>
@@ -1576,7 +1576,6 @@ internal sealed partial class ScreenCapture : IDisposable
         AudioCapture audio,
         string clipPath,
         Stopwatch stopwatch,
-        RingBuffer ring,
         double masterZeroSeconds,
         string? logsDirectory)
     {
@@ -1601,7 +1600,7 @@ internal sealed partial class ScreenCapture : IDisposable
             }
         }
 
-        return FfmpegAudioEncoder.Start(clipPath, audio, stopwatch, ring, masterZeroSeconds, logDirectory: logsDirectory);
+        return FfmpegAudioEncoder.Start(clipPath, audio, stopwatch, masterZeroSeconds, logDirectory: logsDirectory);
     }
 }
 
