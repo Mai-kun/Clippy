@@ -30,6 +30,9 @@ internal sealed class DiskSpooler : IDisposable
     /// <summary>Nominal length of one on-disk segment, matching the RAM head's window.</summary>
     public const double SegmentSeconds = 45.0;
 
+    /// <summary>How much of the capture passes before a disk that failed is tried again.</summary>
+    private const double RetrySeconds = 30.0;
+
     /// <summary>Where the tail lives. Deliberately in %TEMP%: it is a cache, not user data.</summary>
     public static string RootDirectory => Path.Combine(Path.GetTempPath(), "Clippy", "spool");
 
@@ -209,9 +212,8 @@ internal sealed class DiskSpooler : IDisposable
     /// <summary>
     /// Drops the entire tail. Used when the video pipeline restarts after a resolution change:
     /// packets encoded at the old size cannot be muxed into a clip written with the new SPS/PPS,
-    /// exactly why the ring itself is cleared there. Packets enqueued up to
-    /// <paramref name="discardBeforeTimestamp"/> are discarded even if the writer thread has not
-    /// picked them up yet.
+    /// exactly why the ring itself is cleared there. Packets up to
+    /// <paramref name="discardBeforeTimestamp"/> are discarded even if they arrive only later.
     /// </summary>
     public void Reset(double discardBeforeTimestamp)
     {
@@ -321,14 +323,16 @@ internal sealed class DiskSpooler : IDisposable
             }
             catch (Exception ex)
             {
-                // Disk full or the temp folder vanished mid-write. Losing the tail is survivable;
-                // losing the recorder is not. Logged once, the packets keep being dropped after it.
+                // Mostly a full disk. A packet is missing now, and a clip across the hole would show
+                // one frozen picture for as long as it is. So the tail starts over: clips are shorter
+                // for a while, but whole, and a full disk gets its space back.
+                Reset(packet.CaptureClockSeconds + RetrySeconds);
                 if (!writeErrorLogged)
                 {
                     writeErrorLogged = true;
-                    Console.WriteLine(
+                    UpdateService.LogDiagnostic(
                         $"Spool [{streamName}]: disk write failed ({ex.GetType().Name}: {ex.Message}); " +
-                        "the disk tail is degraded until restart.");
+                        "clips reach back only as far as the memory does until the disk takes data again.");
                 }
             }
             finally
@@ -349,7 +353,7 @@ internal sealed class DiskSpooler : IDisposable
         {
             var t = packet.CaptureClockSeconds;
             if (t <= discardUpTo)
-                return; // queued before a Reset: belongs to a pipeline that no longer exists
+                return; // a pipeline that no longer exists, or a disk that just failed
 
             if (segments.Count == 0 || t - segments[^1].Start >= segmentSeconds)
                 segments.Add(new Segment(OpenFile(), t));

@@ -30,6 +30,7 @@ internal static class RingBufferSelfTest
         failures += Check("spool: a longer clip setting deepens the history of a running recorder", SpoolHistoryFollowsSettings);
         failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
         failures += Check("spool: the files are out of reach and go away by themselves", SpoolLeavesNothingBehind);
+        failures += Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
 
         Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
         return failures;
@@ -536,6 +537,64 @@ internal static class RingBufferSelfTest
         }
         finally
         {
+            TryDelete(dir);
+        }
+    }
+
+    /// <summary>
+    /// The disk is full for 20 s in the middle. Every clip before, during and after must run without a
+    /// hole up to the newest packet, and the history must grow again once there is space.
+    /// </summary>
+    private static string? SpoolSurvivesDiskFailure()
+    {
+        var dir = TestSpoolDirectory();
+        var logs = LogPaths.LogsDirectory;
+        LogPaths.LogsDirectory = Path.Combine(dir, "logs");
+        try
+        {
+            // The history limit is asked for in the middle of every write, which makes it the place to
+            // fail from.
+            var full = false;
+            using var spool = new DiskSpooler(
+                "failing", () => Volatile.Read(ref full) ? throw new IOException("disk full") : 190, dir, segmentSeconds: 10);
+            var ring = new RingBuffer(maxSeconds: 3, isVideo: true) { OnEvicted = spool.Evict };
+
+            for (var i = 0; i <= 120 * (int)Fps; i++)
+            {
+                var second = i / Fps;
+                if (second is 40 or 60)
+                {
+                    spool.Flush();
+                    Volatile.Write(ref full, second == 40);
+                }
+
+                var data = Rented(32);
+                data[0] = (byte)(i % 251);
+                ring.Push(data, 32, second, i % 30 == 0);
+                if (second is not (39 or 50 or 61 or 120))
+                    continue;
+
+                var clip = DiskSpooler.SliceHybrid(ring, spool, 0, 1000);
+                for (var k = 0; k < clip.Count; k++)
+                {
+                    var expected = i - (clip.Count - 1 - k);
+                    if (Math.Abs(clip[k].CaptureClockSeconds - (expected / Fps)) > 1e-9 || clip[k].Span[0] != (byte)(expected % 251))
+                        return $"the clip saved at {second} s is not whole: packet {k} of {clip.Count} is from {clip[k].CaptureClockSeconds:F3} s";
+                }
+
+                var length = clip[^1].CaptureClockSeconds - clip[0].CaptureClockSeconds;
+                var (least, most) = second switch { 39 => (39, 39), 120 => (45, 60), _ => (2, 3) };
+                if (length < least || length > most)
+                    return $"the clip saved at {second} s is {length:F1} s long, expected {least} to {most}";
+            }
+
+            ring.Clear();
+            var lines = File.ReadAllLines(Path.Combine(LogPaths.LogsDirectory, "update.log"));
+            return lines.Length == 1 ? null : $"{lines.Length} lines in the log for one full disk";
+        }
+        finally
+        {
+            LogPaths.LogsDirectory = logs;
             TryDelete(dir);
         }
     }
