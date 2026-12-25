@@ -281,8 +281,10 @@ public sealed class HotkeyService : IDisposable
     /// </summary>
     internal static int KeyOf(int vk, int scanCode, int flags)
     {
-        const int extended = 1;
-        if ((flags & extended) != 0)
+        // Text that a program types comes as VK_PACKET with the character in place of the scan code, and a
+        // capital L would be NumPad5.
+        const int extended = 1, packet = 0xE7;
+        if ((flags & extended) != 0 || vk == packet)
             return vk;
 
         return scanCode switch

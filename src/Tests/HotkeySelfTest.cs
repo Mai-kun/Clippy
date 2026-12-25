@@ -27,6 +27,7 @@ internal static class HotkeySelfTest
 
         Expect(HotkeyService.KeyOf(0x78, 0x43, 0), 0x78, "F9");
         Expect(HotkeyService.KeyOf(0x65, 0, injected), 0x65, "NumPad5 sent by a program, without a scan code");
+        Expect(HotkeyService.KeyOf(0xE7, 'L', injected), 0xE7, "a capital L typed by a program");
         Expect(HotkeyService.KeyOf(0x6B, 0x4E, 0), 0x6B, "plus on the keypad");
         Expect(HotkeyService.KeyOf(0x6D, 0x4A, 0), 0x6D, "minus on the keypad");
     }
