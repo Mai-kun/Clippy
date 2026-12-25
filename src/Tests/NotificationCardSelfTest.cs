@@ -20,6 +20,7 @@ internal static class NotificationCardSelfTest
         failures += Check("Fade: a new text in the middle of a fade ends up opaque", FadeInterrupted);
         failures += Check("Update card: says what is new, not how to install", UpdateSummary);
         failures += Check("Recorder cards: a recorder that saves nothing says so in Sound Only mode too", RecorderCards);
+        failures += Check("Sounds: a saved clip and a refused one have a whole one each", Sounds);
 #if WINDOWS
         failures += Check("Windows: the card lands in the corner of the monitor it was given", Placement);
         failures += Check("Windows: border, paddings and bar as drawn", Pixels);
@@ -54,6 +55,54 @@ internal static class NotificationCardSelfTest
     {
         if (Math.Abs(actual - expected) > tolerance)
             throw new InvalidOperationException($"{label}: got {actual}, expected {expected} +-{tolerance}");
+    }
+
+    /// <summary>
+    /// The sounds are compiled into the program, and a mistake there ends in a save that is answered by
+    /// silence.
+    /// </summary>
+    private static void Sounds()
+    {
+        var sounds = new List<byte[]>();
+        foreach (var name in new[] { "DefaultSound.wav", "NotSavedSound.wav" })
+        {
+            using var stream = typeof(NotificationCardSelfTest).Assembly.GetManifestResourceStream(name)
+                ?? throw new InvalidOperationException($"'{name}' is missing from this build (check Clippy.csproj)");
+            var wav = new byte[stream.Length];
+            stream.ReadExactly(wav);
+            if (wav.AsSpan(Samples(wav)).IndexOfAnyExcept((byte)0) < 0)
+                throw new InvalidOperationException($"there is no sound in '{name}'");
+            sounds.Add(wav);
+        }
+
+        Expect(sounds[0].AsSpan().SequenceEqual(sounds[1]), false, "one sound for both answers");
+    }
+
+    /// <summary>Where the samples of a wav are. Throws when it is cut short or is not plain 16-bit PCM.</summary>
+    internal static Range Samples(byte[] wav)
+    {
+        string Tag(int at) => System.Text.Encoding.ASCII.GetString(wav, at, 4);
+        Expect(Tag(0) + Tag(8), "RIFFWAVE", "kind of file");
+        Expect(BitConverter.ToInt32(wav, 4) + 8, wav.Length, "length the header promises");
+
+        var data = 0..0;
+        for (var at = 12; at + 8 <= wav.Length;)
+        {
+            var body = at + 8;
+            var length = BitConverter.ToInt32(wav, at + 4);
+            if (length < 0 || body + length > wav.Length)
+                throw new InvalidOperationException($"the '{Tag(at)}' part of the sound is cut short");
+            if (Tag(at) == "fmt ")
+            {
+                Expect(BitConverter.ToInt16(wav, body), (short)1, "format (1 is PCM)");
+                Expect(BitConverter.ToInt16(wav, body + 14), (short)16, "bits per sample");
+            }
+            if (Tag(at) == "data")
+                data = body..(body + length);
+            at = body + length + (length & 1);
+        }
+
+        return data;
     }
 
     /// <summary>A made-up font whose letters are all equally wide.</summary>

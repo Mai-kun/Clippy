@@ -67,8 +67,8 @@ internal static class NotificationCenter
     });
 
     /// <summary>
-    /// A hotkey that saved nothing. Shown even in Sound Only mode: there the missing sound is the only
-    /// other clue, and the player finds out hours later that the moment is gone.
+    /// A hotkey that saved nothing. Shown even in Sound Only mode: a sound cannot give the reason, and it
+    /// can be turned off. The player would find out hours later that the moment is gone.
     /// </summary>
     public static void ClipNotSaved(string reason) => Dispatch(new NotificationPayload
     {

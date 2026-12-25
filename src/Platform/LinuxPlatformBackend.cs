@@ -713,7 +713,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         {
             Console.WriteLine($"Export failed: {ex.GetType().Name}: {ex.Message}");
             ReleaseExportMemory();
-            NotificationCenter.ClipNotSaved(ex.Message);
+            NotSaved(ex.Message);
             return $"ERR export failed: {ex.Message.ReplaceLineEndings(" ")}";
         }
         finally
@@ -722,10 +722,15 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
     }
 
-    /// <summary>A refusal the player gets to see: a hotkey that does nothing looks like a saved clip.</summary>
-    private static string? NotSaved(string reason)
+    /// <summary>
+    /// A refusal the player gets to see and to hear: a hotkey that does nothing looks like a saved clip,
+    /// and a card is not always visible over a game.
+    /// </summary>
+    private string? NotSaved(string reason)
     {
         NotificationCenter.ClipNotSaved(reason);
+        if (config.PlaySoundNotification)
+            LinuxNotifications.PlayNotSaved(Path.GetTempPath());
         return null;
     }
 

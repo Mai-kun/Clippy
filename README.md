@@ -68,7 +68,7 @@ On Windows the game receives the key as well, and it does not matter whether Shi
 
 **On Windows, if the game or its launcher runs as administrator, the hotkeys do nothing while it is in front**, without a sound or a card: Windows hides the keyboard from programs that do not have the same rights. Press Alt+Tab to get to another window and press F9 there, or save from the tray menu: the last three minutes are still in memory and on disk. Or start Clippy as administrator too; the autostart shortcut does not do that.
 
-After a clip is saved, Clippy plays its short built-in sound and shows a save notification: by default a compact dark banner in the top-right corner in Medal / ShadowPlay style — it doesn't steal focus or swallow clicks (never interrupts the game), fades in, shows the length and size of the clip for a couple of seconds and softly fades out. Windows' own notification chime is muted, so you only hear Clippy's sound. The style is switchable in the tray (**Notifications** menu) or via `NotificationType` in `config.json`: `overlay` (in-game banner), `windows_toast` (plain system notification), or `none` (sound only; answers to a click in the tray menu and problems are still shown).
+After a clip is saved, Clippy plays its short built-in sound and shows a save notification: by default a compact dark banner in the top-right corner in Medal / ShadowPlay style — it doesn't steal focus or swallow clicks (never interrupts the game), fades in, shows the length and size of the clip for a couple of seconds and softly fades out. Windows' own notification chime is muted, so you only hear Clippy's sound. A clip that could not be saved has a sound of its own, two falling notes, and the card gives the reason. The style is switchable in the tray (**Notifications** menu) or via `NotificationType` in `config.json`: `overlay` (in-game banner), `windows_toast` (plain system notification), or `none` (sound only; answers to a click in the tray menu and problems are still shown).
 
 ---
 
@@ -84,7 +84,7 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 | `LongClipSeconds` | `180` | Long clip length (F9) |
 | `ShortClipHotkey` | `F8` | Short clip hotkey (`F1`–`F24`, `NumPad0`–`NumPad9`) |
 | `LongClipHotkey` | `F9` | Long clip hotkey (`F1`–`F24`, `NumPad0`–`NumPad9`) |
-| `PlaySoundNotification` | `true` | Play a sound when a clip is saved |
+| `PlaySoundNotification` | `true` | Play a sound when a clip is saved, and another one when it could not be |
 | `CustomSoundPath` | `""` | Custom notification sound (`.wav`); empty or missing file = the sound built into `Clippy.exe` |
 | `NotificationType` | `overlay` | Save notification style: `overlay` (Medal / ShadowPlay banner), `windows_toast` (system notification) or `none` (sound only) |
 | `CheckForUpdates` | `true` | Ask GitHub for a newer version on startup, and every hour until it answers. Nothing is installed without a click |

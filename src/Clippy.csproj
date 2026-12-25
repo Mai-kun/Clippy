@@ -101,13 +101,14 @@
     <Compile Remove="Platform\LinuxDesktopIntegration.cs" />
   </ItemGroup>
 
-  <!-- The default notification sound, compiled INTO the exe so a portable install ships one file
-       and an empty CustomSoundPath still plays something. LogicalName pins the manifest name to
-       DefaultSound.wav (no namespace prefix); that string is hard-coded in
-       ExportNotification.LoadEmbeddedSound, so renaming either side silently degrades to
-       MessageBeep, and the "embedded default sound" smoke check is what catches it. -->
+  <!-- The notification sounds, compiled INTO the exe so a portable install ships one file and an
+       empty CustomSoundPath still plays something. LogicalName pins the manifest names (no
+       namespace prefix); they are hard-coded in ExportNotification and LinuxNotifications, so
+       renaming either side silently degrades to a beep or to silence, and the sounds check of
+       the card self-test is what catches it. -->
   <ItemGroup>
     <EmbeddedResource Include="assets\sounds\sound.wav" LogicalName="DefaultSound.wav" />
+    <EmbeddedResource Include="assets\sounds\not-saved.wav" LogicalName="NotSavedSound.wav" />
     <!-- The tray pixmap and the Linux hicolor icon come from the same app.ico the Windows
          build uses for its executable: LinuxIconAssets extracts its frames at runtime. -->
     <EmbeddedResource Include="assets\app.ico" LogicalName="app.ico" />

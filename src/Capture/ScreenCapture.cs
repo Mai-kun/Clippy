@@ -99,8 +99,7 @@ internal sealed partial class ScreenCapture : IDisposable
         if (videoRing is null || audioRing is null || source?.Format is not { } format)
         {
             Console.WriteLine("Export: nothing to export yet (recorder not started or no picture encoded).");
-            NotificationCenter.ClipNotSaved(problem ?? NotStarted);
-            return null;
+            return Refuse(problem ?? NotStarted);
         }
 
         // Snapshot the clock first, then both slices. Slice copies, so the packets stay valid even
@@ -119,8 +118,7 @@ internal sealed partial class ScreenCapture : IDisposable
                 Console.WriteLine($"Export: capture pipeline FROZEN -- the newest frame is " +
                     $"{staleFor:F1}s old (limit {MaxCaptureStalenessSeconds:F0}s). " +
                     "Refusing to export stale frames; the encoder or the capture source has stopped.");
-                NotificationCenter.ClipNotSaved(problem ?? $"No new picture for {staleFor:F0} seconds");
-                return null;
+                return Refuse(problem ?? $"No new picture for {staleFor:F0} seconds");
             }
         }
 
@@ -139,8 +137,7 @@ internal sealed partial class ScreenCapture : IDisposable
                     Console.WriteLine($"Export: not enough free space on {root} -- " +
                         $"{free / 1048576:F0} MB available, " +
                         $"{MinFreeSpaceBytes / 1048576:F0} MB required. Clip not written.");
-                    NotificationCenter.ClipNotSaved($"Only {free / 1048576:F0} MB free on {root}");
-                    return null;
+                    return Refuse($"Only {free / 1048576:F0} MB free on {root}");
                 }
             }
         }
@@ -163,8 +160,7 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             Console.WriteLine("Export: the video pipeline restarted during the export; its packets do not match.");
             ReleaseExportMemory();
-            NotificationCenter.ClipNotSaved("The display changed, try again");
-            return null;
+            return Refuse("The display changed, try again");
         }
 
         // An empty audio slice gives a clip without sound, not a refusal: loopback capture sometimes
@@ -177,8 +173,7 @@ internal sealed partial class ScreenCapture : IDisposable
         if (clip is null)
         {
             ReleaseExportMemory();
-            NotificationCenter.ClipNotSaved("Nothing has been recorded yet");
-            return null;
+            return Refuse("Nothing has been recorded yet");
         }
 
         // The folder can be deleted, or changed in the tray, while the recorder runs.
@@ -263,14 +258,25 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             Console.WriteLine($"Export failed: {ex.GetType().Name}: {ex.Message}");
             CrashLog.Write($"EXPORT: {ex}");
-            NotificationCenter.ClipNotSaved(ex.Message);
 
             // A throw can happen with a whole clip's worth of slices still referenced by the frames
             // that are unwinding right now. Without this the recorder keeps those buffers until the
             // next export, so a failed F9 is exactly when the memory spike is least welcome.
             ReleaseExportMemory();
-            return null;
+            return Refuse(ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Tells the player that there is no clip. With a sound, as a saved one has: over a game that has the
+    /// screen to itself no card is seen.
+    /// </summary>
+    private string? Refuse(string reason)
+    {
+        NotificationCenter.ClipNotSaved(reason);
+        if (config.PlaySoundNotification)
+            ExportNotification.PlayNotSaved();
+        return null;
     }
 
     /// <summary>

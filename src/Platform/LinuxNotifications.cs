@@ -4,9 +4,8 @@ using System.Diagnostics;
 namespace Clippy;
 
 /// <summary>
-/// The audible half of the saved-clip feedback on Linux: the same confirmation sound the Windows
-/// ExportNotification plays (including the embedded DefaultSound.wav resource, which the csproj
-/// ships on both platforms). The VISUAL half lives in the shared notification pipeline
+/// The audible half of the saved-clip feedback on Linux: the same sounds the Windows
+/// ExportNotification plays, from the same embedded resources. The VISUAL half lives in the shared notification pipeline
 /// (NotificationCenter + LinuxNotificationPresenter): the same texts, the same card and the same
 /// routing rules as Windows, so the two platforms cannot drift apart again.
 ///
@@ -20,9 +19,15 @@ internal static class LinuxNotifications
     /// a temp file first, because pw-play plays files (and "-" for stdin, but a temp file survives
     /// an early exit of the caller where a pipe would be closed under it).
     /// </summary>
-    public static void PlayExportSaved(string customSoundPath, string tempDirectory)
+    public static void PlayExportSaved(string customSoundPath, string tempDirectory) =>
+        Play(ResolveSoundFile(customSoundPath, tempDirectory));
+
+    /// <summary>The answer to a request that saved nothing; never the user's own sound, as on Windows.</summary>
+    public static void PlayNotSaved(string tempDirectory) => Play(CopyEmbedded("NotSavedSound.wav", tempDirectory));
+
+    private static void Play((string? Path, bool IsTemporary) sound)
     {
-        var (soundPath, isTemporary) = ResolveSoundFile(customSoundPath, tempDirectory);
+        var (soundPath, isTemporary) = sound;
         if (soundPath is null)
             return;
 
@@ -32,7 +37,7 @@ internal static class LinuxNotifications
             try
             {
                 if (!TryPlay(soundPath, "pw-play") && !TryPlay(soundPath, "paplay") && !TryPlay(soundPath, "aplay"))
-                    Console.WriteLine("Export: no sound player found (pw-play / paplay / aplay); confirmation is silent.");
+                    Console.WriteLine("Export: no sound player found (pw-play / paplay / aplay); there is only the card.");
             }
             finally
             {
@@ -81,12 +86,17 @@ internal static class LinuxNotifications
             Console.WriteLine($"Export: custom sound '{customSoundPath}' does not exist; using the embedded default.");
         }
 
+        return CopyEmbedded("DefaultSound.wav", tempDirectory);
+    }
+
+    private static (string? Path, bool IsTemporary) CopyEmbedded(string logicalName, string tempDirectory)
+    {
         try
         {
-            using var resource = typeof(LinuxNotifications).Assembly.GetManifestResourceStream("DefaultSound.wav");
+            using var resource = typeof(LinuxNotifications).Assembly.GetManifestResourceStream(logicalName);
             if (resource is null)
             {
-                Console.WriteLine("Export: the embedded DefaultSound.wav is missing from the build.");
+                Console.WriteLine($"Export: the embedded {logicalName} is missing from the build.");
                 return default;
             }
 
