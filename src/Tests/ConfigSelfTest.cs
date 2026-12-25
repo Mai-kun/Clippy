@@ -407,7 +407,7 @@ internal static class ConfigSelfTest
 
     /// <summary>
     /// Both log shapes, written well past the ceiling: the appended logs (update.log and friends) and
-    /// the per-session writers (ffmpeg debug/timing). Either one growing unbounded is how the logs
+    /// the per-session writers (what ffmpeg says). Either one growing unbounded is how the logs
     /// folder once reached gigabytes, so each must stay at or under MaxFileBytes and keep the newest
     /// line.
     /// </summary>

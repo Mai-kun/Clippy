@@ -52,7 +52,7 @@ internal static class LogPaths
     }
 
     /// <summary>
-    /// A per-session log writer (the ffmpeg debug and timing logs) that starts over at
+    /// A per-session log writer (what ffmpeg says) that starts over at
     /// <see cref="MaxFileBytes"/> instead of growing for as long as the recorder runs.
     ///
     /// It never fails. Most of its lines arrive on a thread pool thread, where an exception ends the

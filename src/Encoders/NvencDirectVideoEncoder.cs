@@ -14,9 +14,9 @@ namespace Clippy;
 /// directly, which is only possible because the capture and the encoder are given the *same*
 /// D3D11 device -- <c>ScreenCapture</c> builds one device and hands it to both.
 /// <para>
-/// Threading: every method here is called from the single Windows.Graphics.Capture callback thread
-/// under that class's own lock. The Annex B parser keeps state between calls and is not thread-safe,
-/// so that single caller is a requirement rather than an accident.
+/// Threading: once the capture runs, every method here is called under the lock of <c>ScreenCapture</c>,
+/// by the frame callback or by the timer that watches it. The Annex B parser keeps state between calls
+/// and is not thread-safe, so that lock is a requirement rather than an accident.
 /// </para>
 /// </remarks>
 internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
