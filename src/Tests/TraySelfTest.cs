@@ -14,6 +14,7 @@ internal static class TraySelfTest
 #if LINUX
         failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
         failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
+        failures += Check("Tray: the folder dialog asks for a folder and can be cancelled", FolderDialog);
 #endif
         return failures;
     }
@@ -147,6 +148,53 @@ internal static class TraySelfTest
         Directory.CreateDirectory(path);
         Expect(Click(Row("15 seconds")).StartsWith("Clippy: The change could not be saved to config.json"), true, "answer when saving fails");
         Expect(host.Config.ShortClipSeconds, 15.0, "clip length in force");
+    });
+
+    /// <summary>
+    /// With stand-ins for the two dialogs on PATH. The first may be missing, may fail to open or may be
+    /// cancelled, and only the last of these ends the question.
+    /// </summary>
+    private static void FolderDialog() => InFolder(folder =>
+    {
+        Expect(string.Join(" | ", LinuxTrayIcon.FolderDialogs("/home/a b/clips").Select(d => $"{d.Program} {string.Join(" ", d.Arguments)}")),
+            "zenity --file-selection --directory --filename=/home/a b/clips/ | kdialog --getexistingdirectory /home/a b/clips",
+            "the two dialogs");
+
+        var programs = Directory.CreateDirectory(Path.Combine(folder, "bin")).FullName;
+        var chosen = Directory.CreateDirectory(Path.Combine(folder, "my clips")).FullName;
+        void Program(string name, string body)
+        {
+            var file = Path.Combine(programs, name);
+            File.WriteAllText(file, $"#!/bin/sh\n{body}\n");
+            if (OperatingSystem.IsLinux())
+                File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        var config = Path.Combine(folder, "config.json");
+        File.WriteAllText(config, "{}");
+        var host = new Host(ClippyConfig.LoadFrom(config), folder);
+        using var tray = new LinuxTrayIcon(host);
+        var path = Environment.GetEnvironmentVariable("PATH");
+        Environment.SetEnvironmentVariable("PATH", programs);
+        try
+        {
+            string Pick() => string.Join(" / ", Cards.During(tray.PickClipsFolder));
+            Expect(Pick(), "Clippy: Install zenity or kdialog to choose a folder, or set OutputFolder in config.json.", "answer without a dialog");
+
+            Program("kdialog", $"echo '{chosen}'");
+            Program("zenity", "exit 1");
+            Expect(Pick(), "", "answer to a cancelled dialog");
+            Expect(host.Config.OutputFolder, "clips", "folder after a cancelled dialog");
+
+            Program("zenity", "exit 255");
+            Expect(Pick(), $"Clippy: Clips folder: {chosen}", "answer to a folder from the second dialog");
+            Expect(ClippyConfig.LoadFrom(config).OutputFolder, chosen, "folder in the file");
+            Expect(host.Asked.Last(), $"folder {chosen}", "what the recorder was told");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", path);
+        }
     });
 #endif
 }

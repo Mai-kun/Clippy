@@ -897,7 +897,8 @@ internal sealed class LinuxTrayIcon : IDisposable
                 OpenLastClip();
                 break;
             case IdPickFolder:
-                PickClipsFolder();
+                // Open for as long as the user thinks about it, and the menu is served by this thread.
+                _ = Task.Run(PickClipsFolder);
                 break;
             case IdSelectScreen:
                 // The portal picker can sit for up to a minute; the tray's dispatch thread must
@@ -995,48 +996,68 @@ internal sealed class LinuxTrayIcon : IDisposable
     }
 
     /// <summary>
-    /// The clips folder picker: zenity or kdialog, whichever the desktop ships. Both print the
-    /// chosen directory on stdout; a cancelled dialog prints nothing and changes nothing.
+    /// The clips folder dialog: zenity or kdialog, whichever the desktop ships. Both print the chosen
+    /// folder on stdout and exit with 1 when the dialog was cancelled, which changes nothing.
+    ///
+    /// Runs on its own thread, so it must not touch the tray's bus. It has no reason to: the menu does
+    /// not show the folder.
     /// </summary>
-    private void PickClipsFolder()
+    internal void PickClipsFolder()
     {
-        foreach (var picker in new[] { "zenity", "kdialog" })
+        if (Interlocked.Exchange(ref pickingFolder, 1) != 0)
         {
-            try
-            {
-                var psi = new System.Diagnostics.ProcessStartInfo(picker)
-                {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                };
-                if (picker == "zenity")
-                    psi.ArgumentList.Add("--file-selection");
-                else
-                    psi.ArgumentList.Add("--getexistingdirectory");
-                psi.ArgumentList.Add(host.ClipsFolder);
-
-                using var process = System.Diagnostics.Process.Start(psi);
-                if (process is null)
-                    continue;
-                var dir = process.StandardOutput.ReadToEnd().Trim().Trim('"');
-                process.WaitForExit(60_000);
-                if (process.ExitCode != 0 || string.IsNullOrEmpty(dir) || !System.IO.Directory.Exists(dir))
-                    continue;
-
-                var notice = host.Config.Update(c => c.OutputFolder = dir);
-                host.SetClipsFolder(dir);
-                BumpMenu();
-                if (!WarnAboutLimit(dir))
-                    NotificationCenter.Reply(notice ?? $"Clips folder: {dir}");
-                return;
-            }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                // No such picker: try the next one.
-            }
+            NotificationCenter.Reply("The folder dialog is already open.");
+            return;
         }
-        Console.WriteLine("Tray: no folder picker found (install zenity or kdialog).");
+
+        try
+        {
+            foreach (var (program, arguments) in FolderDialogs(host.ClipsFolder))
+            {
+                try
+                {
+                    var start = new ProcessStartInfo(program, arguments) { RedirectStandardOutput = true };
+                    using var process = Process.Start(start)!;
+                    var folder = process.StandardOutput.ReadToEnd().Trim().Trim('"');
+                    process.WaitForExit();
+                    if (process.ExitCode == 1)
+                        return;
+                    if (process.ExitCode != 0 || !Directory.Exists(folder))
+                    {
+                        Console.WriteLine($"Tray: {program} ended with {process.ExitCode} and '{folder}'.");
+                        continue;
+                    }
+
+                    var notice = host.Config.Update(c => c.OutputFolder = folder);
+                    host.SetClipsFolder(folder);
+                    if (!WarnAboutLimit(folder))
+                        NotificationCenter.Reply(notice ?? $"Clips folder: {folder}");
+                    return;
+                }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                    Console.WriteLine($"Tray: {program} did not start ({ex.Message}).");
+                }
+            }
+            NotificationCenter.Reply("Install zenity or kdialog to choose a folder, or set OutputFolder in config.json.");
+        }
+        finally
+        {
+            Volatile.Write(ref pickingFolder, 0);
+        }
     }
+
+    private int pickingFolder;
+
+    /// <summary>
+    /// The dialogs in the order they are tried. zenity takes its start folder only with a slash at the
+    /// end; without one it opens the parent and preselects a file of that name.
+    /// </summary>
+    internal static (string Program, string[] Arguments)[] FolderDialogs(string start) =>
+    [
+        ("zenity", ["--file-selection", "--directory", $"--filename={start.TrimEnd('/')}/"]),
+        ("kdialog", ["--getexistingdirectory", start]),
+    ];
 
     /// <summary>
     /// There is no dialog to ask with, so nothing is deleted at the click: the next save or start does it,
