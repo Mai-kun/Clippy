@@ -31,7 +31,6 @@ fn main() {
     build.compile("clippy_c_helper");
 
     println!("cargo:rustc-link-lib=pipewire-0.3");
-    println!("cargo:rustc-link-lib=fdk-aac");
     println!("cargo:rustc-link-lib=dl");
     println!("cargo:rustc-link-lib=pthread");
     println!("cargo:rustc-link-lib=m");
