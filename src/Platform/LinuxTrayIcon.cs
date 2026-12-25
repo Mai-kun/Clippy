@@ -128,7 +128,6 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdSubMic = 6011;             // Microphone submenu (Linux-only)
     private const uint IdSepBase = 7000;            // separators take sequential ids from here
 
-
     private readonly IHost host;
     private LinuxDbus? bus;
     private Thread? registrationThread;
@@ -168,20 +167,22 @@ internal sealed class LinuxTrayIcon : IDisposable
 
     private void Run()
     {
-        bus = LinuxDbus.Connect();
-        var myName = bus.Hello();
+        // Used instead of the field, which Dispose clears: Clippy may exit at any point of this method.
+        var connection = LinuxDbus.Connect();
+        bus = connection;
+        var myName = connection.Hello();
         Console.WriteLine($"Tray: connected as {myName}.");
         Console.WriteLine(LinuxIconAssets.FrameDiagnostics());
-        RegisterHandlers();
+        RegisterHandlers(connection);
 
         // The watcher's lifecycle, subscribed before anything can race it: every time
         // org.kde.StatusNotifierWatcher changes owner, this item must re-register -- that is what
         // the StatusNotifierItem spec asks of items, and what makes the icon survive a bar
         // starting late or restarting under a live recorder (plasmashell crash recovery, waybar
         // reload). The match rule filters at the daemon: only THIS name's events reach us.
-        bus.AddMatch($"type='signal',sender='{BusInterface}',interface='{BusInterface}'," +
+        connection.AddMatch($"type='signal',sender='{BusInterface}',interface='{BusInterface}'," +
             $"member='NameOwnerChanged',arg0='{WatcherName}'");
-        bus.AddSignalHandler(BusInterface, "NameOwnerChanged", HandleWatcherOwnerChanged);
+        connection.AddSignalHandler(BusInterface, "NameOwnerChanged", HandleWatcherOwnerChanged);
 
         // Registration happens BEFORE the dispatch loop starts: both read the same socket, and a
         // reply eaten by the dispatcher instead of the synchronous caller desynchronises the wire.
@@ -194,8 +195,8 @@ internal sealed class LinuxTrayIcon : IDisposable
         var attempts = 0;
         while (true)
         {
-            // Without a panel this goes on until Clippy exits, and Dispose has then taken the bus away.
-            if (bus is not { } connection)
+            // Without a panel this goes on until Clippy exits.
+            if (bus is null)
                 return;
             try
             {
@@ -257,10 +258,10 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
     }
 
-    private void RegisterHandlers()
+    private void RegisterHandlers(LinuxDbus bus)
     {
         // org.kde.StatusNotifierItem: Activate = left click = save a short clip now.
-        bus!.AddMethodHandler(ItemPath, SniInterface, "Activate", _ => { SaveClip(shortClip: true); return []; });
+        bus.AddMethodHandler(ItemPath, SniInterface, "Activate", _ => { SaveClip(shortClip: true); return []; });
         bus.AddMethodHandler(ItemPath, SniInterface, "SecondaryActivate", _ => { SaveClip(shortClip: false); return []; });
         bus.AddMethodHandler(ItemPath, SniInterface, "ContextMenu", _ => []);
         bus.AddMethodHandler(ItemPath, SniInterface, "Scroll", _ => []);
@@ -648,7 +649,6 @@ internal sealed class LinuxTrayIcon : IDisposable
             return entry;
         }
     }
-
 
     private byte[] ServeGetLayout(DbusReader body)
     {
