@@ -166,6 +166,10 @@ internal static class NotificationCenter
     /// read, so a later plain restart does not re-announce an old update; with no marker (an update from
     /// a build older than the marker's introduction, or a wiped logs dir) the card still shows the
     /// version, just with the generic text.
+    ///
+    /// The builds without a marker, up to v1.7.0, have an updater that replaces only Clippy.exe in a
+    /// portable copy. Its clippy_nvenc.dll is still the one it was first unpacked with, and nothing else
+    /// will ever say so.
     /// </summary>
     public static void UpdateCompletedFromMarker(string fallbackVersion)
     {
@@ -175,6 +179,11 @@ internal static class NotificationCenter
             // downloads in raw Markdown. A summary made by this build has no Markdown left in it.
             var hasSummary = marker.ReleaseNotes.Length > 0 && !marker.ReleaseNotes.Contains("**");
             UpdateCompleted(marker.Version, hasSummary ? marker.ReleaseNotes : marker.WhatChanged);
+        }
+        else if (OperatingSystem.IsWindows() && !UpdateService.IsInstalled)
+        {
+            UpdateCompleted(fallbackVersion,
+                "The old updater replaced only Clippy.exe. Please unpack the whole zip over this folder once.");
         }
         else
         {
