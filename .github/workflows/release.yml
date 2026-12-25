@@ -139,6 +139,10 @@ jobs:
         run: |
           Get-ChildItem -Path publish -Filter 'mp4-selftest-*' | Remove-Item -Force
           Get-ChildItem -Path publish -Filter '*.pdb' | Remove-Item -Force
+          # Setup installs everything that is left here, over the user's own logs in this case.
+          if (Test-Path 'publish/logs') {
+            Remove-Item 'publish/logs' -Recurse -Force
+          }
           if (Test-Path 'publish/Tests') {
             Remove-Item 'publish/Tests' -Recurse -Force
           }

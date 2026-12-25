@@ -10,6 +10,22 @@ internal static class ConfigSelfTest
     public static int Run()
     {
         var failures = 0;
+        var logs = LogPaths.LogsDirectory;
+        // The code under test logs what it does. That is no news for the user's own log, and a release is
+        // packed from the folder this runs in: whatever is written there would be shipped.
+        InFolder(folder =>
+        {
+            LogPaths.LogsDirectory = folder;
+            try { failures = RunChecks(); }
+            finally { LogPaths.LogsDirectory = logs; }
+        });
+        Console.WriteLine(failures == 0 ? "CONFIG SELFTEST: OK" : $"CONFIG SELFTEST: FAILED ({failures})");
+        return failures;
+    }
+
+    private static int RunChecks()
+    {
+        var failures = 0;
         failures += Check("Config: a change leaves the rest of the file alone", ChangeKeepsTheFile);
         failures += Check("Config: a broken file is kept and reported", BrokenFile);
         failures += Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
@@ -34,7 +50,6 @@ internal static class ConfigSelfTest
         failures += Check("Update: a new version that does not run here is noticed", NewVersionMustStart);
         failures += Check("Instance lock: neither kept by a child process nor inherited from the old updater", InstanceLock);
 #endif
-        Console.WriteLine(failures == 0 ? "CONFIG SELFTEST: OK" : $"CONFIG SELFTEST: FAILED ({failures})");
         return failures;
     }
 

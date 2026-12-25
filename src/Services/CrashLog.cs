@@ -10,8 +10,7 @@ namespace Clippy;
 /// </summary>
 internal static class CrashLog
 {
-    public static string Path { get; } =
-        System.IO.Path.Combine(LogPaths.LogsDirectory, "clippy-error.log");
+    public static string Path => System.IO.Path.Combine(LogPaths.LogsDirectory, "clippy-error.log");
 
     public static void Write(string message)
     {
