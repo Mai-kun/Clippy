@@ -64,6 +64,12 @@ DESKTOP
 SYSTEMD_STATE="$(systemctl --user is-system-running 2>/dev/null || true)"
 if [ "$SYSTEMD_STATE" = "running" ] || [ "$SYSTEMD_STATE" = "degraded" ]; then
     mkdir -p "$HOME/.config/systemd/user"
+    # default.target is reached at login, before the compositor. It is the only hook in a session that
+    # never reaches graphical-session.target, so it stays unless this session shows it is not needed.
+    WANTED_BY="graphical-session.target default.target"
+    if systemctl --user is-active --quiet graphical-session.target; then
+        WANTED_BY="graphical-session.target"
+    fi
     cat > "$HOME/.config/systemd/user/clippy.service" <<SERVICE
 [Unit]
 Description=Clippy Instant Replay Recorder
@@ -81,23 +87,23 @@ Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=graphical-session.target default.target
+WantedBy=$WANTED_BY
 SERVICE
     systemctl --user daemon-reload
+    # Not enable, which would leave the link that an earlier version made under default.target.
+    systemctl --user reenable clippy.service
     # A previous install on a session without systemd may have left an XDG autostart entry: with
     # the unit enabled too, the next login would launch two recorders -- the old entry goes.
     rm -f "$HOME/.config/autostart/clippy.desktop"
     if systemctl --user is-active --quiet clippy.service; then
-        systemctl --user enable clippy.service
         systemctl --user restart clippy.service
         echo "Autostart: systemd --user clippy.service enabled and restarted with the new version."
     elif pgrep -x Clippy >/dev/null 2>&1; then
-        # Started by hand: enable without --now, or two recorders would race for the portal.
-        systemctl --user enable clippy.service
+        # Started by hand: the unit is not started now, or two recorders would race for the portal.
         echo "Clippy is already running -- autostart enabled without starting a second copy."
         echo "The running copy is still the old version: quit it and start Clippy again."
     else
-        systemctl --user enable --now clippy.service
+        systemctl --user start clippy.service
         echo "Autostart: systemd --user clippy.service enabled and started."
     fi
 else
