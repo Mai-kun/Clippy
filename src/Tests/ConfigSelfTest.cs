@@ -37,6 +37,7 @@ internal static class ConfigSelfTest
 #endif
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
         failures += Check("Logs: threads that log at once lose no line", LogTogether);
+        failures += Check("Logs: a crash is recorded although the disk or the console failed before", CrashLogKeepsTrying);
         failures += Check("Logs: rotation removes our own old logs and nothing else", LogRotation);
         failures += Check("Update: a check that failed does not claim to be up to date", UpdateCheckFailure);
         failures += Check("Update: only a newer release with the file for this copy is offered", ReleaseAnswers);
@@ -448,6 +449,32 @@ internal static class ConfigSelfTest
         threads.ForEach(t => t.Start());
         threads.ForEach(t => t.Join());
         Expect(File.ReadAllLines(path).Distinct().Count(), 800, "lines written");
+    });
+
+    /// <summary>The disk fails, then the console. Neither may cost the other its entry, nor the next one.</summary>
+    private static void CrashLogKeepsTrying() => InFolder(folder =>
+    {
+        var (logs, console) = (LogPaths.LogsDirectory, Console.Error);
+        try
+        {
+            // No folder can be created where a file is.
+            LogPaths.LogsDirectory = Path.Combine(folder, "file");
+            File.WriteAllText(LogPaths.LogsDirectory, "");
+            var shown = new StringWriter();
+            Console.SetError(shown);
+            CrashLog.Write("first");
+            Expect(shown.ToString().Contains("first"), true, "the console shows what the disk refused");
+
+            LogPaths.LogsDirectory = folder;
+            shown.Dispose(); // from here on every write to it throws
+            CrashLog.Write("second");
+            Expect(File.ReadAllText(CrashLog.Path).Contains($"{UpdateService.CurrentVersion} second"), true, "the next crash is in the file");
+        }
+        finally
+        {
+            Console.SetError(console);
+            LogPaths.LogsDirectory = logs;
+        }
     });
 
     /// <summary>
