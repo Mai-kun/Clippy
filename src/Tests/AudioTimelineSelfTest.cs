@@ -71,6 +71,9 @@ internal static class AudioTimelineSelfTest
 
         public long SilenceFrames { get; private set; }
 
+        /// <summary>Samples put in or left out since the start.</summary>
+        public long ChangedFrames { get; private set; }
+
         /// <summary>Longest stretch before the packet without a jump in the timestamps.</summary>
         public double ContinuousSeconds { get; private set; }
 
@@ -78,6 +81,7 @@ internal static class AudioTimelineSelfTest
         {
             var placement = timeline.Place(packetSeconds, frames, afterLoss);
             SilenceFrames = placement.SilenceFrames;
+            ChangedFrames += placement.SilenceFrames + placement.SkipFrames;
             var first = samples + placement.SilenceFrames;
             var placed = 0.0;
             samples = first + frames - placement.SkipFrames;
@@ -152,18 +156,23 @@ internal static class AudioTimelineSelfTest
 
     private static void TimelineClock()
     {
-        // 50 ppm for a day, both ways: the timeline must stay near the clock, by rare corrections.
-        foreach (var ppm in new[] { 50, -50 })
+        // A day of drift, both ways, in packets of the size WASAPI delivers: the audio stays with the
+        // clock, and not a sample is lost or made up for it. The last one has a driver that stamps all
+        // the packets of its 100 ms buffer with the time of the first.
+        foreach (var (ppm, burst) in new[] { (50, 1), (-50, 1), (200, 1), (50, 10) })
         {
             var probe = new TimelineProbe(Rate);
             var worst = 0.0;
-            for (var i = 0; i < 24 * 3600; i++)
+            for (var i = 0; i < 24 * 3600 * 100; i++)
             {
-                var clock = i * (1 + (ppm * 1e-6));
-                worst = Math.Max(worst, Math.Abs(probe.Play(clock, Rate) - clock));
+                var clock = i * PacketSeconds * (1 - (ppm * 1e-6));
+                var placed = probe.Play(clock - (i % burst * PacketSeconds));
+                worst = Math.Max(worst, Math.Abs(placed - clock));
             }
 
-            Require(worst < AudioTimeline.OverlapThresholdSeconds + 0.001, $"{ppm} ppm of drift moved the audio by {worst:F3}s in a day");
+            Require(worst < 0.010, $"{ppm} ppm of drift moved the audio by {worst * 1000:F1} ms in a day");
+            Require(probe.ChangedFrames == 0, $"{ppm} ppm of drift cost {probe.ChangedFrames} samples in a day");
+            Console.WriteLine($"       {ppm} ppm, {burst} packets a stamp: at most {worst * 1000:F1} ms off in a day");
         }
 
         // Below the thresholds nothing is touched.
