@@ -13,6 +13,10 @@
 // A compositor sends nothing while nothing changes. gst's keepalive-time=1000 is the same second.
 #define KEEPALIVE_SEC 1.0
 
+// At 120 or 240 Hz a refresh falls exactly on the due time, and a jitter of microseconds would take now
+// that one and now the next.
+#define PACING_SLACK_SEC 0.002
+
 typedef struct {
     double last_idr;     // 0 until the first keyframe
     double last_picture; // 0 until the first picture
@@ -22,9 +26,10 @@ typedef struct {
 // Lets through as many pictures as arrive, but on average no more than one per period. Measured from
 // the last admitted picture instead, a 144 Hz screen came out at 48 fps, because every wait was rounded
 // up to a whole number of its refreshes. A picture that comes late leaves the next one up to one period
-// of credit and never more, so a pause is not followed by a burst.
+// of credit and never more, so a pause is not followed by a burst. The capture on Windows has the same
+// rule in src/Capture/FrameLimiter.cs. A change here belongs there too.
 static inline int frame_pacing_admit(FramePacing* p, double now, double period) {
-    if (now < p->next_due) return 0;
+    if (now < p->next_due - PACING_SLACK_SEC) return 0;
     p->next_due = p->next_due + period > now ? p->next_due + period : now;
     return 1;
 }

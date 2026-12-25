@@ -384,12 +384,9 @@ internal sealed partial class ScreenCapture : IDisposable
     private int frameCount;
     private bool disposed;
 
-    // ---- Frame limiter: at most MaxFps frames per second reach the encoder ----
-    // Passthrough used to compress every delivered frame, so on a high-refresh display the NVENC
-    // chip worked at the display's rate even though replay clips never need more than 60. A frame
-    // arriving closer than MinFrameIntervalMs to the last ADMITTED one is dropped in
-    // OnFrameArrivedCore before any GPU copy.
-    private TimeSpan? lastEncodedFrameTime;
+    // A high-refresh display delivers more than a replay clip needs. What is over MaxFps goes no further
+    // than OnFrameArrivedCore: no GPU copy, no encode.
+    private readonly FrameLimiter limiter = new(1.0 / MaxFps);
 
     /// <summary>
     /// The most frames per second the encoder is ever given, and the rate NVENC is told.
@@ -406,10 +403,6 @@ internal sealed partial class ScreenCapture : IDisposable
     /// Content slower than this comes out under the requested bitrate, with the same bits per frame.
     /// </remarks>
     private const int MaxFps = 60;
-
-    // 4% under the nominal period (16.0 ms at 60 fps), so that jitter on a 60 Hz display does not
-    // push every other frame below the limit.
-    private const double MinFrameIntervalMs = 960.0 / MaxFps;
 
     /// <summary>
     /// Opens nothing, so that it cannot fail or take long: the tray icon, which is how Clippy says what is
@@ -478,6 +471,17 @@ internal sealed partial class ScreenCapture : IDisposable
             else
                 Console.WriteLine($"Capture: could not remove the capture border " +
                     $"({ex.GetType().Name}: {ex.Message}). A highlighted edge will show around the screen.");
+        }
+
+        // Newer versions of Windows 11 leave at least 16 ms between two pictures unless told otherwise. That
+        // is three refreshes of a 144 Hz screen, so 48 fps. Which pictures to take is up to the limiter.
+        // Older versions have neither the property nor the wait.
+        try
+        {
+            session.MinUpdateInterval = TimeSpan.FromMilliseconds(1);
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or InvalidOperationException or NotSupportedException)
+        {
         }
 
         framePool.FrameArrived += OnFrameArrived;
@@ -777,18 +781,18 @@ internal sealed partial class ScreenCapture : IDisposable
             var currentFrame = ++frameCount;
             LogFrameTiming();
 
-            // Frame limiter: nothing closer than MinFrameIntervalMs (16.0 ms ~ 60 fps) to the last
-            // admitted frame goes any further -- no GPU copy, no encode.
             if (videoPath is not null)
             {
-                var now = stopwatch.Elapsed;
-                if (lastEncodedFrameTime is { } last && (now - last).TotalMilliseconds < MinFrameIntervalMs)
+                // The time is the frame's OWN SystemRelativeTime -- the QPC at which the compositor
+                // rendered it -- not the moment OnFrameArrived runs. Taking the arrival time stamps
+                // every frame later than it really appeared, by however long the event dispatch and
+                // the GPU copy took, and that lands directly on the A/V offset. Like the audio's
+                // qpcPosition it is that clock in real time (100 ns units), not in counter ticks, so
+                // the stopwatch origin is subtracted once and both tracks share one hardware clock.
+                var captureSeconds = frame.SystemRelativeTime.TotalSeconds - masterZeroSeconds;
+                if (!limiter.Admit(captureSeconds))
                     return;
-                lastEncodedFrameTime = now;
-            }
 
-            if (videoPath is not null)
-            {
                 // Startup cross-check: the compositor's own QPC for the first video frame, against
                 // the first audio packet's QPC. Their difference is the whole A/V offset, measured
                 // directly on the hardware clock, with no alignment or muxer in the way.
@@ -800,13 +804,7 @@ internal sealed partial class ScreenCapture : IDisposable
                         $"arrivalQpc={(System.Diagnostics.Stopwatch.GetTimestamp() / 1e7):F6}");
                 }
 
-                // The time is the frame's OWN SystemRelativeTime -- the QPC at which the compositor
-                // rendered it -- not the moment OnFrameArrived runs. Taking the arrival time stamps
-                // every frame later than it really appeared, by however long the event dispatch and
-                // the GPU copy took, and that lands directly on the A/V offset. Like the audio's
-                // qpcPosition it is that clock in real time (100 ns units), not in counter ticks, so
-                // the stopwatch origin is subtracted once and both tracks share one hardware clock.
-                EncodeFrame(encoder!, frame, frame.SystemRelativeTime.TotalSeconds - masterZeroSeconds);
+                EncodeFrame(encoder!, frame, captureSeconds);
                 frameFailed = false;
                 return;
             }

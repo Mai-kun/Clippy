@@ -34,6 +34,7 @@ internal static class RingBufferSelfTest
         failures += Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
         failures += Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
         failures += Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);
+        failures += Check("limiter: 60 fps from every faster screen, and no burst after a pause", LimiterReachesTheFullRate);
 
         Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
         return failures;
@@ -61,6 +62,39 @@ internal static class RingBufferSelfTest
     }
 
     private static byte[] Rented(int size = 64) => PacketBufferPool.Rent(size);
+
+    private static string? LimiterReachesTheFullRate()
+    {
+        const int Seconds = 60;
+        foreach (var hz in new[] { 30.0, 59.94, 60, 75, 100, 120, 144, 165, 240 })
+        foreach (var jitterMs in new[] { 0.0, 0.5, 1.5 })
+        {
+            var random = new Random(7);
+            var limiter = new FrameLimiter(1.0 / 60);
+            var admitted = new List<double>();
+            for (var i = 0; i < hz * Seconds; i++)
+            {
+                var at = 100 + i / hz + random.NextDouble() * jitterMs / 1000;
+                if (limiter.Admit(at))
+                    admitted.Add(at);
+            }
+
+            var fps = admitted.Count / (double)Seconds;
+            if (Math.Abs(fps - Math.Min(hz, 60)) > 0.5)
+                return $"{fps:F1} fps from a {hz} Hz screen with {jitterMs} ms of jitter";
+
+            // These two divide evenly, so the pictures have to be evenly spaced as well.
+            var longest = admitted.Zip(admitted.Skip(1), (a, b) => b - a).Max() * 1000;
+            if (hz is 120 or 240 && longest > 1000.0 / 60 + 2)
+                return $"{longest:F1} ms between two pictures from a {hz} Hz screen with {jitterMs} ms of jitter";
+        }
+
+        // Ten still seconds, then 1000 pictures a second: one early picture, and the usual distance again.
+        var paused = new FrameLimiter(1.0 / 60);
+        paused.Admit(100);
+        var after = Enumerable.Range(0, 1000).Count(ms => paused.Admit(110 + ms / 1000.0));
+        return after is >= 60 and <= 62 ? null : $"{after} pictures in the second after a pause";
+    }
 
     private static string? RecoveryPauses()
     {
