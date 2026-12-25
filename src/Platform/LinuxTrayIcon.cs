@@ -280,10 +280,10 @@ internal sealed class LinuxTrayIcon : IDisposable
         {
             body.ReadString();
             var property = body.ReadString();
-            // A property read returns a VARIANT; every SNI property is rebuilt on demand.
+            // Every property is rebuilt on demand. The reply is this one variant: a second one around it
+            // is read as a value of the wrong type.
             return WriteBody(w =>
             {
-                w.Signature("v");
                 switch (property)
                 {
                     case "Id": w.Variant("s", x => x.String("Clippy")); break;
@@ -339,7 +339,6 @@ internal sealed class LinuxTrayIcon : IDisposable
             var property = body.ReadString();
             return WriteBody(w =>
             {
-                w.Signature("v");
                 if (property == "Version")
                     w.Variant("u", x => x.UInt32(3));
                 else

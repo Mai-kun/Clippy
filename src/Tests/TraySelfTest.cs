@@ -353,7 +353,7 @@ internal static class TraySelfTest
 
 #if LINUX
     /// <summary>A recorder that only remembers what the menu asked of it.</summary>
-    private sealed class Host(ClippyConfig config, string folder) : LinuxTrayIcon.IHost
+    internal sealed class Host(ClippyConfig config, string folder) : LinuxTrayIcon.IHost
     {
         public readonly List<string> Asked = [];
         public (string Name, string Description)[] Sinks = [("sink.a", "Speakers"), ("sink.b", "Headset")];

@@ -21,6 +21,7 @@ internal static partial class LinuxSelfTest
         failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
         failures += Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
         failures += Check("portal: the lock screen is recognised", LockScreen);
+        failures += Check("tray: a panel that reads one property at a time gets its value", TrayProperties);
         failures += Check("ipc: clients of this and of an earlier version reach each other's recorder", CommandSocket);
         failures += Check("hotkeys: the portal's shortcuts save clips, and come back with a new portal", PortalKeys);
         failures += Check("hotkeys: SIGUSR1 and SIGUSR2 save a clip on an ordinary thread", SignalsSaveClips);
@@ -634,6 +635,42 @@ internal static partial class LinuxSelfTest
         desktop.SendSignal(sessionPath, "org.freedesktop.portal.Session", "Closed", "a{sv}", w => w.WriteOptionsDict(nothing));
         if (!closed.Wait(5000) || !closed.Result)
             return "the end of the session went unnoticed";
+        return null;
+    }
+
+    private static string? TrayProperties()
+    {
+        using var bus = PrivateBus.Start();
+        if (bus is null)
+            return null;
+
+        const string watcher = "org.kde.StatusNotifierWatcher";
+        using var panel = LinuxDbus.Connect();
+        // The bus numbers its connections, and the icon is the next one.
+        var item = $":1.{int.Parse(panel.Hello().Split('.')[1]) + 1}";
+        using var registered = new ManualResetEventSlim();
+        panel.AddMethodHandler("/StatusNotifierWatcher", watcher, "RegisterStatusNotifierItem", _ => { registered.Set(); return []; });
+        Own(panel, watcher);
+        panel.StartDispatch();
+        using var icon = new LinuxTrayIcon(new TraySelfTest.Host(new ClippyConfig(), bus.Folder));
+        icon.Start();
+        if (!registered.Wait(10_000))
+            return "the icon did not register";
+
+        using var reader = LinuxDbus.Connect();
+        reader.Hello();
+        foreach (var (path, property, type) in new[]
+        {
+            ("/StatusNotifierItem", "Id", "s"), ("/StatusNotifierItem", "Status", "s"), ("/StatusNotifierItem", "IconPixmap", "a(iiay)"),
+            ("/StatusNotifierItem", "Menu", "o"), ("/StatusNotifierItem", "ToolTip", "(sa(iiay)ss)"),
+            ("/MenuBar", "Version", "u"), ("/MenuBar", "Status", "s"),
+        })
+        {
+            var reply = reader.Call(item, path, "org.freedesktop.DBus.Properties", "Get", "ss",
+                w => { w.WriteString("any"); w.WriteString(property); }, 5000);
+            if (new DbusReader(reply.Body).ReadSignature() is var got && got != type)
+                return $"{property} has the type '{got}' instead of '{type}'";
+        }
         return null;
     }
 
