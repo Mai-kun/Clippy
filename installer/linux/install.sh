@@ -16,6 +16,13 @@ if [ ! -x "$SRC_DIR/Clippy" ]; then
     exit 1
 fi
 
+# --help touches nothing, so this only shows whether the binary starts here at all: it does not on a
+# system with an older glibc. Asked before anything that works is replaced.
+if ! "$SRC_DIR/Clippy" --help >/dev/null; then
+    echo "error: Clippy does not run on this system (see the message above). Nothing was installed." >&2
+    exit 1
+fi
+
 mkdir -p "$APP_DIR" "$BIN_DIR"
 
 # The binary and the shipped files. User data (config.json, portal_token.txt,
@@ -80,11 +87,15 @@ SERVICE
     # A previous install on a session without systemd may have left an XDG autostart entry: with
     # the unit enabled too, the next login would launch two recorders -- the old entry goes.
     rm -f "$HOME/.config/autostart/clippy.desktop"
-    if pgrep -x Clippy >/dev/null 2>&1; then
-        # An instance is already running (an update over a live session): enable
-        # without --now, or two recorders would race for the portal.
+    if systemctl --user is-active --quiet clippy.service; then
+        systemctl --user enable clippy.service
+        systemctl --user restart clippy.service
+        echo "Autostart: systemd --user clippy.service enabled and restarted with the new version."
+    elif pgrep -x Clippy >/dev/null 2>&1; then
+        # Started by hand: enable without --now, or two recorders would race for the portal.
         systemctl --user enable clippy.service
         echo "Clippy is already running -- autostart enabled without starting a second copy."
+        echo "The running copy is still the old version: quit it and start Clippy again."
     else
         systemctl --user enable --now clippy.service
         echo "Autostart: systemd --user clippy.service enabled and started."
@@ -122,3 +133,4 @@ fi
 echo
 echo "Installed: $APP_DIR"
 echo "Launch:    'Clippy' from the application menu, or 'clippy' from a terminal."
+echo "Uninstall: $APP_DIR/uninstall.sh (keeps your clips and settings)"

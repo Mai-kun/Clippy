@@ -37,7 +37,7 @@
 Распакуйте архив в любую удобную папку и запустите `Clippy.exe`.
 
 ### 3. Linux (`Clippy-linux-x64.tar.gz`)
-Распакуйте архив и запустите `./install.sh`. Без sudo: скрипт устанавливает Clippy в `~/.local/share/Clippy`, создаёт симлинк `~/.local/bin/clippy`, добавляет иконку в меню приложений и настраивает автозапуск через `systemd --user`.
+Распакуйте архив и запустите `./install.sh`. Без sudo: скрипт устанавливает Clippy в `~/.local/share/Clippy`, создаёт симлинк `~/.local/bin/clippy`, добавляет иконку в меню приложений и настраивает автозапуск через `systemd --user`. Для удаления запустите `~/.local/share/Clippy/uninstall.sh`: клипы и настройки останутся.
 
 - **Система:** релиз собирается на Ubuntu 24.04 (glibc 2.39), на более старых системах он может не запуститься. Нужны библиотеки PipeWire и FDK AAC (`libpipewire-0.3`, `libfdk-aac`).
 - **Wayland:** работает на KDE Plasma, Niri, Hyprland и других композиторах — захват идёт через XDG ScreenCast Portal + PipeWire.

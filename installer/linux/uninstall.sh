@@ -5,6 +5,8 @@ set -euo pipefail
 APP_DIR="$HOME/.local/share/Clippy"
 
 systemctl --user disable --now clippy.service 2>/dev/null || true
+# A copy started from the menu or a terminal is not the unit's.
+"$APP_DIR/Clippy" --stop >/dev/null 2>&1 || true
 rm -f "$HOME/.config/systemd/user/clippy.service"
 systemctl --user daemon-reload 2>/dev/null || true
 rm -f "$HOME/.config/autostart/clippy.desktop"
