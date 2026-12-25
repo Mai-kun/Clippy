@@ -29,6 +29,7 @@ internal static class RingBufferSelfTest
         failures += Check("spool: segments older than the history limit are deleted", SpoolPrunesOldSegments);
         failures += Check("spool: a longer clip setting deepens the history of a running recorder", SpoolHistoryFollowsSettings);
         failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
+        failures += Check("spool: the files are out of reach and go away by themselves", SpoolLeavesNothingBehind);
 
         Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
         return failures;
@@ -532,6 +533,49 @@ internal static class RingBufferSelfTest
             var reach = 600 - spool.ReadRange(0, 1000)[0].CaptureClockSeconds;
             ring.Clear();
             return reach is >= 310 and <= 335 ? null : $"the disk reaches back {reach:F0} s, expected 310 plus at most a segment";
+        }
+        finally
+        {
+            TryDelete(dir);
+        }
+    }
+
+    /// <summary>
+    /// The disk tail is a recording of the screen, so it must not outlive the recorder, however that
+    /// ends. The system deletes the files with their handles; closing them here is what it also does to
+    /// a process that is killed.
+    /// </summary>
+    private static string? SpoolLeavesNothingBehind()
+    {
+        var dir = TestSpoolDirectory();
+        try
+        {
+            using (var spool = new DiskSpooler("leftovers", maxHistorySeconds: 190, directory: dir, segmentSeconds: 1))
+            {
+                for (var i = 0; i < 5; i++)
+                    spool.Evict(new StoredPacket(Rented(16), 16, i, isKeyframe: true));
+                spool.Flush();
+                if (spool.ReadRange(0, 1000).Count != 5)
+                    return "the segments cannot be read back";
+
+                var files = Directory.GetFiles(dir);
+                if (files.Length != (OperatingSystem.IsWindows() ? 5 : 0))
+                    return $"{files.Length} files are visible while recording";
+                foreach (var file in files)
+                {
+                    try
+                    {
+                        File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete).Dispose();
+                        return "another program can open a segment";
+                    }
+                    catch (IOException)
+                    {
+                    }
+                }
+            }
+
+            var left = Directory.GetFiles(dir).Length;
+            return left == 0 ? null : $"{left} files are left behind";
         }
         finally
         {

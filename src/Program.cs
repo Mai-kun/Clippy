@@ -150,15 +150,10 @@ TaskScheduler.UnobservedTaskException += (_, e) =>
     e.SetObserved();
 };
 
-// Hybrid-buffer housekeeping. The disk spool under %TEMP%\Clippy\spool is a cache, never user data:
-// startup clears whatever a previous crash left behind, and a normal exit clears this run's segments.
-// Cleanup never throws, so neither path can take the process down. Only the holder of the instance
-// lock may do this: anyone else would be wiping the history of the recorder that is running.
+// Only the holder of the instance lock may do this: anyone else would be wiping the history of the
+// recorder that is running.
 if (ownsSpool)
-{
-    AppDomain.CurrentDomain.ProcessExit += (_, _) => DiskSpooler.Cleanup();
     DiskSpooler.Cleanup();
-}
 
 var isUpdated = args.Contains("--updated", StringComparer.OrdinalIgnoreCase);
 
