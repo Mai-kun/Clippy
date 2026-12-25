@@ -65,12 +65,9 @@ internal sealed partial class ScreenCapture : IDisposable
     /// <summary>The tray, when one was created, so Capture can wire up the live hotkey rebind.</summary>
     public TrayIcon? tray;
     private string? videoEncoder;
-    private string fpsMode = "passthrough";
     private bool withAudio;
     private AudioCapture? audio;
     private IAudioEncoder? audioEncoder;
-    private bool audioCaptureOnly;
-    private int discardedAudioBuffers;
     private readonly object exportGate = new();
 
     /// <summary>
@@ -764,24 +761,24 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     /// <summary>Records into the replay rings; a clip is cut from them on request.</summary>
-    public static int RunVideo(TimeSpan? duration, string outputPath, string encoderName, string fpsMode = "passthrough", bool withAudio = false, bool audioCaptureOnly = false, bool hotkeys = false, double? exportAt = null, double? exportDuration = null, ClippyConfig? config = null, bool tray = false, bool updated = false)
+    public static int RunVideo(PlatformRecordingOptions options)
     {
-        using var capture = new ScreenCapture(Path.GetDirectoryName(outputPath)!, config, waitForDisplay: tray && duration is null)
+        // Runs until it is quit from the tray, as opposed to --record.
+        var untilExit = options.Tray && options.Duration is null;
+        using var capture = new ScreenCapture(Path.GetDirectoryName(options.OutputPath)!, options.Config, waitForDisplay: untilExit)
         {
-            videoPath = outputPath,
-            videoEncoder = encoderName,
-            fpsMode = fpsMode,
-            withAudio = withAudio,
-            audioCaptureOnly = audioCaptureOnly,
-            hotkeysEnabled = hotkeys,
-            exportAtSeconds = exportAt,
-            exportDurationSeconds = exportDuration,
-            followsConfigFolder = tray && duration is null,
+            videoPath = options.OutputPath,
+            videoEncoder = options.EncoderName,
+            withAudio = options.WithAudio,
+            hotkeysEnabled = options.Hotkeys,
+            exportAtSeconds = options.ExportAt,
+            exportDurationSeconds = options.ExportDuration,
+            followsConfigFolder = untilExit,
         };
 
         // The tray owns the process lifetime: "Exit" has to run the same teardown as Ctrl+C, or
         // stopping from the menu would leave the ffmpeg pipes and the ring buffer unwritten.
-        using var trayIcon = tray ? new TrayIcon(capture.Config, () => capture.ClipsDirectory, capture.RequestStop) : null;
+        using var trayIcon = options.Tray ? new TrayIcon(capture.Config, () => capture.ClipsDirectory, capture.RequestStop) : null;
         trayIcon?.Start();
 
         // The shared notification pipeline takes over the "where does a payload land" question:
@@ -801,18 +798,18 @@ internal sealed partial class ScreenCapture : IDisposable
             // The Audio Device menu has to reach the live loopback, not just the config file.
             trayIcon.switchAudioDevice = capture.SwitchAudioDevice;
 
-            if (updated)
+            if (options.Updated)
             {
                 AnnounceUpdateCompleted();
             }
 
             // Fire and forget, deliberately. This is a network call on the way to recording, and a
             // user whose network hangs must still get their recorder running now, not in ten seconds.
-            if (config?.CheckForUpdates == true)
+            if (options.Config.CheckForUpdates)
                 _ = Task.Run(() => trayIcon.RunUpdateCheck(userInitiated: false));
         }
 
-        return capture.Capture(duration);
+        return capture.Capture(options.Duration);
     }
 
     private int Capture(TimeSpan? duration)
@@ -866,7 +863,6 @@ internal sealed partial class ScreenCapture : IDisposable
                 videoHeight,
                 videoEncoder ?? config.VideoEncoder,
                 stopwatch,
-                fpsMode,
                 logsDirectory);
             encoder.StartDrain(videoRing);
 
@@ -973,9 +969,6 @@ internal sealed partial class ScreenCapture : IDisposable
                 videoSpool = null;
                 audioSpool?.Dispose();
                 audioSpool = null;
-
-                if (audioCaptureOnly)
-                    Console.WriteLine($"Bisection run: {discardedAudioBuffers} WASAPI buffers received and discarded; no mux.");
             }
             catch (Exception ex)
             {
@@ -1091,23 +1084,13 @@ internal sealed partial class ScreenCapture : IDisposable
 
                     if (withAudio)
                     {
-                        if (audioCaptureOnly)
-                        {
-                            audio = new AudioCapture(stopwatch, config.AudioDevice);
-                            audio.Sink = (buffer, qpc) => Interlocked.Increment(ref discardedAudioBuffers);
-                            audioEncoder = null;
-                            Console.WriteLine($"Audio: capture-only [{audio.Format}], buffers will be discarded");
-                        }
-                        else
-                        {
-                            audio = new AudioCapture(stopwatch, config.AudioDevice);
-                            ArgumentNullException.ThrowIfNull(audioRing);
-                            audioEncoder = StartAudioEncoder(config, audio, videoPath, stopwatch, audioRing, masterZeroSeconds, logsDirectory);
-                            audio.Sink = (buffer, qpc) => audioEncoder!.Write(buffer, qpc);
-                            audioEncoder.WaitForReady(TimeSpan.FromSeconds(15));
-                            audioEncoder.StartDrain(audioRing);
-                            Console.WriteLine($"Audio: system loopback [{audio.Format}]");
-                        }
+                        audio = new AudioCapture(stopwatch, config.AudioDevice);
+                        ArgumentNullException.ThrowIfNull(audioRing);
+                        audioEncoder = StartAudioEncoder(config, audio, videoPath, stopwatch, audioRing, masterZeroSeconds, logsDirectory);
+                        audio.Sink = (buffer, qpc) => audioEncoder!.Write(buffer, qpc);
+                        audioEncoder.WaitForReady(TimeSpan.FromSeconds(15));
+                        audioEncoder.StartDrain(audioRing);
+                        Console.WriteLine($"Audio: system loopback [{audio.Format}]");
                     }
                 }
 
@@ -1444,7 +1427,6 @@ internal sealed partial class ScreenCapture : IDisposable
             newHeight,
             videoEncoder ?? config.VideoEncoder,
             stopwatch,
-            fpsMode,
             logsDirectory);
         encoder.StartDrain(ring);
     }
@@ -1460,7 +1442,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     private IVideoEncoder StartVideoEncoder(
         string clipPath, int width, int height, string? preferred,
-        Stopwatch clock, string fpsMode, string? logs)
+        Stopwatch clock, string? logs)
     {
         var wanted = preferred ?? config.VideoEncoder;
 
@@ -1492,7 +1474,7 @@ internal sealed partial class ScreenCapture : IDisposable
         }
 
         return FfmpegVideoEncoder.StartWithFallback(
-            clipPath, width, height, wanted, config.VideoBitrateMbps, clock, fpsMode, logs);
+            clipPath, width, height, wanted, config.VideoBitrateMbps, clock, logs);
     }
 
     /// <summary>

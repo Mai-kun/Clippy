@@ -177,9 +177,7 @@ if (nonOptionArgs.Length == 0)
         OutputPath: PlatformClipPath.ClipPath(
             Path.Combine(AppContext.BaseDirectory, defaults.OutputFolder), DateTime.Now),
         EncoderName: defaults.VideoEncoder,
-        FpsMode: "passthrough",
         WithAudio: true,
-        AudioCaptureOnly: false,
         Hotkeys: true,
         ExportAt: null,
         ExportDuration: null,
@@ -277,29 +275,6 @@ if (args.Contains("--test-update-apply", StringComparer.OrdinalIgnoreCase))
     }
 }
 
-if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
-{
-    return PrintUsage();
-}
-
-if (args.Contains("--test-parsers"))
-{
-    return Clippy.ParserSelfTest.Run();
-}
-
-if (args.Contains("--test-card"))
-    return Clippy.NotificationCardSelfTest.Run();
-
-if (args.Contains("--test-ring"))
-{
-    return Clippy.RingBufferSelfTest.Run();
-}
-
-if (args.Contains("--test-mp4"))
-{
-    return Clippy.Mp4WriterSelfTest.Run();
-}
-
 if (args.FirstOrDefault() == "--record")
 {
     // Loaded once here and passed down, so the output folder, the hotkey bindings and the sound
@@ -314,14 +289,7 @@ if (args.FirstOrDefault() == "--record")
     // one run, which is how you test a different GPU without editing anything.
     var videoEncoder = args.FirstOrDefault(a => a.StartsWith("--encoder=", StringComparison.Ordinal))?["--encoder=".Length..]
         ?? config.VideoEncoder;
-    // passthrough is the default: vfr makes ffmpeg resample onto a 1/25 grid and drop frames
-    // (measured: 658 captured -> 346 encoded). Pass --fps-mode=vfr to reproduce that for debugging.
-    var fpsMode = args.FirstOrDefault(a => a.StartsWith("--fps-mode=", StringComparison.Ordinal))?["--fps-mode=".Length..]
-        ?? "passthrough";
     var withAudio = args.Any(a => a.Equals("--audio", StringComparison.OrdinalIgnoreCase));
-    // Bisection: WASAPI runs, audio ffmpeg does not exist. Isolates Clippy's threads from the
-    // coexistence of two ffmpeg processes.
-    var audioCaptureOnly = args.Any(a => a.Equals("--audio-capture-only", StringComparison.OrdinalIgnoreCase));
     // --export-at <seconds> exports while the recording is still running; --export-dur sets its
     // length in seconds. Phase 6 replaces this timer with a hotkey.
     TimeSpan? exportAt = null;
@@ -344,7 +312,7 @@ if (args.FirstOrDefault() == "--record")
                       || a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
 
     return platform.RunVideo(new PlatformRecordingOptions(
-        TimeSpan.FromSeconds(videoSeconds), videoPath, videoEncoder, fpsMode, withAudio || audioCaptureOnly, audioCaptureOnly,
+        TimeSpan.FromSeconds(videoSeconds), videoPath, videoEncoder, withAudio,
         args.Any(a => a.Equals("--hotkeys", StringComparison.OrdinalIgnoreCase)), exportAt?.TotalSeconds, exportDuration, config,
         trayRequested,
         Updated: isUpdated));
@@ -406,7 +374,6 @@ static int PrintUsage()
     Console.WriteLine("  --hotkeys                  enable the clip hotkeys (F8 / F9 by default)");
     Console.WriteLine("  --tray                     run in the tray (also --minimized)");
     Console.WriteLine("  --encoder=NAME             h264_nvenc | h264_qsv | h264_amf; falls back to libx264");
-    Console.WriteLine("  --fps-mode=MODE            passthrough | vfr | cfr");
     Console.WriteLine("  --export-at=SECONDS        export a clip while still recording");
     Console.WriteLine("  --export-dur=SECONDS       its length in seconds");
     Console.WriteLine();

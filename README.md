@@ -180,7 +180,6 @@ Day to day you just click the shortcut. For automation and diagnostics:
 | `--hotkeys` | enable hotkey handling for `--record` |
 | `--tray`, `--minimized` | force start in the system tray |
 | `--encoder=NAME` | override the video encoder for this run |
-| `--fps-mode=MODE` | frame pacing: `passthrough` (default) / `vfr` / `cfr` |
 | `--export-at=S` `--export-dur=S` | automatically cut a clip during a test recording |
 | `--smoke` | end-to-end subsystem integrity check |
 | `--test-parsers`, `--test-ring`, `--test-mp4`, `--test-audio-timeline`, `--test-card` | built-in self-tests for containers, the buffer and the notification card |

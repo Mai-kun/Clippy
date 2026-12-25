@@ -92,7 +92,6 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         string encoder,
         int bitrateMbps,
         Stopwatch stopwatch,
-        string fpsMode = "vfr",
         string? logDirectory = null)
     {
         // Per-frame ground truth for PTS verification: swCaptureMs is the Stopwatch reading when the
@@ -114,11 +113,8 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         foreach (var argument in new[]
         {
             // debug level is the only level that prints per-packet timing ("*** dropping frame N at ts M"),
-            // which is how the frame loss below was diagnosed. It is written to <clip>.video-ffmpeg-debug.log.
+            // which is how the frame loss of vfr was diagnosed. It is written to <clip>.video-ffmpeg-debug.log.
             "-hide_banner", "-loglevel", "debug", "-y",
-            // passthrough (the default) keeps every wallclock PTS exactly as WGC produced it.
-            // vfr instead resamples onto the 1/25 grid implied by the rawvideo 25 tbr default and
-            // drops whatever does not fit: measured 658 frames captured -> 346 encoded.
             "-f", "rawvideo", "-pix_fmt", "bgra",
             "-s", $"{width}x{height}",
             // Confirmed over three 40-60 s runs: 0 dropped frames, PTS drift -0.71 us/frame, and a
@@ -131,7 +127,10 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             "-use_wallclock_as_timestamps", "1",
             "-thread_queue_size", "1024",
             "-i", "-",
-            "-an", "-fps_mode", fpsMode,
+            // One picture out for every picture in: the capture times wait in a queue and are matched to
+            // the encoded pictures in order. vfr resamples onto the 1/25 grid implied by the rawvideo
+            // 25 tbr default and drops what does not fit: measured 658 captured -> 346 encoded.
+            "-an", "-fps_mode", "passthrough",
         }
         .Concat(CodecArguments(encoder, bitrateMbps))
         .Concat(new[]
@@ -204,14 +203,13 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         string encoder,
         int bitrateMbps,
         Stopwatch stopwatch,
-        string fpsMode = "vfr",
         string? logDirectory = null)
     {
         const string software = "libx264";
 
         // Already a software encoder: there is nothing to fall back to.
         if (encoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase))
-            return Start(clipPath, width, height, encoder, bitrateMbps, stopwatch, fpsMode, logDirectory);
+            return Start(clipPath, width, height, encoder, bitrateMbps, stopwatch, logDirectory);
 
         // Ask the driver, not ffmpeg, for the cheap half of the question. ffmpeg needs ~9 seconds to
         // admit there is no NVIDIA driver at all (it retries every CUDA DLL), which is too long to
@@ -220,7 +218,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         {
             Console.WriteLine($"Video: {encoder} needs an NVIDIA driver, which this machine does not have. " +
                               $"Falling back to {software} -- recording works, just on the CPU.");
-            return Start(clipPath, width, height, software, bitrateMbps, stopwatch, fpsMode, logDirectory);
+            return Start(clipPath, width, height, software, bitrateMbps, stopwatch, logDirectory);
         }
 
         // Driver present is not the same as NVENC usable: an old chip, a disabled discrete GPU or a
@@ -231,10 +229,10 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         if (!encoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase) && !EncoderOpens(encoder))
         {
             Console.WriteLine($"Video: falling back to {software} -- recording works, just on the CPU.");
-            return Start(clipPath, width, height, software, bitrateMbps, stopwatch, fpsMode, logDirectory);
+            return Start(clipPath, width, height, software, bitrateMbps, stopwatch, logDirectory);
         }
 
-        var attempt = Start(clipPath, width, height, encoder, bitrateMbps, stopwatch, fpsMode, logDirectory);
+        var attempt = Start(clipPath, width, height, encoder, bitrateMbps, stopwatch, logDirectory);
         if (attempt.Probe(TimeSpan.FromMilliseconds(700)))
         {
             Console.WriteLine($"Video: encoder {encoder} started.");
@@ -245,7 +243,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             $"(ffmpeg exited immediately). Falling back to {software}.");
         attempt.Dispose();
 
-        return Start(clipPath, width, height, software, bitrateMbps, stopwatch, fpsMode, logDirectory);
+        return Start(clipPath, width, height, software, bitrateMbps, stopwatch, logDirectory);
     }
 
     /// <summary>

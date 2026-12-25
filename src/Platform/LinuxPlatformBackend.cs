@@ -192,6 +192,10 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             NotificationCenter.UpdateCompletedFromMarker(UpdateService.Version);
         }
 
+        // Not written into the config instead: the next change in the tray would save it for good.
+        if (options.EncoderName != config.VideoEncoder)
+            Console.WriteLine("--encoder has no effect on Linux; set VideoEncoder in config.json.");
+
         Console.WriteLine($"Recording [{config.VideoEncoder}] into a hybrid ring: " +
             $"{LinuxVideoPipeline.RamHeadSeconds:F0}s RAM head + disk spool to {DiskSpooler.ReplayHistorySeconds(config):F0}s total.");
         Console.WriteLine("Nothing is written until an export happens (--save-short saves " +
@@ -230,8 +234,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                 tray.Start();
             }
 
-            if (!options.AudioCaptureOnly)
-                StartVideo();
+            StartVideo();
 
             if (options.WithAudio && !StartAudio())
                 Console.WriteLine("Audio: recording continues without sound.");
@@ -533,7 +536,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             : null;
         if (config.RecordMicrophone && mic is null)
             Console.WriteLine("Audio: RecordMicrophone is on, but no usable microphone was found; recording the system sound only.");
-        if (!audio.Start(monitor, mic, logsDirectory, options.AudioCaptureOnly ? new RingBuffer(1, isVideo: false) : audioRing!))
+        if (!audio.Start(monitor, mic, logsDirectory, audioRing!))
         {
             audio.Dispose();
             audio = null;

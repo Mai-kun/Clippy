@@ -57,22 +57,7 @@ internal sealed class WindowsPlatformBackend : IPlatformBackend
             : $"DPI: awareness not set (error {Marshal.GetLastWin32Error()}); layout assumes 96 DPI.");
     }
 
-    public int RunVideo(PlatformRecordingOptions options)
-    {
-        return ScreenCapture.RunVideo(
-            options.Duration,
-            options.OutputPath,
-            options.EncoderName,
-            options.FpsMode,
-            options.WithAudio,
-            options.AudioCaptureOnly,
-            options.Hotkeys,
-            options.ExportAt,
-            options.ExportDuration,
-            options.Config,
-            options.Tray,
-            options.Updated);
-    }
+    public int RunVideo(PlatformRecordingOptions options) => ScreenCapture.RunVideo(options);
 
     /// <summary>Forwards to the unchanged ScreenCapture.Run capture-only diagnostic.</summary>
     public int RunCaptureOnly(TimeSpan? duration) => ScreenCapture.Run(duration);
