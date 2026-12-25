@@ -25,8 +25,9 @@
     <!-- The Windows app has always shipped win-x64; the portable target leaves the RID to the
          caller (-r linux-x64) so it can run anywhere dotnet can. -->
     <RuntimeIdentifier Condition="'$(IsWindowsTarget)' == 'true'">win-x64</RuntimeIdentifier>
-    <!-- Reflection-based JSON and any other trimmed-away metadata should fail the build loudly in
-         CI rather than throwing at runtime on a user's machine. -->
+    <!-- Trims only the assemblies that declare themselves trimmable. Reflection that trimming breaks
+         does not fail the build, it throws on the user's machine; JSON therefore goes through a
+         source-generated context. -->
     <TrimMode>partial</TrimMode>
     <!-- The Linux release lands in dist/ at the repository root: one known place for the built
          binary, next to the install scripts that want it. The Windows CI keeps its default
@@ -69,9 +70,8 @@
   </ItemGroup>
 
   <!-- On the portable target the Windows capture, encoder and UI stack is not compiled at all:
-       the sources stay on disk untouched, they just do not take part in the build. The Windows
-       backend is excluded for the same reason in reverse: it is the only file that may reach
-       those classes. -->
+       the sources stay on disk untouched, they just do not take part in the build. Everything else
+       that belongs to one system says so itself, with #if WINDOWS or #if LINUX around the file. -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
     <Compile Remove="Capture\ScreenCapture.cs" />
     <Compile Remove="Capture\AudioCapture.cs" />
@@ -92,17 +92,10 @@
     <Compile Remove="Platform\WindowsSingleInstance.cs" />
   </ItemGroup>
 
+  <!-- Has its #if LINUX like the others, but the systemd unit in it has lines that start with '#', and
+       the compiler reads those as directives even in a block it skips. -->
   <ItemGroup Condition="'$(TargetFramework)' != 'net10.0'">
-    <Compile Remove="Platform\LinuxPlatformBackend.cs" />
-    <Compile Remove="Platform\LinuxNativeBridge.cs" />
-    <Compile Remove="Platform\LinuxDbus.cs" />
-    <Compile Remove="Platform\LinuxPortal.cs" />
-    <Compile Remove="Platform\LinuxVideoPipeline.cs" />
-    <Compile Remove="Platform\LinuxAudioPipeline.cs" />
-    <Compile Remove="Platform\LinuxNotifications.cs" />
-    <Compile Remove="Platform\LinuxHotkeyService.cs" />
     <Compile Remove="Platform\LinuxDesktopIntegration.cs" />
-    <Compile Remove="Platform\LinuxTrayIcon.cs" />
   </ItemGroup>
 
   <!-- The default notification sound, compiled INTO the exe so a portable install ships one file
