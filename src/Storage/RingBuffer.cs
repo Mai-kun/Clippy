@@ -13,7 +13,6 @@ namespace Clippy;
 internal sealed class RingBuffer
 {
     private readonly List<StoredPacket> packets = [];
-    private readonly double maxSeconds;
     private readonly bool isVideo;
     private int head;
 
@@ -33,15 +32,24 @@ internal sealed class RingBuffer
 
     public RingBuffer(double maxSeconds, bool isVideo)
     {
-        this.maxSeconds = maxSeconds;
+        MaxSeconds = maxSeconds;
         this.isVideo = isVideo;
     }
+
+    public double MaxSeconds { get; }
 
     public int Count => packets.Count - head;
 
     public double OldestSeconds => Count > 0 ? packets[head].CaptureClockSeconds : 0;
 
-    public double NewestSeconds => Count > 0 ? packets[^1].CaptureClockSeconds : 0;
+    public double NewestSeconds
+    {
+        get
+        {
+            lock (gate)
+                return Count > 0 ? packets[^1].CaptureClockSeconds : 0;
+        }
+    }
 
     public IReadOnlyList<StoredPacket> Packets
     {
@@ -87,7 +95,7 @@ internal sealed class RingBuffer
         while (Count > 1)
         {
             var span = packets[^1].CaptureClockSeconds - packets[head].CaptureClockSeconds;
-            if (span <= maxSeconds)
+            if (span <= MaxSeconds)
                 break;
             EvictHead();
         }

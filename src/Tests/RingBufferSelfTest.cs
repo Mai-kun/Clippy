@@ -31,6 +31,7 @@ internal static class RingBufferSelfTest
         failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
         failures += Check("spool: the files are out of reach and go away by themselves", SpoolLeavesNothingBehind);
         failures += Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
+        failures += Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
 
         Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
         return failures;
@@ -595,6 +596,56 @@ internal static class RingBufferSelfTest
         finally
         {
             LogPaths.LogsDirectory = logs;
+            TryDelete(dir);
+        }
+    }
+
+    /// <summary>
+    /// A still screen at its worst: a picture every 0.9 s and a keyframe only every 2.7 s, so the head
+    /// often holds less than the clip is long. What it lacks must be nothing the clip would show. The
+    /// disk is stuck in its first write all along, so a slice that asked for it would never return.
+    /// </summary>
+    private static string? ShortClipNeedsNoDisk()
+    {
+        var dir = TestSpoolDirectory();
+        using var stuck = new ManualResetEventSlim();
+        try
+        {
+            using var spool = new DiskSpooler("stuck", () => { stuck.Wait(); return 190; }, dir);
+            var ring = new RingBuffer(maxSeconds: 32, isVideo: true) { OnEvicted = spool.Evict };
+            string? error = null;
+            var shorter = 0;
+            var export = new Thread(() =>
+            {
+                for (var i = 0; i < 300 && error is null; i++)
+                {
+                    ring.Push(Rented(16), 16, i * 0.9, isKeyframe: i % 3 == 0);
+                    var from = (i * 0.9) - 30;
+                    if (from < 0)
+                        continue;
+                    if (ring.OldestSeconds > from)
+                        shorter++;
+
+                    var first = (int)Math.Ceiling((from / 2.7) - 1e-9) * 3;
+                    var slice = DiskSpooler.SliceHybrid(ring, spool, from, i * 0.9);
+                    slice.RemoveRange(0, slice.FindIndex(p => p.IsKeyframe));
+                    if (slice.Count != i - first + 1 || slice[0].CaptureClockSeconds != first * 0.9)
+                        error = $"at {i * 0.9:F1} s the clip has {slice.Count} pictures from {slice[0].CaptureClockSeconds:F1} s, " +
+                                $"expected {i - first + 1} from {first * 0.9:F1} s";
+                }
+            })
+            { IsBackground = true };
+            export.Start();
+            var finished = export.Join(TimeSpan.FromSeconds(20));
+            stuck.Set();
+            ring.Clear();
+            if (!finished)
+                return "the clip waited for the disk";
+            return shorter > 0 ? error : "the head always covered the clip: test proves nothing";
+        }
+        finally
+        {
+            stuck.Set();
             TryDelete(dir);
         }
     }

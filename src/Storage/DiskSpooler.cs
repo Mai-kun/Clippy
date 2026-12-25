@@ -243,8 +243,8 @@ internal sealed class DiskSpooler : IDisposable
     }
 
     /// <summary>
-    /// The export's unified view across both tiers: the RAM head first, then everything the disk
-    /// still holds for the window, merged into one time-ordered list.
+    /// The export's unified view across both tiers: the RAM head first, then, for a clip longer than
+    /// it, everything the disk still holds for the window, merged into one time-ordered list.
     ///
     /// Order of operations is what makes this gap-free: Slice snapshots the ring, then Flush drains
     /// every packet the ring may have evicted since (eviction enqueues under the ring's own lock, so
@@ -256,7 +256,10 @@ internal sealed class DiskSpooler : IDisposable
     public static List<StoredPacket> SliceHybrid(RingBuffer ring, DiskSpooler? spool, double from, double to)
     {
         var head = ring.Slice(from, to);
-        if (spool is null)
+        // Of the last MaxSeconds the ring has given up nothing but pictures in front of its first
+        // keyframe, where no clip can start. So a clip that short does not wait for the disk, which may
+        // be busy or stuck.
+        if (spool is null || ring.NewestSeconds - from <= ring.MaxSeconds)
             return head;
 
         spool.Flush();
