@@ -30,7 +30,11 @@ internal sealed class DiskSpooler : IDisposable
     public const double SegmentSeconds = 45.0;
 
     /// <summary>Where the tail lives. Deliberately in %TEMP%: it is a cache, not user data.</summary>
+#if LINUX
+    public static string RootDirectory => Path.Combine(LinuxUserFolder.Location, "spool");
+#else
     public static string RootDirectory => Path.Combine(Path.GetTempPath(), "Clippy", "spool");
+#endif
 
     /// <summary>Record header: length, timestamp, keyframe flag.</summary>
     private const int HeaderLength = 13;

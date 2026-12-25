@@ -9,7 +9,7 @@ namespace Clippy;
 /// into one debounced dispatcher, so an F8 that arrives from two backends at once still saves
 /// exactly one clip:
 ///
-/// 1. a Unix-domain IPC socket (/tmp/clippy-ipc.sock), so "clippy --save-short" -- bound to any
+/// 1. a Unix-domain IPC socket in the user's own folder, so "clippy --save-short" -- bound to any
 ///    compositor shortcut on KDE Plasma or Niri -- saves a clip and prints its path;
 /// 2. SIGUSR1 / SIGUSR2, for the same job from a shell or a script;
 /// 3. the XDG Desktop Portal org.freedesktop.portal.GlobalShortcuts (CreateSession, BindShortcuts
@@ -26,7 +26,12 @@ namespace Clippy;
 /// </summary>
 internal sealed partial class LinuxHotkeyService : IDisposable
 {
-    public const string SocketPath = "/tmp/clippy-ipc.sock";
+    /// <summary>
+    /// Where the recorder listens, and the only place that earlier versions know: there it leaves a
+    /// link, and a client that has found nobody at the first looks there for such a version.
+    /// </summary>
+    internal static string[] SocketPaths { get; set; } =
+        [Path.Combine(LinuxUserFolder.Location, "ipc.sock"), "/tmp/clippy-ipc.sock"];
 
     /// <summary>A clip request that arrived while the exporter is busy is answered with ERR busy, never queued.</summary>
     public enum Trigger { Short, Long, Stop }
@@ -121,31 +126,39 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// would otherwise refuse the address -- and one accept thread serves one command per
     /// connection, the way a CLI flag needs it.
     /// </summary>
-    private void StartIpc()
+    internal void StartIpc()
     {
+        var path = SocketPaths[0];
         try
         {
-            if (File.Exists(SocketPath))
-                File.Delete(SocketPath);
-
-            listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            listener.Bind(new UnixDomainSocketEndPoint(SocketPath));
-            // Only the owner may talk to the recorder; /tmp is world-writable otherwise.
-            try { if (OperatingSystem.IsLinux()) File.SetUnixFileMode(SocketPath, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                Console.WriteLine($"Hotkeys: could not restrict {SocketPath} to the owner ({ex.Message}).");
-            }
+            File.Delete(path);
+            var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            socket.Bind(new UnixDomainSocketEndPoint(path));
+            listener = socket;
+            // Only the owner may talk to the recorder, wherever the folder had to be.
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             listener.Listen(2);
 
             acceptThread = new Thread(AcceptLoop) { IsBackground = true, Name = "clippy-ipc" };
             acceptThread.Start();
-            Console.WriteLine($"Hotkeys: IPC listening on {SocketPath} (--save-short / --save-long / --stop).");
+            Console.WriteLine($"Hotkeys: IPC listening on {path} (--save-short / --save-long / --stop).");
         }
-        catch (Exception ex) when (ex is SocketException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is SocketException or IOException or UnauthorizedAccessException or ArgumentException)
         {
-            Console.WriteLine($"Hotkeys: could not listen on {SocketPath} ({ex.Message}); " +
+            // An ArgumentException is a path that is too long for a socket.
+            Console.WriteLine($"Hotkeys: could not listen on {path} ({ex.Message}); " +
                 "use the hotkeys or SIGUSR1/SIGUSR2 instead.");
+            return;
+        }
+
+        try
+        {
+            File.Delete(SocketPaths[1]);
+            File.CreateSymbolicLink(SocketPaths[1], path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Another account's. Only a client of an earlier version misses it.
         }
     }
 
@@ -211,18 +224,17 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// <summary>The client half, used by the --save-short / --save-long / --stop flags.</summary>
     public static string? SendCommand(string command)
     {
-        if (!File.Exists(SocketPath))
+        using var client = ConnectToRecorder();
+        if (client is null)
         {
-            Console.WriteLine($"IPC: no recorder is listening on {SocketPath}. Start Clippy first (it prints this socket path on startup).");
+            Console.WriteLine($"IPC: no recorder is listening on {SocketPaths[0]}. Start Clippy first (it prints this socket path on startup).");
             return null;
         }
 
         try
         {
-            using var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             client.ReceiveTimeout = 60_000; // an export can take seconds; the reply is worth waiting for
             client.SendTimeout = 5000;
-            client.Connect(new UnixDomainSocketEndPoint(SocketPath));
             var request = System.Text.Encoding.UTF8.GetBytes(command + "\n");
             var sent = 0;
             while (sent < request.Length)
@@ -248,9 +260,27 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         }
         catch (Exception ex) when (ex is SocketException or IOException)
         {
-            Console.WriteLine($"IPC: could not reach the recorder on {SocketPath} ({ex.Message}).");
+            Console.WriteLine($"IPC: the recorder did not answer ({ex.Message}).");
             return null;
         }
+    }
+
+    private static Socket? ConnectToRecorder()
+    {
+        foreach (var path in SocketPaths)
+        {
+            var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            try
+            {
+                client.Connect(new UnixDomainSocketEndPoint(path));
+                return client;
+            }
+            catch (Exception ex) when (ex is SocketException or IOException or ArgumentException)
+            {
+                client.Dispose(); // nobody there, or another account's
+            }
+        }
+        return null;
     }
 
     // In a field, because a registration that is collected ends.
@@ -1077,7 +1107,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         if (listener is not null)
         {
             try { listener.Close(); } catch (Exception) { /* already closed */ }
-            try { File.Delete(SocketPath); } catch (Exception) { /* never bound, or taken over */ }
+            foreach (var path in SocketPaths)
+                try { File.Delete(path); } catch (Exception) { /* another account's */ }
         }
         foreach (var signal in signals)
             signal.Dispose();

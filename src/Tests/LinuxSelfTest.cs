@@ -21,6 +21,7 @@ internal static partial class LinuxSelfTest
         failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
         failures += Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
         failures += Check("portal: the lock screen is recognised", LockScreen);
+        failures += Check("ipc: clients of this and of an earlier version reach each other's recorder", CommandSocket);
         failures += Check("hotkeys: the portal's shortcuts save clips, and come back with a new portal", PortalKeys);
         failures += Check("hotkeys: SIGUSR1 and SIGUSR2 save a clip on an ordinary thread", SignalsSaveClips);
         failures += Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
@@ -398,6 +399,42 @@ internal static partial class LinuxSelfTest
     private static void Own(LinuxDbus bus, string name) =>
         bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su",
             w => { w.WriteString(name); w.UInt32(0); }, 5000);
+
+    private static string? CommandSocket()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
+        var paths = LinuxHotkeyService.SocketPaths;
+        var own = Path.Combine(folder, "own", "ipc.sock");
+        var former = Path.Combine(folder, "former.sock");
+        Directory.CreateDirectory(Path.Combine(folder, "own"));
+        try
+        {
+            LinuxHotkeyService.SocketPaths = [own, former];
+            var service = new LinuxHotkeyService(trigger => $"OK {trigger}", new ClippyConfig());
+            service.StartIpc();
+            LinuxHotkeyService.SocketPaths = [own, "/nowhere"];
+            if (LinuxHotkeyService.SendCommand("SHORT") != "Short")
+                return "no answer to a client of this version";
+            LinuxHotkeyService.SocketPaths = [former, "/nowhere"];
+            if (LinuxHotkeyService.SendCommand("LONG") != "Long")
+                return "no answer to a client of an earlier version";
+            LinuxHotkeyService.SocketPaths = [own, former];
+            service.Dispose();
+            if (Directory.GetFileSystemEntries(folder, "*.sock", SearchOption.AllDirectories) is [var left, ..])
+                return $"{left} was left behind";
+
+            LinuxHotkeyService.SocketPaths = [former, "/nowhere"];
+            using var earlier = new LinuxHotkeyService(trigger => $"OK {trigger}", new ClippyConfig());
+            earlier.StartIpc();
+            LinuxHotkeyService.SocketPaths = [own, former];
+            return LinuxHotkeyService.SendCommand("SHORT") == "Short" ? null : "no answer from a recorder of an earlier version";
+        }
+        finally
+        {
+            LinuxHotkeyService.SocketPaths = paths;
+            Directory.Delete(folder, recursive: true);
+        }
+    }
 
     private static readonly Dictionary<string, (string, Action<DbusWriter>)> nothing = [];
 

@@ -102,9 +102,9 @@ if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
 
 // One recorder at a time. The client flags above were answered by the RUNNING recorder and
 // already returned, so the only launches left here are recorder runs -- and a second one must
-// not kill the first one's IPC socket or wipe its disk spool below. The lock lives on Linux
-// (flock on /tmp/clippy-instance.lock) and in a named mutex on Windows, where only the runs that
-// record take it: --self-update and the diagnostics do not touch the spool.
+// not kill the first one's IPC socket or wipe its disk spool below. The lock is a locked file on
+// Linux and a named mutex on Windows, where only the runs that record take it: --self-update and
+// the diagnostics do not touch the spool.
 //
 // A handoff launch (--updated after an update, --restart-handoff from the tray's Restart) is a
 // different second launch: its own predecessor started it and is STILL ALIVE, holding the lock
@@ -125,6 +125,7 @@ if (!LinuxSingleInstance.TryAcquireWithTimeout(handoff ? TimeSpan.FromSeconds(5)
     return 0;
 }
 var ownsSpool = true;
+LinuxUserFolder.RemoveFormerSpool();
 #else
 var ownsSpool = args.All(IsRunOption) || args.FirstOrDefault() == "--record";
 if (ownsSpool && !WindowsSingleInstance.TryAcquire(handoff ? TimeSpan.FromSeconds(30) : TimeSpan.Zero))
