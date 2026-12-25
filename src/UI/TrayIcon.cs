@@ -576,7 +576,7 @@ public sealed partial class TrayIcon : IDisposable
             if (mouseMessage is WM_RBUTTONUP or WM_CONTEXTMENU)
                 ShowContextMenu();
             else if (mouseMessage == WM_LBUTTONDBLCLK)
-                OpenOutputFolder();
+                OpenFolder(outputFolder());
 
             return 0;
         }
@@ -691,7 +691,7 @@ public sealed partial class TrayIcon : IDisposable
                 saveClip?.Invoke(config.LongClipSeconds);
                 break;
             case IDC_OPEN_FOLDER:
-                OpenOutputFolder();
+                OpenFolder(outputFolder());
                 break;
             case IDC_OPEN_LAST_CLIP:
                 OpenLastClip();
@@ -700,7 +700,7 @@ public sealed partial class TrayIcon : IDisposable
                 OpenConfig();
                 break;
             case IDC_OPEN_LOGS:
-                OpenLogsFolder();
+                OpenFolder(LogPaths.ResolveDirectory(config));
                 break;
             case IDC_CHECK_UPDATES:
                 _ = Task.Run(() => UpdateService.CheckAndReportAsync(userInitiated: true));
@@ -987,16 +987,7 @@ public sealed partial class TrayIcon : IDisposable
             return;
         }
 
-        try
-        {
-            Process.Start(new ProcessStartInfo(clip) { UseShellExecute = true });
-            Console.WriteLine($"Last clip: opened {Path.GetFileName(clip)}.");
-        }
-        catch (Exception ex) when (ex is Win32Exception or IOException)
-        {
-            Console.WriteLine($"Last clip: could not open {clip} ({ex.Message}).");
-            ShowNotification("Clippy", $"Could not open {Path.GetFileName(clip)}.");
-        }
+        OpenPath(clip);
     }
 
     /// <summary>
@@ -1129,47 +1120,41 @@ public sealed partial class TrayIcon : IDisposable
         rebindHotkeys(config);
     }
 
-    public static void OpenFolder(string folderPath)
-    {
-        string fullPath = Path.GetFullPath(folderPath);
-        if (!Directory.Exists(fullPath))
-        {
-            Directory.CreateDirectory(fullPath);
-        }
-
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = fullPath,
-            UseShellExecute = true
-        });
-    }
-
-    private void OpenOutputFolder()
+    private void OpenFolder(string folder)
     {
         try
         {
-            OpenFolder(outputFolder());
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Opening it fails as well then, and that is what the user is told.
+            Console.WriteLine($"Tray: could not create {folder} ({ex.Message}).");
+        }
+
+        OpenPath(Path.GetFullPath(folder));
+    }
+
+    /// <summary>Hands a file or folder to the program Windows opens it with.</summary>
+    private void OpenPath(string path)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
         }
         catch (Exception ex) when (ex is Win32Exception or IOException)
         {
-            Console.WriteLine($"Tray: could not open the clips folder: {ex.Message}");
+            Console.WriteLine($"Tray: could not open {path} ({ex.Message}).");
+            ShowNotification("Clippy", $"Could not open {path}.");
         }
     }
 
     private void OpenConfig()
     {
-        try
-        {
-            // Write the defaults out first, so notepad never opens an empty tab.
-            if (!File.Exists(ClippyConfig.Path))
-                config.Save();
-
-            Process.Start(new ProcessStartInfo(ClippyConfig.Path) { UseShellExecute = true });
-        }
-        catch (Exception ex) when (ex is Win32Exception or IOException)
-        {
-            Console.WriteLine($"Tray: could not open the config: {ex.Message}");
-        }
+        // Write the defaults out first, so notepad never opens an empty tab.
+        if (!File.Exists(ClippyConfig.Path))
+            config.Save();
+        OpenPath(ClippyConfig.Path);
     }
 
     /// <summary>
@@ -1228,25 +1213,6 @@ public sealed partial class TrayIcon : IDisposable
         }
 
         onExit();
-    }
-
-    /// <summary>
-    /// Opens the log folder using the system's default file manager.
-    ///
-    /// This replaces the old "Show / Hide Log" console toggle: the build is WinExe now, so there is
-    /// no console window to show -- the log files on disk ARE the diagnostics, and the menu hands
-    /// the user the folder itself.
-    /// </summary>
-    private void OpenLogsFolder()
-    {
-        try
-        {
-            OpenFolder(LogPaths.ResolveDirectory(config));
-        }
-        catch (Exception ex) when (ex is Win32Exception or IOException)
-        {
-            Console.WriteLine($"Tray: could not open the logs folder: {ex.Message}");
-        }
     }
 
     public unsafe void Dispose()
