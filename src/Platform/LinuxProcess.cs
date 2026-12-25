@@ -13,8 +13,8 @@ namespace Clippy;
 /// a moment earlier).
 ///
 /// The flip side is that no graceful shutdown runs: the recording pipelines die with the image,
-/// exactly as they would in any restart, and the next startup clears the disk spool that was
-/// left behind. The single-instance lock should still be released before the call; the descriptors
+/// exactly as they would in any restart, and the disk spool goes with its descriptors.
+/// The single-instance lock should still be released before the call; the descriptors
 /// that would otherwise outlive this image are closed by the exec itself (see
 /// <see cref="CloseDescriptorsOnExec"/>).
 /// </summary>

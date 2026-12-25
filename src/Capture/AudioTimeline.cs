@@ -36,7 +36,8 @@ internal sealed class AudioTimeline
     public const double OverlapThresholdSeconds = 0.12;
 
     // Between the two thresholds the distance is jitter and drift. Jitter has the same average in every
-    // ten seconds, whatever the driver stamps its packets with, so when the average moves that is drift.
+    // thousand packets, five or ten seconds of sound, whatever the driver stamps them with, so when the
+    // average moves that is drift.
     private const int DriftPackets = 1000;
     private const double DriftStepSeconds = 0.005;
 
