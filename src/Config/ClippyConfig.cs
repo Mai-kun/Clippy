@@ -66,13 +66,6 @@ public sealed class ClippyConfig
 
 
     /// <summary>
-    /// Start with the console hidden, living only in the tray. False by default: while the recorder
-    /// is being developed the log is the whole point, and a process that vanishes into the tray
-    /// looks identical to one that crashed on startup.
-    /// </summary>
-    public bool StartMinimizedToTray { get; set; } = true;
-
-    /// <summary>
     /// Which video encoder runs. "nvenc_direct" (the default) is the native bridge: the captured
     /// texture goes into NVENC where it already sits, so nothing is copied out of VRAM and no ffmpeg
     /// process is started at all.
@@ -205,17 +198,6 @@ public sealed class ClippyConfig
 
     /// <summary>Where config.json is looked up: beside the binary, not the current directory.</summary>
     public static string Path => System.IO.Path.Combine(AppContext.BaseDirectory, "config.json");
-
-    private static readonly JsonSerializerOptions SerializerOptions = new()
-    {
-        WriteIndented = true,
-        TypeInfoResolver = ClippyConfigContext.Default,
-        // config.example.json ships commented, because a config file you cannot explain is a config
-        // file nobody edits. Both options are needed for that: a // line is a comment, and the
-        // trailing comma after the last entry is a comma the reader would otherwise reject.
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-    };
 
     private static readonly JsonDocumentOptions DocumentOptions = new()
     {
@@ -650,10 +632,9 @@ public sealed class ClippyConfig
 /// </summary>
 [JsonSourceGenerationOptions(
     WriteIndented = true,
-    // These belong to the CONTEXT, not to SerializerOptions: Deserialize is handed
-    // ClippyConfigContext.Default.ClippyConfig, whose options come from this attribute alone.
-    // Setting them on a separate JsonSerializerOptions would look right and do nothing, and the
-    // commented config.example.json would then fail to load with a confusing parse error.
+    // config.example.json ships commented, because a config file you cannot explain is a config file
+    // nobody edits. Deserialize takes its options from this attribute alone, so a separate
+    // JsonSerializerOptions would look right and do nothing.
     ReadCommentHandling = JsonCommentHandling.Skip,
     AllowTrailingCommas = true,
     // A null is a value of the wrong type like any other: reported, and its default used instead.
