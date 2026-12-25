@@ -17,14 +17,15 @@ internal static class CrashLog
     {
         try
         {
+            // The console first: it is free, covers the case where it is not hidden, and is all that is
+            // left when the file cannot be written.
+            Console.Error.WriteLine($"[clippy] {message}");
+
             Directory.CreateDirectory(LogPaths.LogsDirectory);
             LogPaths.AppendCapped(
                 Path,
                 $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {UpdateService.CurrentVersion} {message}" +
                 Environment.NewLine + Environment.NewLine);
-
-            // Also on the console, which is free and covers the case where it is not hidden.
-            Console.Error.WriteLine($"[clippy] {message}");
         }
         catch
         {
