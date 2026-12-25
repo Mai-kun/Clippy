@@ -289,7 +289,6 @@ private static void FolderPickerApartment()
             throw new InvalidOperationException($"{label}: expected {expected}, got {actual}");
     }
 
-
     /// <summary>
     /// The configured custom notification sound is resolved the way the config documents it: a
     /// relative path is anchored to the executable's folder -- never to the current directory, which
@@ -367,7 +366,6 @@ private static void FolderPickerApartment()
             throw new InvalidOperationException(
                 $"{label}: expected {(expected is null ? "null" : $"'{expected}'")}, got {(actual is null ? "null" : $"'{actual}'")}");
     }
-
 
     private static void Dxgi()
     {

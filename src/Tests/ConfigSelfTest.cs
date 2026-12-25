@@ -289,7 +289,6 @@ internal static class ConfigSelfTest
             Expect(ClippyConfig.LoadFrom(path).MaxClipsFolderSizeGB, 10, "limit beside an unknown codec"));
     }
 
-
     /// <summary>
     /// The quota deletes for good, and the folder it works in may be the user's own video library.
     /// Every foreign file here is older than every clip, so a quota that goes by extension or by a
