@@ -82,7 +82,7 @@
 | `CustomSoundPath` | `""` | Свой звук уведомления (`.wav`); пусто или файл не найден = встроенный в `Clippy.exe` звук |
 | `NotificationType` | `overlay` | Стиль уведомления о сохранении клипа: `overlay` (плашка Medal / ShadowPlay), `windows_toast` (системный тост без звука) или `none` (только звук) |
 | `CheckForUpdates` | `true` | Фоновая проверка обновлений на GitHub при старте |
-| `VideoEncoder` | `nvenc_direct` | Энкодер: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `libx264` |
+| `VideoEncoder` | `nvenc_direct` | Энкодер: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `h264_qsv` (Intel) / `h264_amf` (AMD) / `libx264` (процессор). На Windows всем, кроме первого, нужен ffmpeg. На Linux `libx264` — это процессор, а любое другое значение — NVENC |
 | `VideoCodec` | `hevc` | Видеокодек: `hevc` (H.265, в 2 раза эффективнее) / `h264` |
 | `VideoBitrateMbps` | `6` | Целевой битрейт видео в Мбит/с (диапазон 2–50) |
 | `MaxClipsFolderSizeGB` | `0` | Лимит диска для клипов, ГБ. `0` = без лимита (10 / 20 / 30 / 50) |
@@ -143,7 +143,7 @@ Clippy непрерывно хранит историю за последние 
 | **Short Clip Duration** | переключение длительности короткого клипа: 15 / 30 / 60 секунд |
 | **Long Clip Duration** | переключение длительности длинного клипа: 1 / 2 / 3 / 5 минут |
 | **Video Bitrate** | выбор битрейта: от 2 до 50 Мбит/с; в каждой строке указан размер минуты клипа |
-| **Video Encoder** | выбор энкодера: `nvenc_direct` (0-copy VRAM), `h264_nvenc` или `libx264` |
+| **Video Encoder** | выбор энкодера. Windows: `nvenc_direct` (0-copy VRAM), `h264_nvenc` или `libx264`. Linux: NVENC или процессор. Строка, которой нужен ffmpeg, остаётся серой, пока его нет |
 | **Video Codec** | выбор кодека: `HEVC (H.265)` или `H.264` |
 | **Short Clip Hotkey** | независимый выбор горячей клавиши (F1–F12, NumPad 0–9) |
 | **Long Clip Hotkey** | независимый выбор горячей клавиши (F1–F12, NumPad 0–9) |

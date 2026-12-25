@@ -17,6 +17,7 @@ internal static class TraySelfTest
         failures += Check("Tray: a key that saves the other clip is refused", TakenKeys);
         failures += Check("Tray: a storage limit names what it deletes", LimitTexts);
         failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
+        failures += Check("Tray: only encoders that can run are offered", Encoders);
 #if LINUX
         failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
         failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
@@ -109,7 +110,8 @@ internal static class TraySelfTest
         menu.Click(rows.Single(r => r.Label.StartsWith("12 Mbps", StringComparison.Ordinal)).Id);
         Expect(File.ReadAllText(path), "{ \"VideoBitrateMbps\": 12 } // mine", "file after a click");
 
-        var settings = rows.Where(r => r is { Setting: true, Enabled: true }).ToList();
+        // The codecs come before the encoders that rule one of them out.
+        var settings = rows.Where(r => r is { Setting: true, Enabled: true }).OrderByDescending(r => r.Id).ToList();
         var refused = new List<string>();
         foreach (var row in settings)
         {
@@ -134,6 +136,68 @@ internal static class TraySelfTest
 
         static string Values(ClippyConfig config) =>
             System.Text.Json.JsonSerializer.Serialize(config, ClippyConfigContext.Default.ClippyConfig);
+    });
+
+    /// <summary>
+    /// ffmpeg is not part of the download. Without it an encoder that needs it is greyed and says so, and
+    /// the mark is on what is going to run.
+    /// </summary>
+    private static void Encoders() => InFolder(folder =>
+    {
+        var name = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+        var programs = Directory.CreateDirectory(Path.Combine(folder, "programs")).FullName;
+        var path = $"{Path.Combine(folder, "missing")}{Path.PathSeparator}{Path.PathSeparator}\"{programs}\"";
+        Expect(FfmpegLocator.IsIn(folder, path), false, "ffmpeg is found where there is none");
+        Expect(FfmpegLocator.IsIn(folder, null), false, "ffmpeg is found without a PATH");
+        File.WriteAllText(Path.Combine(programs, name), "");
+        Expect(FfmpegLocator.IsIn(folder, path), true, "ffmpeg is found in a folder of PATH");
+        Expect(FfmpegLocator.IsIn(programs, null), true, "ffmpeg is found next to the program");
+
+        if (File.Exists(Path.Combine(AppContext.BaseDirectory, name)))
+        {
+            Console.WriteLine($"       skipped the menu without ffmpeg: {name} is next to the program");
+            return;
+        }
+
+        // The encoder and codec rows: * is the mark, - is grey.
+        string Menu(string encoder)
+        {
+            var config = Path.Combine(folder, "config.json");
+            File.WriteAllText(config, $"{{ \"VideoEncoder\": \"{encoder}\" }}");
+            using var menu = new Menu(config);
+            return string.Join(" | ", menu.Rows().Where(r => r.Id is >= 1401 and <= 1405).OrderBy(r => r.Id)
+                .Select(r => $"{(r.Checked ? "*" : "")}{(r.Enabled ? "" : "-")}{r.Label}"));
+        }
+
+        var before = Environment.GetEnvironmentVariable("PATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", folder);
+#if WINDOWS
+            foreach (var encoder in ClippyConfig.SupportedVideoEncoders)
+                Expect(Menu(encoder),
+                    "-NVIDIA NVENC via ffmpeg (h264_nvenc) - needs ffmpeg.exe | -CPU x264 (libx264) - needs ffmpeg.exe | " +
+                    "*Direct NVENC (0-copy VRAM, no ffmpeg) | *HEVC / H.265  (sharper at the same bitrate) | H.264  (wider compatibility)",
+                    $"menu for {encoder} without ffmpeg");
+
+            Environment.SetEnvironmentVariable("PATH", programs);
+            Expect(Menu("libx264"),
+                "NVIDIA NVENC via ffmpeg (h264_nvenc) | *CPU x264 (libx264) | Direct NVENC (0-copy VRAM, no ffmpeg) | " +
+                "-HEVC / H.265 (Direct NVENC only) | *H.264  (wider compatibility)",
+                "menu for libx264 with ffmpeg");
+#else
+            const string codecs = " | *HEVC / H.265  (sharper at the same bitrate) | H.264  (wider compatibility)";
+            Expect(Menu("h264_nvenc"), "-CPU (x264 or x265, follows Video Codec) - needs ffmpeg | *Hardware (NVIDIA NVENC)" + codecs,
+                "menu for h264_nvenc without ffmpeg");
+            Environment.SetEnvironmentVariable("PATH", programs);
+            Expect(Menu("libx264"), "*CPU (x264 or x265, follows Video Codec) | Hardware (NVIDIA NVENC)" + codecs,
+                "menu for libx264 with ffmpeg");
+#endif
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", before);
+        }
     });
 
 #if WINDOWS
@@ -248,7 +312,7 @@ internal static class TraySelfTest
         public List<Row> Rows() =>
         [
             .. LinuxTrayIcon.FlattenMenu(tray.BuildMenu()).Select(e =>
-                new Row(e.Id, e.Label, e.ToggleState == 1, Enabled: true,
+                new Row(e.Id, e.Label, e.ToggleState == 1, e.Enabled,
                     Setting: e.ToggleType is not null && e.Label != "Start with System", Toggles: e.ToggleType == "checkmark")),
         ];
 

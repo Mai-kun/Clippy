@@ -90,9 +90,8 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdLong180 = 1203;
     private const uint IdLong300 = 1204;
     private const uint IdBitrateBase = 1300;        // + index into TraySettings.BitratesMbps
-    private const uint IdEncoderDirect = 1403;
-    private const uint IdEncoderNvenc = 1401;
-    private const uint IdEncoderX264 = 1402;
+    private const uint IdEncoderHardware = 1403;
+    private const uint IdEncoderCpu = 1402;
     private const uint IdCodecHevc = 1404;
     private const uint IdCodecH264 = 1405;
     private const uint IdNotifyOverlay = 1501;
@@ -450,6 +449,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         public bool Separator;
         public string? ToggleType;       // "radio" when the entry tracks a setting
         public int ToggleState;          // 1 = the active choice
+        public bool Enabled = true;      // false = shown grey, and the panel lets nobody click it
         public List<MenuEntry> Children = [];
     }
 
@@ -492,10 +492,15 @@ internal sealed class LinuxTrayIcon : IDisposable
         root.Children.Add(Submenu(IdSubBitrate, "Video Bitrate",
             [.. TraySettings.BitratesMbps.Select((mbps, i) =>
                 RadioInt(IdBitrateBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps, mbps))]));
+        // Two rows, because there are two outcomes here: every encoder in the config but libx264 is NVENC,
+        // and which way the picture takes to it is settled when the capture starts.
+        var cpu = config.VideoEncoder == "libx264" ? 1 : 0;
+        var ffmpeg = FfmpegLocator.Present;
+        var cpuRow = RadioInt(IdEncoderCpu,
+            "CPU (x264 or x265, follows Video Codec)" + (ffmpeg ? "" : " - needs ffmpeg"), cpu, 1);
+        cpuRow.Enabled = ffmpeg;
         root.Children.Add(Submenu(IdSubEncoder, "Video Encoder",
-            RadioName(IdEncoderDirect, "Direct NVENC (0-copy VRAM, no ffmpeg)", config.VideoEncoder, "nvenc_direct"),
-            RadioName(IdEncoderNvenc, "NVIDIA NVENC via ffmpeg (h264_nvenc)", config.VideoEncoder, "h264_nvenc"),
-            RadioName(IdEncoderX264, "CPU x264 (libx264)", config.VideoEncoder, "libx264")));
+            RadioInt(IdEncoderHardware, "Hardware (NVIDIA NVENC)", cpu, 0), cpuRow));
         root.Children.Add(Submenu(IdSubCodec, "Video Codec",
             RadioInt(IdCodecHevc, "HEVC / H.265  (sharper at the same bitrate)", config.UseHevc ? 1 : 0, 1),
             RadioInt(IdCodecH264, "H.264  (wider compatibility)", config.UseHevc ? 1 : 0, 0)));
@@ -532,16 +537,12 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
 
         // Local functions cannot be overloaded in C#, so each numeric shape carries its own name:
-        // Radio for the double-valued durations, RadioInt for the whole-number settings,
-        // RadioName for the settings whose value is a string (the encoder).
+        // Radio for the double-valued durations, RadioInt for the whole-number settings.
         MenuEntry Radio(uint id, string label, double current, double choice) =>
             new() { Id = (int)id, Label = label, ToggleType = "radio", ToggleState = Math.Abs(current - choice) < 0.5 ? 1 : 0 };
 
         MenuEntry RadioInt(uint id, string label, int current, int choice) =>
             new() { Id = (int)id, Label = label, ToggleType = "radio", ToggleState = current == choice ? 1 : 0 };
-
-        MenuEntry RadioName(uint id, string label, string current, string choice) =>
-            new() { Id = (int)id, Label = label, ToggleType = "radio", ToggleState = string.Equals(current, choice, StringComparison.OrdinalIgnoreCase) ? 1 : 0 };
 
         MenuEntry Check(uint id, string label, bool current) =>
             new() { Id = (int)id, Label = label, ToggleType = "checkmark", ToggleState = current ? 1 : 0 };
@@ -700,7 +701,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
 
         Prop("label", "s", x => x.String(entry.Label));
-        Prop("enabled", "b", x => x.Bool(true));
+        Prop("enabled", "b", x => x.Bool(entry.Enabled));
         Prop("visible", "b", x => x.Bool(true));
         if (entry.Children.Count > 0)
             Prop("children-display", "s", x => x.String("submenu"));
@@ -862,9 +863,8 @@ internal sealed class LinuxTrayIcon : IDisposable
             case IdLong120: Save("Long clip duration 2 m", c => c.LongClipSeconds = 120); break;
             case IdLong180: Save("Long clip duration 3 m", c => c.LongClipSeconds = 180); break;
             case IdLong300: Save("Long clip duration 5 m", c => c.LongClipSeconds = 300); break;
-            case IdEncoderDirect: SaveEncoding("Video encoder Direct NVENC", c => c.VideoEncoder = "nvenc_direct"); break;
-            case IdEncoderNvenc: SaveEncoding("Video encoder h264_nvenc", c => c.VideoEncoder = "h264_nvenc"); break;
-            case IdEncoderX264: SaveEncoding("Video encoder libx264", c => c.VideoEncoder = "libx264"); break;
+            case IdEncoderHardware: SaveEncoding("Video encoder NVENC", c => c.VideoEncoder = "nvenc_direct"); break;
+            case IdEncoderCpu: SaveEncoding("Video encoder CPU", c => c.VideoEncoder = "libx264"); break;
             case IdCodecHevc: SaveEncoding("Video codec HEVC", c => c.VideoCodec = "hevc"); break;
             case IdCodecH264: SaveEncoding("Video codec H.264", c => c.VideoCodec = "h264"); break;
             case IdNotifyOverlay:
@@ -1167,7 +1167,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 continue;
             }
             if (previous.Label != entry.Label || previous.ToggleType != entry.ToggleType ||
-                previous.ToggleState != entry.ToggleState)
+                previous.ToggleState != entry.ToggleState || previous.Enabled != entry.Enabled)
                 propertyUpdates.Add(entry);
             if (!previous.Children.Select(c => c.Id).SequenceEqual(entry.Children.Select(c => c.Id)))
                 structureChanged = true;

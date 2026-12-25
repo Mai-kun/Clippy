@@ -9,40 +9,23 @@ namespace Clippy;
 /// </summary>
 internal static class FfmpegLocator
 {
-    private static string? resolved;
+    private static readonly string FileName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
 
     /// <summary>
-    /// The full path of a bundled ffmpeg.exe, or null when there is none next to the binary.
+    /// What to hand to ProcessStartInfo: the full path of the copy next to the binary when there is one,
+    /// else the bare "ffmpeg" for the system PATH. Looked up every time: somebody who is told that ffmpeg
+    /// is missing puts it there while the program runs.
     /// </summary>
-    public static string? BundledPath => Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
+    public static string Executable =>
+        Path.Combine(AppContext.BaseDirectory, FileName) is var bundled && File.Exists(bundled) ? bundled : "ffmpeg";
 
-    /// <summary>
-    /// What to hand to ProcessStartInfo: the bundled executable's full path when it exists, else the
-    /// bare "ffmpeg" for the system PATH. Resolved once, because the answer cannot change mid-run and
-    /// File.Exists per capture would be a pointless syscall.
-    /// </summary>
-    public static string Executable
-    {
-        get
-        {
-            if (resolved is not null)
-                return resolved;
+    /// <summary>Whether there is an ffmpeg to start. Only looks for the file, so a menu can ask.</summary>
+    public static bool Present => IsIn(AppContext.BaseDirectory, Environment.GetEnvironmentVariable("PATH"));
 
-            var bundled = BundledPath;
-            if (File.Exists(bundled))
-            {
-                Console.WriteLine($"ffmpeg: using the bundled copy at {bundled}");
-                resolved = bundled;
-            }
-            else
-            {
-                Console.WriteLine($"ffmpeg: none bundled at {bundled}, falling back to PATH");
-                resolved = "ffmpeg";
-            }
-
-            return resolved;
-        }
-    }
+    internal static bool IsIn(string programFolder, string? path) =>
+        (path ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Prepend(programFolder)
+            .Any(folder => File.Exists(Path.Combine(folder.Trim('"'), FileName)));
 
     /// <summary>
     /// The full path of a bundled ffprobe.exe, or null when there is none next to the binary.

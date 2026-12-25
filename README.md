@@ -83,7 +83,7 @@ Next to `Clippy.exe` you'll find `config.example.json` — a commented sample of
 | `CustomSoundPath` | `""` | Custom notification sound (`.wav`); empty or missing file = the sound built into `Clippy.exe` |
 | `NotificationType` | `overlay` | Save notification style: `overlay` (Medal / ShadowPlay banner), `windows_toast` (silent system toast) or `none` (sound only) |
 | `CheckForUpdates` | `true` | Check GitHub for updates on startup |
-| `VideoEncoder` | `nvenc_direct` | Encoder: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `libx264` |
+| `VideoEncoder` | `nvenc_direct` | Encoder: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `h264_qsv` (Intel) / `h264_amf` (AMD) / `libx264` (CPU). On Windows all but the first need ffmpeg. On Linux `libx264` is the CPU and every other value is NVENC |
 | `VideoCodec` | `hevc` | Video codec: `hevc` (H.265, ~2× more efficient) / `h264` |
 | `VideoBitrateMbps` | `6` | Target video bitrate in Mbps (2–50) |
 | `MaxClipsFolderSizeGB` | `0` | Disk quota for clips in GB. `0` = unlimited (10 / 20 / 30 / 50) |
@@ -144,7 +144,7 @@ Double-click the tray icon next to the clock to open the clips folder (Windows);
 | **Short Clip Duration** | short clip length: 15 / 30 / 60 seconds |
 | **Long Clip Duration** | long clip length: 1 / 2 / 3 / 5 minutes |
 | **Video Bitrate** | bitrate: 2 to 50 Mbps; every row says how large a minute of clip gets |
-| **Video Encoder** | encoder: `nvenc_direct` (0-copy VRAM), `h264_nvenc` or `libx264` |
+| **Video Encoder** | encoder. Windows: `nvenc_direct` (0-copy VRAM), `h264_nvenc` or `libx264`. Linux: NVENC or the CPU. A row that needs ffmpeg is grey until there is one |
 | **Video Codec** | codec: `HEVC (H.265)` or `H.264` |
 | **Short Clip Hotkey** | independent hotkey (F1–F12, NumPad 0–9) |
 | **Long Clip Hotkey** | independent hotkey (F1–F12, NumPad 0–9) |

@@ -50,6 +50,7 @@ public sealed partial class TrayIcon : IDisposable
     private const uint MF_SEPARATOR = 0x00000800;
     private const uint MF_POPUP = 0x00000010;
     private const uint MF_CHECKED = 0x00000008;
+    private const uint MF_GRAYED = 0x00000001;
     private const uint TPM_RIGHTBUTTON = 0x0002;
     private const uint TPM_RETURNCMD = 0x0100;
 
@@ -820,39 +821,45 @@ public sealed partial class TrayIcon : IDisposable
     private void AppendSettingsMenus(nint menu)
     {
         var shortClip = Submenu(menu, "Short Clip Duration",
-            (IDC_SHORT_15, "15 seconds", config.ShortClipSeconds == 15),
-            (IDC_SHORT_30, "30 seconds", config.ShortClipSeconds == 30),
-            (IDC_SHORT_60, "60 seconds", config.ShortClipSeconds == 60));
+            new(IDC_SHORT_15, "15 seconds", config.ShortClipSeconds == 15),
+            new(IDC_SHORT_30, "30 seconds", config.ShortClipSeconds == 30),
+            new(IDC_SHORT_60, "60 seconds", config.ShortClipSeconds == 60));
 
         var longClip = Submenu(menu, "Long Clip Duration",
-            (IDC_LONG_60, "1 minute", config.LongClipSeconds == 60),
-            (IDC_LONG_120, "2 minutes", config.LongClipSeconds == 120),
-            (IDC_LONG_180, "3 minutes", config.LongClipSeconds == 180),
-            (IDC_LONG_300, "5 minutes", config.LongClipSeconds == 300));
+            new(IDC_LONG_60, "1 minute", config.LongClipSeconds == 60),
+            new(IDC_LONG_120, "2 minutes", config.LongClipSeconds == 120),
+            new(IDC_LONG_180, "3 minutes", config.LongClipSeconds == 180),
+            new(IDC_LONG_300, "5 minutes", config.LongClipSeconds == 300));
 
         var bitrate = Submenu(menu, "Video Bitrate", [.. TraySettings.BitratesMbps
-            .Select((mbps, i) => (BitrateIdBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps == mbps))]);
+            .Select((mbps, i) => new Row(BitrateIdBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps == mbps))]);
 
+        // The program does not come with ffmpeg. Without it these two rows could only stop the recording,
+        // so they say what they need, and what is marked is the one encoder that is left.
+        var ffmpeg = FfmpegLocator.Present;
+        var needs = ffmpeg ? "" : " - needs ffmpeg.exe";
+        var direct = config.VideoEncoder == "nvenc_direct" || !ffmpeg;
         var encoder = Submenu(menu, "Video Encoder",
-            (IDC_ENCODER_DIRECT, "Direct NVENC (0-copy VRAM, no ffmpeg)", config.VideoEncoder == "nvenc_direct"),
-            (IDC_ENCODER_NVENC, "NVIDIA NVENC via ffmpeg (h264_nvenc)", config.VideoEncoder == "h264_nvenc"),
-            (IDC_ENCODER_X264, "CPU x264 (libx264)", config.VideoEncoder == "libx264"));
+            new(IDC_ENCODER_DIRECT, "Direct NVENC (0-copy VRAM, no ffmpeg)", direct),
+            new(IDC_ENCODER_NVENC, $"NVIDIA NVENC via ffmpeg (h264_nvenc){needs}", !direct && config.VideoEncoder == "h264_nvenc", ffmpeg),
+            new(IDC_ENCODER_X264, $"CPU x264 (libx264){needs}", !direct && config.VideoEncoder == "libx264", ffmpeg));
 
         // The codec is a separate question from the encoder: NVENC speaks both, and only the direct
         // bridge can be told which one to open. HEVC carries about twice the detail per bit, so the
         // same picture survives roughly half the bitrate -- which is what halves the RAM head and the
-        // clip size. The encoder submenu above says nothing about this, so the two stay separate.
+        // clip size. Through ffmpeg the clips are H.264 whatever the config says.
         var codec = Submenu(menu, "Video Codec",
-            (IDC_CODEC_HEVC, "HEVC / H.265  (sharper at the same bitrate)", config.UseHevc),
-            (IDC_CODEC_H264, "H.264  (wider compatibility)", !config.UseHevc));
+            new(IDC_CODEC_HEVC, direct ? "HEVC / H.265  (sharper at the same bitrate)" : "HEVC / H.265 (Direct NVENC only)",
+                direct && config.UseHevc, direct),
+            new(IDC_CODEC_H264, "H.264  (wider compatibility)", !direct || !config.UseHevc));
 
         // How a saved clip is announced. The overlay is the Medal / ShadowPlay-style game card;
         // the toast is the plain (now silent) Windows balloon; Sound Only shows nothing and lets the
         // built-in sound be the whole feedback.
         var notifications = Submenu(menu, "Notifications",
-            (IDC_NOTIFY_OVERLAY, "Game Overlay (Medal style)", config.UseOverlayNotification),
-            (IDC_NOTIFY_TOAST, "Windows Toast", config.UseWindowsToastNotification),
-            (IDC_NOTIFY_NONE, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification));
+            new(IDC_NOTIFY_OVERLAY, "Game Overlay (Medal style)", config.UseOverlayNotification),
+            new(IDC_NOTIFY_TOAST, "Windows Toast", config.UseWindowsToastNotification),
+            new(IDC_NOTIFY_NONE, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification));
 
         // Two independent submenus instead of three presets. The binding currently in force is named in
         // the title and carries the check mark, so the answer to "what is F9 doing right now?" is on
@@ -862,7 +869,7 @@ public sealed partial class TrayIcon : IDisposable
         var longKey = AppendHotkeySubmenu(menu, "Long Clip Hotkey", isShort: false);
 
         var quota = Submenu(menu, "Clips Storage Limit", [.. ClippyConfig.SupportedClipLimitsGB
-            .Select((gb, i) => (LimitIdBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB == gb))]);
+            .Select((gb, i) => new Row(LimitIdBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB == gb))]);
 
         var audioDevicesMenu = AppendAudioSubmenu(menu);
 
@@ -988,11 +995,14 @@ public sealed partial class TrayIcon : IDisposable
         ShowNotification("Clippy", notice ?? $"Audio device set to: {deviceName}");
     }
 
-    private nint Submenu(nint parent, string title, params (uint Id, string Text, bool Checked)[] items)
+    /// <summary>A row of a submenu. One that is not enabled is shown grey and cannot be clicked.</summary>
+    private readonly record struct Row(uint Id, string Text, bool Checked, bool Enabled = true);
+
+    private nint Submenu(nint parent, string title, params Row[] rows)
     {
         var sub = CreatePopupMenu();
-        foreach (var (id, text, checked_) in items)
-            AppendMenu(sub, MF_STRING | (checked_ ? MF_CHECKED : 0), id, text);
+        foreach (var row in rows)
+            AppendMenu(sub, MF_STRING | (row.Checked ? MF_CHECKED : 0) | (row.Enabled ? 0 : MF_GRAYED), row.Id, row.Text);
 
         AppendMenu(parent, MF_POPUP, (nuint)sub, title);
         return sub;
