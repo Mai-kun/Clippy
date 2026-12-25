@@ -619,7 +619,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// <summary>
     /// Writes the last <paramref name="durationSeconds"/> still held in the rings to an MP4 file.
     /// Step-for-step the ScreenCapture.ExportClip algorithm: staleness, free space, hybrid slices,
-    /// keyframe snap, one shared zero, silence padding, Mp4Writer, notifications, quota.
+    /// ClipBuilder, notifications, quota.
     /// </summary>
     public string? ExportClip(double durationSeconds)
     {
@@ -688,130 +688,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
         var audioPackets = DiskSpooler.SliceHybrid(audioRing!, audioSpool, from, to);
 
-        // An empty audio slice produces a VIDEO-ONLY mp4, not a refusal, exactly as on Windows.
-        if (videoPackets.Count == 0)
+        // An empty audio slice gives a clip without sound, not a refusal, exactly as on Windows.
+        var clip = ClipBuilder.Build(new StreamFormat(sps, pps, vps, pipeline.Width, pipeline.Height), videoPackets, audioPackets);
+        if (clip is null)
         {
-            Console.WriteLine("Export: video slice is empty, nothing to write.");
             ReleaseExportMemory();
             return NotSaved("Nothing has been recorded yet");
         }
-
-        var audioMissing = audioPackets.Count == 0;
-        Console.WriteLine($"Export: video slice {videoPackets.Count} pkts, " +
-            $"clock [{videoPackets[0].CaptureClockSeconds:F3} .. {videoPackets[^1].CaptureClockSeconds:F3}] s, " +
-            $"first is keyframe: {(videoPackets[0].IsKeyframe ? "True" : "False")}");
-        if (audioMissing)
-            Console.WriteLine("Export: no audio in range; writing a VIDEO-ONLY clip on purpose.");
-        else
-            Console.WriteLine($"Export: audio slice {audioPackets.Count} pkts, " +
-                $"clock [{audioPackets[0].CaptureClockSeconds:F3} .. {audioPackets[^1].CaptureClockSeconds:F3}] s");
-
-        // KNOWN AND EXPECTED: the clip advances to the first keyframe at or after the requested
-        // start, because a slice beginning on a P/B frame decodes as garbage until the next I-frame.
-        var start = videoPackets.FindIndex(p => p.IsKeyframe);
-        if (start < 0)
-        {
-            Console.WriteLine("Export: no keyframe in the requested window, refusing to write.");
-            ReleaseExportMemory();
-            return NotSaved("Nothing has been recorded yet");
-        }
-
-        var writer = new Mp4Writer();
-        writer.SetParameterSets(sps, pps, vps);
-        writer.SetDimensions(pipeline.Width, pipeline.Height);
-
-        // The encoder tells us which NAL classification applies: a VPS exists exactly when HEVC.
-        var hevc = vps is not null;
-
-        var videoTimes = new List<double>();
-        foreach (var packet in videoPackets.Skip(start))
-        {
-            if (!IsPictureNal(packet.Span, hevc))
-                continue;
-            videoTimes.Add(packet.CaptureClockSeconds);
-        }
-
-        var alignment = TrackAligner.Align(videoTimes, audioPackets.Select(p => p.CaptureClockSeconds).ToList());
-        Console.WriteLine($"[align] t0 (shared zero) = {alignment.Zero:F3} s, video {alignment.VideoTimes.Count} pictures, " +
-            $"audio {alignment.AudioTimes.Count} frames, lead-in {alignment.AudioLeadIn * 1000:F0} ms");
-
-        // One MP4 sample per access unit: the non-VCL NALs that PRECEDE a VCL belong to it.
-        var pending = new List<ReadOnlyMemory<byte>>();
-        var timeIndex = 0;
-        foreach (var packet in videoPackets.Skip(start))
-        {
-            var isVcl = IsPictureNal(packet.Span, hevc);
-            pending.Add(packet.Data.AsMemory(0, packet.Length));
-
-            if (isVcl && timeIndex < alignment.VideoTimes.Count)
-            {
-                writer.AddVideoSample(pending, alignment.VideoTimes[timeIndex++], packet.IsKeyframe);
-                pending.Clear();
-            }
-            else if (isVcl)
-            {
-                pending.Clear();
-            }
-        }
-
-        // The clip's zero is ALWAYS the video keyframe: audio recorded before it is DROPPED, and
-        // silence is inserted only when the first surviving audio packet is still after it.
-        var t0 = alignment.Zero;
-        var finalAudio = new List<byte[]>();
-        var finalAudioTimes = new List<double>();
-        var droppedAudioPackets = 0;
-        foreach (var packet in audioPackets)
-        {
-            var relative = packet.CaptureClockSeconds - t0;
-            if (relative < 0)
-            {
-                droppedAudioPackets++;
-                continue;
-            }
-
-            finalAudio.Add(packet.Span.ToArray());
-            finalAudioTimes.Add(relative);
-        }
-
-        var leadIn = finalAudioTimes.Count > 0 ? finalAudioTimes[0] : 0.0;
-        Console.WriteLine($"Export: t0 = video keyframe at {t0:F3}s; dropped {droppedAudioPackets} " +
-            $"audio packets recorded before it; first surviving audio at {leadIn * 1000:F1} ms");
-
-        if (leadIn > 0.0005 && finalAudio.Count > 0)
-        {
-            // The canonical silent stereo AAC-LC raw block; a zeroed payload would be invalid AAC.
-            const int headerLength = 7;
-            byte[] silentPayload = [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
-            var silentFrame = new byte[headerLength + silentPayload.Length];
-            finalAudio[0].AsSpan(0, headerLength).CopyTo(silentFrame);
-            silentPayload.CopyTo(silentFrame, headerLength);
-            var secondsPerFrame = 1024.0 / 48000.0;
-            var frames = (int)Math.Ceiling(leadIn / secondsPerFrame);
-            Console.WriteLine($"Export: padding audio head with {leadIn * 1000:F0} ms of silence " +
-                $"({frames} AAC frames) so both tracks start at the same instant");
-
-            for (var k = 0; k < frames; k++)
-                writer.AddAudioSample(silentFrame, k * secondsPerFrame);
-        }
-
-        for (var i = 0; i < finalAudio.Count; i++)
-            writer.AddAudioSample(finalAudio[i], finalAudioTimes[i]);
 
         var path = PlatformClipPath.ClipPath(outputDirectory, DateTime.Now);
-        try
-        {
-            writer.BuildToFile(path);
-        }
-        catch
-        {
-            // ClipPath only hands out free names, so whatever is there now is the half this export
-            // managed to write: unplayable, and counted against the clips quota if it stayed.
-            try { File.Delete(path); } catch (Exception) { /* the error that matters is on its way */ }
-            throw;
-        }
-        Console.WriteLine($"Export: wrote {path} ({writer.SampleCount} samples)");
-
-        var clipSeconds = ActualClipSeconds(alignment);
+        clip.Writer.BuildToFile(path);
+        Console.WriteLine($"Export: wrote {path} ({clip.Writer.SampleCount} samples)");
 
         // The heap keeps a whole clip's worth of buffers until the next collection otherwise; the
         // Windows path pays the same once-per-export pause, and malloc_trim is glibc's half of the
@@ -827,7 +714,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
             // The card says what the player actually wants to know -- length and disk cost -- through
             // the shared pipeline: the same words and the same card as on Windows.
-            NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path));
+            NotificationCenter.ClipSaved(clip.Seconds, FileMegabytes(path));
 
             // After the file exists, not before: a quota check that ran first could delete the clip
             // this export is about to write.
@@ -840,34 +727,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
 
         return path;
-    }
-
-    /// <summary>Same NAL classification as ScreenCapture: pictures end an access unit, everything else rides along.</summary>
-    private static bool IsPictureNal(ReadOnlySpan<byte> nal, bool hevc)
-    {
-        if (nal.Length < 2)
-            return false;
-        return hevc ? HevcNal.IsVcl(HevcNal.Type(nal)) : (nal[0] & 0x1F) is >= 1 and <= 5;
-    }
-
-    /// <summary>The clip's real length: last sample time plus one frame interval, video track winning.</summary>
-    private static double ActualClipSeconds(TrackAlignment alignment)
-    {
-        var videoEnd = 0.0;
-        if (alignment.VideoTimes.Count > 0)
-        {
-            var last = alignment.VideoTimes[^1];
-            var frame = alignment.VideoTimes.Count > 1
-                ? (alignment.VideoTimes[^1] - alignment.VideoTimes[0]) / (alignment.VideoTimes.Count - 1)
-                : 1.0 / 25.0;
-            videoEnd = last + (frame > 0 ? frame : 1.0 / 25.0);
-        }
-
-        var audioEnd = alignment.AudioTimes.Count > 0
-            ? alignment.AudioTimes[^1] + 1024.0 / 48000.0
-            : 0.0;
-
-        return Math.Max(videoEnd, audioEnd);
     }
 
     private static double FileMegabytes(string path)

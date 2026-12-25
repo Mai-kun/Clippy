@@ -449,9 +449,9 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             }
         }
 
-        // Only a VCL NAL is a picture, so only a VCL NAL consumes a capture time. Non-VCL NALs travel
-        // with whatever picture follows them and must not shift the timeline.
-        var isVcl = type is >= 1 and <= 5;
+        // Only a picture consumes a capture time. Parameter sets and SEI travel with whatever picture
+        // follows them and must not shift the timeline.
+        var isVcl = AnnexBParser.IsPicture(data, hevc: false);
         var captureSeconds = readClockSeconds;
         if (isVcl)
         {

@@ -1,0 +1,196 @@
+using System.Buffers.Binary;
+using System.Text;
+
+namespace Clippy;
+
+/// <summary>
+/// Made-up packets through <see cref="ClipBuilder"/>, and the samples and times read back from the file
+/// it makes of them. A video unit is written here as its bytes in hex: H.264 has 65 for a keyframe, 41
+/// for another picture and 06 for a unit that is no picture; HEVC has 2601, 0201 and 4E01.
+/// </summary>
+internal static class ClipBuilderSelfTest
+{
+    private const string Stereo48 = "FFF14C80011FFC";
+    private const string Stereo44 = "FFF15080011FFC";
+    private const string Silence = "211004608C1C";
+
+    private static readonly StreamFormat H264 = new([0x67, 66, 0, 40, 1], [0x68, 1], null, 320, 240);
+
+    private static readonly StreamFormat Hevc = new(
+        Convert.FromHexString("420101016000000300900000030000030078A0"), [0x44, 1, 1], [0x40, 1, 1], 320, 240);
+
+    public static int Run()
+    {
+        var failures = 0;
+        failures += Check("clip: starts with a keyframe, and loses nothing behind it", StartsWithKeyframe);
+        failures += Check("clip: HEVC pictures are told from the other units", HevcPictures);
+        failures += Check("clip: sound from before the first picture is dropped", EarlySound);
+        failures += Check("clip: a late start of the sound is filled with silence", LateSound);
+        failures += Check("clip: no sound gives a clip without a sound track", NoSound);
+        failures += Check("clip: nothing that can be decoded gives no clip", NoKeyframe);
+        failures += Check("clip: a write that fails leaves no file behind", FailedWrite);
+        return failures;
+    }
+
+    private static string? StartsWithKeyframe()
+    {
+        var clip = ClipBuilder.Build(H264,
+            [Unit(10.0, "4101"), Unit(10.1, "0602"), Unit(10.1, "4102"),
+             Unit(10.2, "6503"), Unit(10.25, "0604"), Unit(10.26, "0704"), Unit(10.3, "4104"), Unit(10.5, "6505"), Unit(10.6, "0606")],
+            []);
+        return Compare(clip, "0:6503, 100:0604+0704+4104, 300:6505", "", seconds: 0.45);
+    }
+
+    private static string? HevcPictures()
+    {
+        var clip = ClipBuilder.Build(Hevc,
+            [Unit(10.0, "020101"), Unit(10.1, "260102"), Unit(10.1, "4E0103"), Unit(10.2, "020103")], []);
+        return Compare(clip, "0:260102, 100:4E0103+020103", "", seconds: 0.2);
+    }
+
+    private static string? EarlySound()
+    {
+        var clip = ClipBuilder.Build(H264, [Unit(10.0, "6501"), Unit(10.1, "4102")],
+            [Unit(9.9, Stereo48 + "A1"), Unit(9.99, Stereo48 + "A2"), Unit(10.0, Stereo48 + "A3"), Unit(10.19, Stereo48 + "A4")]);
+        return Compare(clip, "0:6501, 100:4102", "0:A3, 190:A4", seconds: 0.19 + (1024.0 / 48000));
+    }
+
+    private static string? LateSound()
+    {
+        // 45 ms are three frames at 48 kHz, but only two at 44.1 kHz.
+        List<StoredPacket> video = [Unit(10.0, "6501"), Unit(10.1, "4102")];
+        return Compare(ClipBuilder.Build(H264, video, [Unit(10.045, Stereo48 + "A1")]),
+                "0:6501, 100:4102", $"0:{Silence}, 21:{Silence}, 43:{Silence}, 45:A1", seconds: 0.2, silentFrames: 3)
+            ?? Compare(ClipBuilder.Build(H264, video, [Unit(10.045, Stereo44 + "A1")]),
+                "0:6501, 100:4102", $"0:{Silence}, 23:{Silence}, 45:A1", seconds: 0.2, silentFrames: 2);
+    }
+
+    private static string? NoSound() =>
+        Compare(ClipBuilder.Build(H264, [Unit(10.0, "6501")], []), "0:6501", "", seconds: 0.04)
+        ?? Compare(ClipBuilder.Build(H264, [Unit(10.0, "6501")], [Unit(9.0, Stereo48 + "A1")]), "0:6501", "", seconds: 0.04);
+
+    private static string? NoKeyframe()
+    {
+        List<StoredPacket> sound = [Unit(10.0, Stereo48 + "A1")];
+        if (ClipBuilder.Build(H264, [Unit(10.0, "4101"), Unit(10.1, "0602")], sound) is not null)
+            return "a slice without a keyframe became a clip";
+        return ClipBuilder.Build(H264, [], sound) is null ? null : "a slice without video became a clip";
+    }
+
+    private static string? FailedWrite()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"clippy-failed-write-{Environment.ProcessId}.mp4");
+        try
+        {
+            // The file is open by the time the writer finds that it has nothing to put into it.
+            new Mp4Writer().BuildToFile(path);
+            return "a clip without samples was written";
+        }
+        catch (InvalidOperationException)
+        {
+            return File.Exists(path) ? "half a clip was left behind" : null;
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    private static StoredPacket Unit(double time, string hex)
+    {
+        var data = Convert.FromHexString(hex);
+        // Buffers come from a pool, so there is always something behind the packet.
+        return new StoredPacket([.. data, 0xEE, 0xEE], data.Length, time, hex.StartsWith("65") || hex.StartsWith("2601"));
+    }
+
+    private static string? Compare(BuiltClip? clip, string video, string audio, double seconds, int silentFrames = 0)
+    {
+        if (clip is null)
+            return "no clip was built";
+
+        var file = clip.Writer.Build();
+        if (Mp4BoxWalker.Check(file) is { } broken)
+            return broken;
+        var tracks = Tracks(file);
+        var videoTrack = string.Join(", ", tracks[0].Select(s => $"{s.Milliseconds:F0}:{Units(s.Bytes)}"));
+        if (videoTrack != video)
+            return $"video is [{videoTrack}], expected [{video}]";
+        var audioTrack = tracks.Count < 2
+            ? ""
+            : string.Join(", ", tracks[1].Select(s => $"{s.Milliseconds:F0}:{Convert.ToHexString(s.Bytes)}"));
+        if (audioTrack != audio)
+            return $"audio is [{audioTrack}], expected [{audio}]";
+        if (Math.Abs(clip.Seconds - seconds) > 1e-9)
+            return $"the clip says it is {clip.Seconds} s long, expected {seconds}";
+        return clip.SilentFrames == silentFrames ? null : $"{clip.SilentFrames} silent frames, expected {silentFrames}";
+    }
+
+    /// <summary>The samples of each track, found through the tables a player would use.</summary>
+    private static List<List<(double Milliseconds, byte[] Bytes)>> Tracks(byte[] file)
+    {
+        var tracks = new List<List<(double, byte[])>>();
+        var from = 0;
+        while (Table(file, "stts", from) is { } durations)
+        {
+            var sizes = Table(file, "stsz", from)!.Value;
+            var chunk = Table(file, "stco", from)!.Value;
+            var offset = (int)Number(file, chunk + 4);
+            var samples = new List<(double, byte[])>();
+            var time = 0.0;
+            for (var entry = 0; entry < Number(file, durations); entry++)
+            {
+                for (var i = 0; i < Number(file, durations + 4 + (8 * entry)); i++)
+                {
+                    var size = (int)Number(file, sizes + 8 + (4 * samples.Count));
+                    samples.Add((time / 1000, file[offset..(offset + size)]));
+                    offset += size;
+                    time += Number(file, durations + 8 + (8 * entry));
+                }
+            }
+
+            tracks.Add(samples);
+            from = chunk;
+        }
+
+        return tracks;
+    }
+
+    /// <summary>Where the content of the next table of this kind starts, behind its version and flags.</summary>
+    private static int? Table(byte[] file, string type, int from)
+    {
+        var at = file.AsSpan(from).IndexOf(Encoding.ASCII.GetBytes(type));
+        return at < 0 ? null : from + at + 8;
+    }
+
+    private static uint Number(byte[] file, int offset) => BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(offset));
+
+    /// <summary>The units of one video sample, without the length in front of each.</summary>
+    private static string Units(byte[] sample)
+    {
+        var units = new List<string>();
+        for (var offset = 0; offset < sample.Length;)
+        {
+            var length = (int)Number(sample, offset);
+            units.Add(Convert.ToHexString(sample, offset + 4, length));
+            offset += 4 + length;
+        }
+
+        return string.Join('+', units);
+    }
+
+    private static int Check(string name, Func<string?> test)
+    {
+        string? error;
+        try
+        {
+            error = test();
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+        }
+
+        Console.WriteLine(error is null ? $"[ OK ] {name}" : $"[FAIL] {name}: {error}");
+        return error is null ? 0 : 1;
+    }
+}

@@ -35,7 +35,7 @@ internal static class Mp4WriterSelfTest
     failures += Check("mp4: stss lists exactly the keyframes", KeyframeTableIsExact, always: true);
     failures += Check("mp4: esds declares AAC-LC with the fixture's layout", AudioConfigIsLc, always: true);
     failures += Check("mp4: ffprobe sees AAC-LC and the real keyframes", ProbeSeesLcAndKeyframes);
-        return failures;
+        return failures + ClipBuilderSelfTest.Run();
     }
 
     /// <summary>

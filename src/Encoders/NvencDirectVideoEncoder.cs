@@ -189,9 +189,6 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
     private int NalType(ReadOnlySpan<byte> nal) =>
         hevc ? HevcNal.Type(nal) : nal[0] & 0x1F;
 
-    /// <summary>True when this NAL is a picture: types 1-5 for H.264, 0-31 (VCL) for HEVC.</summary>
-    private bool IsPicture(int type) => hevc ? HevcNal.IsVcl(type) : type is >= 1 and <= 5;
-
     /// <summary>
     /// Encodes one capture texture and pushes the resulting access unit into the ring.
     /// </summary>
@@ -306,14 +303,11 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
     /// <summary>One NAL unit leaving the parser.</summary>
     private void Push(ReadOnlySpan<byte> data, bool isIdr, double parserTime)
     {
-        var type = NalType(data);
         CaptureParameterSet(data, isIdr, parserTime);
 
-        // Only a picture NAL is a picture, so only a picture NAL consumes a capture time. Parameter
-        // sets and SEI travel with whatever picture follows them and must not shift the timeline --
-        // the same rule the ffmpeg drain applies, and for the same reason. The test differs by codec:
-        // H.264 slices are types 1-5, HEVC slices are every VCL type from 0 to 31.
-        var isVcl = IsPicture(type);
+        // Only a picture consumes a capture time. Parameter sets and SEI travel with whatever picture
+        // follows them and must not shift the timeline.
+        var isVcl = AnnexBParser.IsPicture(data, hevc);
         // A non-VCL NAL carries the time the parser saw it, exactly as the ffmpeg drain does. It must
         // not be stamped 0: RingBuffer.Slice selects by capture time, and a parameter set sitting
         // at zero falls outside every export window, so the clipped stream loses its own avcC data.

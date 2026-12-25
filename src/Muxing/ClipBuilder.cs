@@ -1,0 +1,102 @@
+namespace Clippy;
+
+/// <summary>What a player has to know before the first picture. A VPS exists exactly when the stream is HEVC.</summary>
+internal sealed record StreamFormat(byte[] Sps, byte[] Pps, byte[]? Vps, int Width, int Height)
+{
+    public bool Hevc => Vps is not null;
+}
+
+/// <param name="Seconds">Real length, up to the end of the last picture or sound, for the notification.</param>
+/// <param name="SilentFrames">AAC frames of silence in front of the sound, for the log.</param>
+internal sealed record BuiltClip(Mp4Writer Writer, double Seconds, int SilentFrames);
+
+/// <summary>Turns the packets of a slice of the history into the two tracks of one clip.</summary>
+internal static class ClipBuilder
+{
+    /// <summary>
+    /// The first keyframe becomes the start of the clip, for both tracks. Null when there is none, so
+    /// that nothing in the slice could be decoded. A slice without sound gives a clip without sound.
+    /// </summary>
+    public static BuiltClip? Build(StreamFormat format, List<StoredPacket> video, List<StoredPacket> audio)
+    {
+        var start = video.FindIndex(p => p.IsKeyframe);
+        if (start < 0)
+        {
+            Console.WriteLine($"Export: no keyframe in {video.Count} video packets, nothing to write.");
+            return null;
+        }
+
+        var stream = video.GetRange(start, video.Count - start);
+        var pictures = stream.Where(p => AnnexBParser.IsPicture(p.Span, format.Hevc));
+        var times = TrackAligner.Align(Times(pictures), Times(audio));
+        Console.WriteLine($"[align] video slice {Range(video)}, first keyframe at {times.Zero:F3} s, audio slice {Range(audio)}");
+
+        var writer = new Mp4Writer();
+        writer.SetParameterSets(format.Sps, format.Pps, format.Vps);
+        writer.SetDimensions(format.Width, format.Height);
+
+        // One sample per picture. The units that are no pictures belong to the picture behind them.
+        var unit = new List<ReadOnlyMemory<byte>>();
+        var picture = 0;
+        foreach (var packet in stream)
+        {
+            unit.Add(packet.Data.AsMemory(0, packet.Length));
+            if (!AnnexBParser.IsPicture(packet.Span, format.Hevc))
+                continue;
+            writer.AddVideoSample(unit, times.VideoTimes[picture++], packet.IsKeyframe);
+            unit.Clear();
+        }
+
+        // Sound from before the keyframe has no picture to go with it.
+        var sound = audio.Zip(times.AudioTimes).Where(p => p.Second >= 0).ToList();
+        var silentFrames = 0;
+        if (sound.Count > 0)
+        {
+            silentFrames = AddSilence(writer, sound[0].First.Span, sound[0].Second);
+            foreach (var (packet, time) in sound)
+                writer.AddAudioSample(packet.Span, time);
+        }
+
+        Console.WriteLine($"[align] {picture} pictures, {sound.Count} audio frames behind {silentFrames} silent ones, " +
+            $"{audio.Count - sound.Count} from before the keyframe dropped");
+        return new BuiltClip(writer, Seconds(times, writer.AudioSampleRate), silentFrames);
+    }
+
+    /// <summary>
+    /// Fills the track up to its first sound. A player starts both tracks at zero whatever their first
+    /// timestamps say, so a gap that is not filled would move the sound to the front.
+    /// </summary>
+    private static int AddSilence(Mp4Writer writer, ReadOnlySpan<byte> firstFrame, double until)
+    {
+        if (until <= 0.0005)
+            return 0;
+
+        // A zeroed payload is not silence but invalid AAC, and strict players mute the whole track over
+        // it. This is the stereo AAC-LC block an encoder makes of digital silence; the header, with the
+        // sample rate and the channels in it, comes from the first real frame.
+        byte[] silentFrame = [.. firstFrame[..7], 0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+        var secondsPerFrame = 1024.0 / Mp4Writer.AdtsSampleRate(firstFrame);
+        var frames = (int)Math.Ceiling(until / secondsPerFrame);
+        for (var i = 0; i < frames; i++)
+            writer.AddAudioSample(silentFrame, i * secondsPerFrame);
+        return frames;
+    }
+
+    /// <summary>
+    /// A track lasts until the END of its last sample. For video that is one average picture later, for
+    /// audio one AAC frame.
+    /// </summary>
+    private static double Seconds(TrackAlignment times, int audioSampleRate)
+    {
+        var video = times.VideoTimes;
+        var videoEnd = video[^1] + (video[^1] > 0 ? video[^1] / (video.Count - 1) : 1.0 / 25.0);
+        var audioEnd = audioSampleRate > 0 ? times.AudioTimes[^1] + 1024.0 / audioSampleRate : 0;
+        return Math.Max(videoEnd, audioEnd);
+    }
+
+    private static List<double> Times(IEnumerable<StoredPacket> packets) => packets.Select(p => p.CaptureClockSeconds).ToList();
+
+    private static string Range(List<StoredPacket> packets) => packets.Count == 0
+        ? "empty"
+        : $"[{packets[0].CaptureClockSeconds:F3} .. {packets[^1].CaptureClockSeconds:F3}] s";
+}

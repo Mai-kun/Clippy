@@ -23,6 +23,17 @@ internal sealed class AnnexBParser
 
     public AnnexBParser(bool hevc = false) => this.hevc = hevc;
 
+    /// <summary>
+    /// True for the units that carry a picture. Everything else, such as parameter sets and SEI, travels
+    /// WITH the picture behind it: it takes no capture time and becomes no sample of its own.
+    /// </summary>
+    public static bool IsPicture(ReadOnlySpan<byte> nal, bool hevc)
+    {
+        if (nal.Length < 2)
+            return false; // too short to be anything
+        return hevc ? HevcNal.IsVcl(HevcNal.Type(nal)) : (nal[0] & 0x1F) is >= 1 and <= 5;
+    }
+
     private readonly record struct StartCode(int Index, int PayloadOffset);
 
     private byte[] pending = new byte[1 << 16];
