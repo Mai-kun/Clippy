@@ -552,8 +552,15 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     private const int GrabModeAsync = 1; // 0 is GrabModeSync: every key and the mouse stay frozen after the first press
     private const int PollIn = 0x001;
 
-    // Set from the first press of a key until its release. Everything between is auto-repeat.
-    private bool shortKeyHeld, longKeyHeld;
+    /// <summary>
+    /// How long a key may go without a repeat and still count as held, as on Windows. A release can be
+    /// missed: while one of the keys is down the server reports the other as well, but only until the
+    /// first one is up.
+    /// </summary>
+    private const ulong HeldKeyMs = 2500;
+
+    // When the server last reported the key as down, 0 once it is up.
+    private ulong shortKeyDownMs, longKeyDownMs;
 
     private void StartX11()
     {
@@ -648,19 +655,14 @@ internal sealed partial class LinuxHotkeyService : IDisposable
 
                 // Keycode comparison, not keysym lookup: the keycode is what the grab was made
                 // for, and a numpad key keeps its keycode whether or not Num Lock is on.
-                var pressed = ev.Type == KeyPressType;
                 if (xShortKeycode != 0 && ev.KeyCode == xShortKeycode)
                 {
-                    var first = pressed && !shortKeyHeld;
-                    shortKeyHeld = pressed;
-                    if (first)
+                    if (IsNewPress(ev, ref shortKeyDownMs))
                         Dispatch(Trigger.Short, "X11");
                 }
                 else if (xLongKeycode != 0 && ev.KeyCode == xLongKeycode)
                 {
-                    var first = pressed && !longKeyHeld;
-                    longKeyHeld = pressed;
-                    if (first)
+                    if (IsNewPress(ev, ref longKeyDownMs))
                         Dispatch(Trigger.Long, "X11");
                 }
             }
@@ -670,12 +672,20 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         xDisplay = 0;
     }
 
+    /// <summary>False for a release, and for the auto-repeat of a key that is held.</summary>
+    private static bool IsNewPress(in XEvent ev, ref ulong downMs)
+    {
+        var before = downMs;
+        downMs = ev.Type == KeyPressType ? ev.TimeMs : 0;
+        return downMs != 0 && (before == 0 || downMs - before > HeldKeyMs);
+    }
+
     /// <summary>Ungrabs whatever is in force, then grabs the configured keys in all modifier combos.</summary>
     private unsafe void InstallGrabs(nint disp, nint root)
     {
         RemoveGrabs(disp, root);
         // The release of a key that is down right now goes with its grab.
-        shortKeyHeld = longKeyHeld = false;
+        shortKeyDownMs = longKeyDownMs = 0;
         LinuxX11.TakeErrorCount();
 
         xShortKeycode = GrabKey(disp, root, config.ShortClipHotkey);
@@ -749,7 +759,7 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         public short revents;
     }
 
-    /// <summary>The XEvent union is 192 bytes; XKeyEvent.keycode sits at offset 84 of it.</summary>
+    /// <summary>The XEvent union is 192 bytes; in an XKeyEvent the time sits at offset 56, the keycode at 84.</summary>
     [StructLayout(LayoutKind.Sequential)]
     private unsafe struct XEvent
     {
@@ -761,6 +771,15 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             {
                 fixed (byte* p = Raw)
                     return *(int*)p;
+            }
+        }
+
+        public readonly ulong TimeMs
+        {
+            get
+            {
+                fixed (byte* p = Raw)
+                    return *(ulong*)(p + 56);
             }
         }
 

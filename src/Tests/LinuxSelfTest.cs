@@ -348,7 +348,7 @@ internal static partial class LinuxSelfTest
         if (display is null)
             return null;
 
-        const nuint f8 = 0xFFC5, leftShift = 0xFFE1;
+        const nuint f8 = 0xFFC5, f9 = 0xFFC6, leftShift = 0xFFE1;
         var saved = 0;
         using var service = new LinuxHotkeyService(_ => $"clip {Interlocked.Increment(ref saved)}", new ClippyConfig());
         service.WatchX11();
@@ -379,9 +379,21 @@ internal static partial class LinuxSelfTest
         if (error is not null)
             return error;
 
+        // F9 comes down before F8 is up again, and its release goes to whatever program has the focus.
+        Key(f8, true);
+        Key(f9, true);
+        Key(f8, false);
+        Key(f9, false);
+        Thread.Sleep(3000);
+        Key(f9, true);
+        Key(f9, false);
+        Thread.Sleep(500);
+        if (saved != 6)
+            return $"{saved} clips instead of 6 after F9 was pressed during F8 and once more";
+
         display.Restart();
         keyboard = LinuxX11.TryOpenDisplay();
-        return PressAndCount("a press on the new server", 50, false, 4);
+        return PressAndCount("a press on the new server", 50, false, 7);
     }
 
     private static string? OverlayCard()
