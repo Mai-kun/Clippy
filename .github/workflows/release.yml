@@ -132,7 +132,7 @@ jobs:
           }
 
       # Clean test artifacts, debug symbols, and unneeded files so end users receive
-      # a clean directory: only Clippy.exe, clippy_nvenc.dll, config.example.json.
+      # a clean directory: only Clippy.exe, clippy_nvenc.dll, config.example.json and the licences.
       # ffmpeg is NOT bundled: Direct NVENC and Media Foundation work out of the box (~7-8 MB release).
       - name: Clean release distribution
         shell: pwsh
@@ -297,11 +297,12 @@ jobs:
           mkdir -p pkg
           cp publish-linux/Clippy pkg/Clippy
           cp src/native-linux/target/release/libclippy_linux.so pkg/libclippy_linux.so
-          cp config.example.json pkg/config.example.json
+          cp config.example.json LICENSE THIRD-PARTY-NOTICES.md pkg/
           cp installer/linux/install.sh pkg/install.sh
           cp installer/linux/uninstall.sh pkg/uninstall.sh
           chmod +x pkg/Clippy pkg/install.sh pkg/uninstall.sh pkg/libclippy_linux.so
-          # The binary, native bridge, install scripts and sample config ship: fixtures and .dbg stay out.
+          # The binary, native bridge, install scripts, sample config and licences ship: fixtures and
+          # .dbg stay out.
           tar -czf Clippy-linux-x64.tar.gz -C pkg .
           tar -tzf Clippy-linux-x64.tar.gz
           # This is a bash step, not PowerShell: a bare "archive: ..." expression line would be

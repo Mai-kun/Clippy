@@ -22,7 +22,9 @@ mkdir -p "$APP_DIR" "$BIN_DIR"
 # clips/, logs/) is never touched: an update is a copy over it.
 install -m 755 "$SRC_DIR/Clippy" "$APP_DIR/Clippy"
 [ -f "$SRC_DIR/libclippy_linux.so" ] && install -m 755 "$SRC_DIR/libclippy_linux.so" "$APP_DIR/libclippy_linux.so" || true
-[ -f "$SRC_DIR/config.example.json" ] && install -m 644 "$SRC_DIR/config.example.json" "$APP_DIR/config.example.json" || true
+for file in config.example.json LICENSE THIRD-PARTY-NOTICES.md; do
+    [ -f "$SRC_DIR/$file" ] && install -m 644 "$SRC_DIR/$file" "$APP_DIR/$file" || true
+done
 [ -f "$SRC_DIR/uninstall.sh" ] && install -m 755 "$SRC_DIR/uninstall.sh" "$APP_DIR/uninstall.sh" || true
 
 # ~/.local/bin/clippy -- the form compositor shortcuts and terminal use.

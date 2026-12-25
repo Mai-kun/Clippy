@@ -122,6 +122,8 @@
     <None Include="ffmpeg.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
           Condition="Exists('ffmpeg.exe')" />
     <None Include="..\config.example.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- Both licences ask to go with every copy. -->
+    <None Include="..\LICENSE;..\THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <!-- A real capture, committed deliberately. Mp4WriterSelfTest parses REAL SPS/PPS and compares
          real PTS against ffprobe; invented codec parameters would not exercise the paths that matter.
          These land in $(OutDir) on every build, so the local test-mp4 selftest works off a plain dotnet
