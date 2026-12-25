@@ -339,6 +339,7 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// opened once and one that takes over the number of another is noticed. Guarded by itself.
     /// </summary>
     private readonly DateTime[] evdevSeen = new DateTime[32];
+    private readonly Thread?[] evdevReaders = new Thread?[32];
 
     /// <summary>Starts a reader for every keyboard that has appeared since the last time.</summary>
     private int OpenNewKeyboards()
@@ -350,6 +351,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         {
             for (var i = 0; i < evdevSeen.Length && !stopped; i++)
             {
+                if (evdevReaders[i] is { IsAlive: true })
+                    continue; // udev renews the time of a node that stays, too
                 var path = $"/dev/input/event{i}";
                 if (!File.Exists(path))
                     continue; // the numbers have holes once something was unplugged
@@ -372,6 +375,7 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                     Name = $"clippy-evdev-{i}",
                 };
                 thread.Start();
+                evdevReaders[i] = thread;
             }
         }
         return opened;
