@@ -10,11 +10,20 @@ body:
         the logs are what makes a fix possible, so attach them if you can.
 
   - type: input
-    id: windows-version
+    id: system
     attributes:
-      label: Windows version
-      description: Settings → System → About, e.g. "Windows 11 24H2 (build 26100)".
-      placeholder: Windows 11 24H2 (build 26100)
+      label: Operating system
+      description: The version of Windows (Settings → System → About), or the Linux distribution and desktop.
+      placeholder: Windows 11 24H2 (build 26100), or Fedora 42 with KDE Plasma 6.4
+    validations:
+      required: true
+
+  - type: input
+    id: clippy-version
+    attributes:
+      label: Clippy version
+      description: If you are not sure, the last lines of `logs/update.log` name it.
+      placeholder: v1.9.0
     validations:
       required: true
 
@@ -44,10 +53,9 @@ body:
     attributes:
       label: Logs
       description: >
-        Drag and drop the log files from the `logs/` folder next to `Clippy.exe`
-        (or zip the folder first). Enable `--console` and reproduce the issue for
-        the most useful output.
-      render: shell
+        Choose "Open Logs Folder" in the tray menu, then drag the files into this field
+        (zip them if there are many). On Linux, please add the output of
+        `journalctl --user -u clippy` as well.
     validations:
       required: false
 
