@@ -61,7 +61,11 @@ To quit: right-click the tray icon → **Exit**.
 | **F8** | save a short clip | 30 seconds |
 | **F9** | save a long clip | 3 minutes |
 
-Both keys are rebindable right from the tray context menu (F1–F12, NumPad 0–9) or via `config.json`. Hotkeys are global and work over any fullscreen game.
+Both keys are rebindable right from the tray context menu (F1–F12, NumPad 0–9) or via `config.json`. Hotkeys are global and work over fullscreen games.
+
+On Windows the game receives the key as well, and it does not matter whether Shift, Ctrl or Alt is held. If F8 or F9 does something in your game (F9 is often quick load), pick another key in the tray.
+
+**If the game or its launcher runs as administrator, the hotkeys do nothing while it is in front**, without a sound or a card: Windows hides the keyboard from programs that do not have the same rights. Press Alt+Tab to get to another window and press F9 there, the last three minutes are still in memory and on disk. Or start Clippy as administrator too; the autostart shortcut does not do that.
 
 After a clip is saved, Clippy plays a short system beep in your headphones and shows a save notification: by default a compact dark banner in the top-right corner in Medal / ShadowPlay style — it doesn't steal focus or swallow clicks (never interrupts the game), fades in, stays for a couple of seconds and softly fades out showing the saved file name. Windows' own notification chime is muted, so you only hear Clippy's clean built-in sound. The style is switchable in the tray (**Notifications** menu) or via `NotificationType` in `config.json`: `overlay` (in-game banner), `windows_toast` (plain system toast, silent), or `none` (sound only).
 

@@ -40,7 +40,9 @@ body:
     id: description
     attributes:
       label: What happened?
-      description: Steps to reproduce, what you expected, and what you actually saw.
+      description: >
+        Steps to reproduce, what you expected, and what you actually saw. If a hotkey did nothing on
+        Windows, please say whether the game or its launcher runs as administrator.
       placeholder: |
         1. Started Clippy, played a game
         2. Pressed F9
