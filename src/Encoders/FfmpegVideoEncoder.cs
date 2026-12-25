@@ -83,9 +83,17 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             // ultrafast, not a quality setting for its own sake: this is a real-time recorder and a slow
             // preset drops frames on the pipe. crf 20 is visually clean for gameplay. No bitrate here on
             // purpose: a CRF target IS the quality setting, and adding -b:v would only fight it.
-            // No B-frames: pictures are timed in the order they leave the encoder, and libx265 uses them
-            // even at ultrafast.
-            return ["-c:v", encoder, "-preset", "ultrafast", "-crf", "20", "-bf", "0"];
+            // No B-frames: pictures are timed in the order they leave the encoder.
+            //
+            // Left alone, x264 keeps a picture per thread and more in hand, 25 on a common CPU. Those
+            // are the newest ones, missing from every clip, and on a still screen, which is encoded once
+            // a second, no clip could be saved at all. With zerolatency and three threads it is two. The
+            // slices zerolatency would cut are turned off: each would count as a picture here.
+            return
+            [
+                "-c:v", encoder, "-preset", "ultrafast", "-tune", "zerolatency",
+                "-x264-params", "sliced-threads=0:threads=3", "-crf", "20", "-bf", "0",
+            ];
         }
 
         // Without a forced IDR the hardware encoders ignore -force_key_frames or answer it with an
