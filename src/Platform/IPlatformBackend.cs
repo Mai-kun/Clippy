@@ -38,7 +38,7 @@ internal interface IPlatformBackend
     int RunCaptureOnly(TimeSpan? duration);
 
     /// <summary>
-    /// Runs a platform-specific diagnostic flag (--smoke, --test-nvenc-native, --test-mft-*, --audio-probe).
+    /// Runs a platform-specific diagnostic flag (--smoke, --test-nvenc-native, --audio-probe).
     /// Returns its exit code with handled = true. When none of the platform flags is present, sets
     /// handled = false so Program.cs can keep parsing the cross-platform flags; a backend that
     /// cannot run a given flag reports that instead of pretending the flag does not exist.

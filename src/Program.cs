@@ -426,9 +426,6 @@ static int PrintUsage()
     Console.WriteLine("  --test-ring                ring buffer self-test");
     Console.WriteLine("  --test-mp4                 MP4 writer self-test");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
-    Console.WriteLine("  --test-mft-audio          spike: can the system AAC encoder emit ADTS? (Windows only)");
-    Console.WriteLine("  --test-mft-video          spike: can a system H.264 MFT be driven at all? (Windows only)");
-    Console.WriteLine("  --test-mft-video-wgc      the same spike, with a live capture session running (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");
     Console.WriteLine("  --save-short, --save      ask the running recorder to save the short clip");

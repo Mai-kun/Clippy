@@ -47,6 +47,8 @@ Run these from the publish (or build) output directory; every one must exit with
 
 - Keep changes focused: one fix or feature per pull request.
 - Match the existing code style and comment where the *why* is non-obvious.
+- Video through Media Foundation was tried and dropped in favour of the direct NVENC bridge; what it
+  can and cannot do is written down in `src/Tests/MfVideoPrototype.cs` as of v1.9.0.
 - Describe what you tested in the pull request (which self-tests, with what result).
 
 ## Reporting bugs

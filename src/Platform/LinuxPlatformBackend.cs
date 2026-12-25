@@ -106,15 +106,14 @@ internal sealed class LinuxPlatformBackend : IPlatformBackend
             return result is null ? 1 : 0;
         }
 
-        string? flag = args.FirstOrDefault(a => a is "--smoke" or "--test-nvenc-native"
-            or "--test-mft-video-wgc" or "--test-mft-video" or "--test-mft-audio" or "--audio-probe");
+        string? flag = args.FirstOrDefault(a => a is "--smoke" or "--test-nvenc-native" or "--audio-probe");
         if (flag is null)
         {
             handled = false;
             return 0;
         }
 
-        Console.WriteLine($"{flag} is a Windows-only diagnostic (Media Foundation / NVENC / WASAPI); it cannot run on Linux.");
+        Console.WriteLine($"{flag} is a Windows-only diagnostic (NVENC / WASAPI); it cannot run on Linux.");
         handled = true;
         return 1;
     }

@@ -84,8 +84,6 @@
     <Compile Remove="UI\HotkeyService.cs" />
     <Compile Remove="UI\FolderPicker.cs" />
     <Compile Remove="UI\ExportNotification.cs" />
-    <Compile Remove="Tests\MfAudioPrototype.cs" />
-    <Compile Remove="Tests\MfVideoPrototype.cs" />
     <Compile Remove="Tests\SmokeTest.cs" />
     <Compile Remove="Platform\WindowsPlatformBackend.cs" />
     <Compile Remove="Platform\WindowsSingleInstance.cs" />

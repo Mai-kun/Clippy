@@ -4,7 +4,7 @@ namespace Clippy;
 
 /// <summary>
 /// The Windows implementation. It is a shell over the existing code paths, not a replacement: every
-/// method forwards to the same ScreenCapture / spike / probe entry points Program.cs used to call
+/// method forwards to the same ScreenCapture / self-test / probe entry points Program.cs used to call
 /// inline, so the capture and encoder stack behaves exactly as before this indirection existed.
 /// </summary>
 internal sealed class WindowsPlatformBackend : IPlatformBackend
@@ -104,28 +104,10 @@ internal sealed class WindowsPlatformBackend : IPlatformBackend
             return 1;
         }
 
-        if (args.Contains("--test-mft-video-wgc"))
-        {
-            handled = true;
-            return MfVideoPrototype.RunWithLiveCapture();
-        }
-
         if (args.Contains("--test-nvenc-native"))
         {
             handled = true;
             return NvencNativeSpike.Run();
-        }
-
-        if (args.Contains("--test-mft-video"))
-        {
-            handled = true;
-            return MfVideoPrototype.Run();
-        }
-
-        if (args.Contains("--test-mft-audio"))
-        {
-            handled = true;
-            return MfAudioPrototype.Run();
         }
 
         if (args.Contains("--smoke"))
