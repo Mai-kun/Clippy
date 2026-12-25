@@ -736,7 +736,7 @@ internal sealed partial class ScreenCapture : IDisposable
         audioEncoder?.Dispose();
     }
 
-    private void OnFrameArrived(Direct3D11CaptureFramePool sender, object _)
+    private void OnFrameArrived(Direct3D11CaptureFramePool _, object __)
     {
         // This runs on a WinRT-dispatched thread the CLR does not own, and an unhandled exception
         // there takes the WHOLE process down with no message and no exit code worth reading. That is
@@ -745,7 +745,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // the process was gone before any of the orderly teardown in Capture could run.
         try
         {
-            OnFrameArrivedCore(sender);
+            OnFrameArrivedCore();
         }
         catch (Exception ex)
         {
@@ -759,14 +759,15 @@ internal sealed partial class ScreenCapture : IDisposable
         }
     }
 
-    private void OnFrameArrivedCore(Direct3D11CaptureFramePool sender)
+    private void OnFrameArrivedCore()
     {
         lock (sync)
         {
-            if (disposed)
+            // Not the sender: that one can have been closed while this waited for the lock.
+            if (disposed || framePool is not { } pool)
                 return;
 
-            var frame = sender.TryGetNextFrame();
+            var frame = pool.TryGetNextFrame();
             if (frame is null)
                 return;
 
@@ -784,7 +785,7 @@ internal sealed partial class ScreenCapture : IDisposable
                 HoldFrame(null);
                 // Before the textures go: the direct encoder has one of them registered.
                 encoder?.Dispose();
-                sender.Recreate(
+                pool.Recreate(
                     direct3DDevice,
                     DirectXPixelFormat.B8G8R8A8UIntNormalized,
                     FramePoolBufferCount,
