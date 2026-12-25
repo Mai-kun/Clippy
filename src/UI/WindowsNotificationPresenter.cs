@@ -29,16 +29,12 @@ internal sealed class WindowsNotificationPresenter : INotificationPresenter, IDi
 
     public void ShowOrUpdate(NotificationPayload payload)
     {
-        var mode = config().NotificationType;
-        var isOverlay = string.Equals(mode, "overlay", StringComparison.OrdinalIgnoreCase);
-        var isToast = string.Equals(mode, "windows_toast", StringComparison.OrdinalIgnoreCase);
-        var isNone = string.Equals(mode, "none", StringComparison.OrdinalIgnoreCase);
-
-        if (isNone && !payload.ForceVisual)
-            return; // Sound Only: nothing visual unless the payload insists.
-
-        if (isOverlay || (isNone && payload.ForceVisual))
+        var settings = config();
+        if (!settings.UseWindowsToastNotification)
         {
+            if (!settings.UseOverlayNotification && !payload.ForceVisual)
+                return; // Sound Only: nothing visual unless the payload insists.
+
             if (AcquireOverlay() is { } card && card.IsReady)
             {
                 card.ShowOrUpdate(payload);

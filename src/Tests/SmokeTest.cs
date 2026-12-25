@@ -24,7 +24,6 @@ internal static class SmokeTest
         failures += Check("Export notification: winmm takes the embedded sounds", EmbeddedSounds);
         failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
         failures += Check("Overlay: layout, fade and drawn pixels", () => Expect(NotificationCardSelfTest.Run(), 0, "failed card checks"));
-        failures += Check("Clip stamp: duration rounds to the nearest second", ClipDurationRounding);
         failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
         failures += Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
         failures += Check("Audio: the timeline stays on the capture clock", () => Expect(AudioTimelineSelfTest.Run(), 0, "failed timeline checks"));
@@ -196,26 +195,6 @@ private static void FolderPickerApartment()
         Expect(stops, 2, "stops after the end of the session");
         Expect(clipsAtStop, 1, "clips written before that stop");
         Expect(UpdateService.ExportSlot.CurrentCount, 1, "free slots for the teardown");
-    }
-
-    /// <summary>
-    /// A clip the encoder closes at 29.96 s is a 30 s clip to the player. Truncating instead of
-    /// rounding printed "0:29", which reads as a recorder that came up a second short -- the exact
-    /// complaint this rounding was introduced for. AwayFromZero, so 179.96 s is 3:00 and not 2:59.
-    /// </summary>
-    private static void ClipDurationRounding()
-    {
-        Expect((int)Math.Round(29.96, MidpointRounding.AwayFromZero), 30, "29.96 s");
-        Expect((int)Math.Round(179.96, MidpointRounding.AwayFromZero), 180, "179.96 s");
-        Expect((int)Math.Round(0.4, MidpointRounding.AwayFromZero), 0, "0.4 s");
-        Expect((int)Math.Round(0.5, MidpointRounding.AwayFromZero), 1, "0.5 s (ties go up)");
-
-        Expect(NotificationCenter.ClipStamp(30), "0:30", "stamp of 30 s");
-        Expect(NotificationCenter.ClipStamp(180), "3:00", "stamp of 180 s");
-        Expect(NotificationCenter.ClipStamp(9), "0:09", "stamp of 9 s");
-        Expect(NotificationCenter.ClipStamp(60), "1:00", "stamp of 60 s");
-
-        Console.WriteLine("       29.96 s -> 0:30, 179.96 s -> 3:00");
     }
 
     private static void Expect(int actual, int expected, string label)

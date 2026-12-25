@@ -19,9 +19,11 @@ internal static class NotificationCardSelfTest
         failures += Check("Fade: in, hold, out, gone", FadeLifecycle);
         failures += Check("Fade: a new text in the middle of a fade ends up opaque", FadeInterrupted);
         failures += Check("Update card: says what is new, not how to install", UpdateSummary);
+        failures += Check("Saved card: the length rounds to the nearest second", SavedCard);
         failures += Check("Recorder cards: a recorder that saves nothing says so in Sound Only mode too", RecorderCards);
         failures += Check("Sounds: a saved clip and a refused one have a whole one each", Sounds);
 #if WINDOWS
+        failures += Check("Windows: the toast and Sound Only show no card", OtherStyles);
         failures += Check("Windows: the card lands in the corner of the monitor it was given", Placement);
         failures += Check("Windows: border, paddings and bar as drawn", Pixels);
         failures += Check("Windows: every card is opaque, whatever was shown before it", Sequence);
@@ -232,6 +234,37 @@ internal static class NotificationCardSelfTest
         Expect(UpdateService.ExtractChangeSummary("## What's Changed\n\n**Full Changelog**: https://x"), "", "notes without a change");
     }
 
+    /// <summary>
+    /// A clip the encoder closes at 29.96 s is a 30 s clip to the player. Truncating instead of
+    /// rounding printed "0:29", which reads as a recorder that came up a second short -- the exact
+    /// complaint this rounding was introduced for. AwayFromZero, so 179.96 s is 3:00 and not 2:59.
+    /// </summary>
+    private static void SavedCard()
+    {
+        var presenter = new LastCard();
+        NotificationCenter.SetPresenter(presenter);
+        try
+        {
+            foreach (var (seconds, stamp) in new[]
+                     {
+                         (29.96, "0:30"), (179.96, "3:00"), (0.4, "0:00"), (0.5, "0:01"), (2.5, "0:03"),
+                         (30, "0:30"), (180, "3:00"), (9, "0:09"), (60, "1:00"),
+                     })
+            {
+                NotificationCenter.ClipSaved(seconds, 12.4);
+                var text = presenter.Payload.Subtitle;
+                Expect((text.Split(" · ")[0], text.EndsWith("4 MB", StringComparison.Ordinal)), (stamp, true), $"card of a clip of {seconds} s, '{text}'");
+            }
+
+            NotificationCenter.ClipSaved(30, 12.4, soundIsDown: true);
+            Expect(presenter.Payload.Subtitle.EndsWith("4 MB · no sound", StringComparison.Ordinal), true, "the card says that there is no sound");
+        }
+        finally
+        {
+            NotificationCenter.SetPresenter(null);
+        }
+    }
+
     private static void RecorderCards()
     {
         var presenter = new LastCard();
@@ -260,6 +293,22 @@ internal static class NotificationCardSelfTest
 
 #if WINDOWS
     private const uint CardColor = 0x1E1E1E, BorderColor = 0x3D3D3D, TrackColor = 0x3D3D3D, AccentColor = 0x22C55E;
+
+    /// <summary>The overlay style is left out, as this would show it on the screen.</summary>
+    private static void OtherStyles()
+    {
+        var config = new ClippyConfig();
+        var toasts = new List<string>();
+        using var presenter = new WindowsNotificationPresenter(() => config, (title, text) => toasts.Add($"{title}: {text}"));
+        config.NotificationType = "windows_toast";
+        presenter.ShowOrUpdate(Plain);
+        presenter.ShowOrUpdate(Plain with { Title = "Clip Not Saved", ForceVisual = true });
+        Expect(string.Join(" / ", toasts), $"Clip Saved: {Plain.Subtitle} / Clip Not Saved: {Plain.Subtitle}", "toasts");
+
+        config.NotificationType = "none";
+        presenter.ShowOrUpdate(Plain);
+        Expect(toasts.Count, 2, "toasts after a clip in Sound Only mode");
+    }
 
     /// <summary>
     /// The second monitor of a desk starts at x=1920 or wherever the user put it. Subtracting from the

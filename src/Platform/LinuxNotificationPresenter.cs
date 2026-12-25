@@ -37,17 +37,14 @@ internal sealed class LinuxNotificationPresenter : INotificationPresenter, IDisp
 
     public void ShowOrUpdate(NotificationPayload payload)
     {
-        var mode = config().NotificationType;
-        var isOverlay = string.Equals(mode, "overlay", StringComparison.OrdinalIgnoreCase);
-        var isToast = string.Equals(mode, "windows_toast", StringComparison.OrdinalIgnoreCase);
-        var isNone = string.Equals(mode, "none", StringComparison.OrdinalIgnoreCase);
-
-        if (isNone && !payload.ForceVisual)
+        var settings = config();
+        var toast = settings.UseWindowsToastNotification;
+        if (!toast && !settings.UseOverlayNotification && !payload.ForceVisual)
             return; // Sound Only: nothing visual unless the payload insists.
 
         lock (gate)
         {
-            if (isOverlay || (isNone && payload.ForceVisual))
+            if (!toast)
             {
                 if (AcquireOverlay() is { } card && card.IsReady && card.ShowOrUpdate(payload))
                     return;
