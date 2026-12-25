@@ -40,11 +40,11 @@ internal static partial class ExportNotification
     private static readonly IntPtr s_pinnedSoundPtr = InitPinnedPointer();
 
     /// <summary>
-    /// True when this build actually carries the default sound (LogicalName DefaultSound.wav) and
-    /// it could be loaded; false means <see cref="PlayExportSaved"/> must fall back to the beep.
-    /// Exposed for the smoke test, which is the only thing that notices a botched csproj entry.
+    /// The default sound this build carries (LogicalName DefaultSound.wav); empty means
+    /// <see cref="PlayExportSaved"/> must fall back to the beep. Exposed for the smoke test, which is
+    /// the only thing that notices a botched csproj entry.
     /// </summary>
-    internal static bool HasEmbeddedSound => s_pinnedSoundPtr != IntPtr.Zero;
+    internal static ReadOnlySpan<byte> EmbeddedSound => s_defaultSoundBytes;
 
     private static byte[]? LoadEmbeddedSound()
     {
@@ -75,6 +75,13 @@ internal static partial class ExportNotification
     [System.Runtime.InteropServices.LibraryImport("winmm.dll", EntryPoint = "PlaySoundW")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool PlaySoundWFromMemory(IntPtr pszSound, IntPtr hmod, uint fdwSound);
+
+    /// <summary>
+    /// Starts a WAV image and returns at once; false when winmm will not play it. The memory has to stay
+    /// where it is for as long as the sound lasts.
+    /// </summary>
+    internal static bool PlayFromMemory(IntPtr wav) =>
+        PlaySoundWFromMemory(wav, IntPtr.Zero, SND_ASYNC | SND_MEMORY | SND_NODEFAULT);
 
     /// <summary>
     /// The configured custom sound as a full path to a file that exists, or null when there is
@@ -109,8 +116,7 @@ internal static partial class ExportNotification
     /// </param>
     /// <returns>
     /// True when a .wav actually started playing (custom file or embedded default), false when the
-    /// sound had to degrade to -- or ended at -- the system beep. The export path ignores it; the
-    /// smoke test asserts on it, because "did not throw" would pass even with a broken buffer.
+    /// sound had to degrade to -- or ended at -- the system beep. The export path ignores it.
     /// </returns>
     public static bool PlayExportSaved(string? customSoundPath = null)
     {
@@ -125,8 +131,7 @@ internal static partial class ExportNotification
                 return true;
 
             // No usable custom file: play the sound that lives inside this binary.
-            if (s_pinnedSoundPtr != IntPtr.Zero
-                && PlaySoundWFromMemory(s_pinnedSoundPtr, IntPtr.Zero, SND_ASYNC | SND_MEMORY | SND_NODEFAULT))
+            if (s_pinnedSoundPtr != IntPtr.Zero && PlayFromMemory(s_pinnedSoundPtr))
                 return true;
 
             // Neither the config file nor the embedded copy could be started.

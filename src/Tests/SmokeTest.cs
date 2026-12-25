@@ -24,7 +24,7 @@ internal static class SmokeTest
         failures += Check("Tray menu: last clip is the newest one", LastClip);
         failures += Check("Tray icon: comes back when the taskbar is recreated", TrayIconReturns);
         failures += Check("Export notification: custom sound path resolution", CustomSoundPath);
-        failures += Check("Export notification: embedded default sound plays from memory", EmbeddedSound);
+        failures += Check("Export notification: embedded default sound is whole and winmm takes it", EmbeddedSound);
         failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
         failures += Check("Clip naming: ISO stamp sorts chronologically and never collides", ClipNaming);
         failures += Check("Overlay: layout, fade and drawn pixels", () => Expect(NotificationCardSelfTest.Run(), 0, "failed card checks"));
@@ -870,24 +870,48 @@ private static void FolderPickerApartment()
     }
 
     /// <summary>
-    /// The default notification sound is compiled into the exe (assets\sounds\sound.wav as the
-    /// embedded resource DefaultSound.wav) and played through winmm from a pinned in-memory buffer,
-    /// so a portable install has nothing extra to ship. Both halves of that can break without any
-    /// compiler noticing: a wrong LogicalName in the csproj makes GetManifestResourceStream return
-    /// null, and a bad WAV image or unpinned buffer makes PlaySoundW refuse to start -- which is
-    /// why the assertion is on PlayExportSaved's return value (a wav really began playing) and not
-    /// merely on "it did not throw".
+    /// The default sound is compiled into the exe and handed to winmm as a memory image, and a mistake in
+    /// either ends in a clip that is saved without a sound. A silent copy goes the same way, so the check
+    /// can run while somebody is playing or recording.
     /// </summary>
     private static void EmbeddedSound()
     {
-        if (!ExportNotification.HasEmbeddedSound)
+        var wav = ExportNotification.EmbeddedSound.ToArray();
+        if (wav.Length == 0)
             throw new InvalidOperationException(
                 "embedded resource 'DefaultSound.wav' is missing from this build (check Clippy.csproj)");
 
-        if (!ExportNotification.PlayExportSaved(null))
+        string Tag(int at) => System.Text.Encoding.ASCII.GetString(wav, at, 4);
+        Expect(Tag(0) + Tag(8), "RIFFWAVE", "kind of file");
+        Expect(BitConverter.ToInt32(wav, 4) + 8, wav.Length, "length the header promises");
+
+        var data = 0..0;
+        for (var at = 12; at + 8 <= wav.Length;)
+        {
+            var body = at + 8;
+            var length = BitConverter.ToInt32(wav, at + 4);
+            if (length < 0 || body + length > wav.Length)
+                throw new InvalidOperationException($"the '{Tag(at)}' part of the sound is cut short");
+            if (Tag(at) == "fmt ")
+            {
+                Expect(BitConverter.ToInt16(wav, body), 1, "format (1 is PCM)");
+                Expect(BitConverter.ToInt16(wav, body + 14), 16, "bits per sample");
+            }
+            if (Tag(at) == "data")
+                data = body..(body + length);
+            at = body + length + (length & 1);
+        }
+
+        if (wav.AsSpan(data).IndexOfAnyExcept((byte)0) < 0)
+            throw new InvalidOperationException("there is no sound in the embedded file");
+
+        // Never unpinned, like the original: winmm goes on reading after the call has returned.
+        wav.AsSpan(data).Clear();
+        var pinned = System.Runtime.InteropServices.GCHandle.Alloc(wav, System.Runtime.InteropServices.GCHandleType.Pinned);
+        if (!ExportNotification.PlayFromMemory(pinned.AddrOfPinnedObject()))
             throw new InvalidOperationException("winmm refused the in-memory default sound");
 
-        Console.WriteLine("       embedded default sound plays from memory");
+        Console.WriteLine($"       {wav.Length} bytes, played from memory with the samples silenced");
     }
 
     private static void Expect(string? actual, string? expected, string label)
