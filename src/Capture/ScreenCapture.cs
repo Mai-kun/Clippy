@@ -227,8 +227,8 @@ internal sealed partial class ScreenCapture : IDisposable
         writer.SetParameterSets(source.Sps, source.Pps, source.Vps);
         writer.SetDimensions(width, height);
 
-        // ONE shared zero for both tracks, not a per-track origin. See TrackAligner for why, and for
-        // why neither track is privileged: whichever starts later defines t=0 and the other is cut.
+        // ONE shared zero for both tracks, not a per-track origin: the first picture. See TrackAligner.
+        //
         // NAL classification, and it has to follow the CODEC. H.264 puts the type in the low 5 bits of
         // a one-byte header and numbers its picture NALs 1..5; HEVC uses a two-byte header, numbers them
         // 0..31, and marks its key pictures 19/20. Reading HEVC as H.264 makes an IDR (19) look like a
@@ -259,13 +259,9 @@ internal sealed partial class ScreenCapture : IDisposable
         Console.WriteLine($"[align] video after keyframe snap: {videoSnappedStart:F3} s " +
             $"(advanced {(videoSnappedStart - rawVideoStart) * 1000:F0} ms from the slice start)");
         Console.WriteLine($"[align] audio slice raw  [{rawAudioStart:F3} .. {rawAudioEnd:F3}] s");
-        Console.WriteLine($"[align] t0 (shared zero) = {alignment.Zero:F3} s, " +
-            $"dropped video {alignment.DroppedVideo * 1000:F0} ms, audio {alignment.DroppedAudio * 1000:F0} ms");
+        Console.WriteLine($"[align] t0 (shared zero) = {alignment.Zero:F3} s");
         Console.WriteLine($"[align] first sample to Mp4Writer: video {FirstOrNaN(alignment.VideoTimes):F3} s, " +
             $"audio {FirstOrNaN(alignment.AudioTimes):F3} s");
-
-        Console.WriteLine($"Export: zero at {alignment.Zero:F3}s, " +
-            $"dropped {alignment.DroppedVideo * 1000:F0} ms of video, {alignment.DroppedAudio * 1000:F0} ms of audio");
 
         // One MP4 sample per access unit. A VCL NAL is one picture; the non-VCL NALs that PRECEDE it
         // belong to it, so they buffer until the VCL arrives. Emitting on the VCL is what keeps the

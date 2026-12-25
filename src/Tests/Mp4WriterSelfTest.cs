@@ -178,7 +178,7 @@ internal static class Mp4WriterSelfTest
             return "mutation did not break the shared zero, so the alignment test proves nothing";
         }
 
-        if (mutated.DroppedAudio > 1e-9 || mutated.DroppedVideo > 1e-9)
+        if (mutated.VideoTimes.Count != video.Count || mutated.AudioTimes.Count != audio.Count)
         {
             return "mutation still dropped samples, so it is not really 'alignment off'";
         }

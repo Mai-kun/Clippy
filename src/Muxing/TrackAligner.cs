@@ -4,14 +4,10 @@ namespace Clippy;
 /// <param name="Zero">The absolute capture time that becomes t=0 of the clip.</param>
 /// <param name="VideoTimes">Video capture times relative to <paramref name="Zero"/>, all >= 0.</param>
 /// <param name="AudioTimes">Audio capture times relative to <paramref name="Zero"/>, all >= 0.</param>
-/// <param name="DroppedVideo">How much video was cut from the head.</param>
-/// <param name="DroppedAudio">How much audio was cut from the head.</param>
 public readonly record struct TrackAlignment(
     double Zero,
     IReadOnlyList<double> VideoTimes,
     IReadOnlyList<double> AudioTimes,
-    double DroppedVideo,
-    double DroppedAudio,
     double VideoStart,
     double AudioStart)
 {
@@ -38,7 +34,7 @@ public static class TrackAligner
     {
         if (videoCaptureTimes.Count == 0 && audioCaptureTimes.Count == 0)
         {
-            return new TrackAlignment(0, [], [], 0, 0, 0, 0);
+            return new TrackAlignment(0, [], [], 0, 0);
         }
 
         // With alignment off, every track keeps its own origin -- the bug this exists to prevent.
@@ -50,8 +46,6 @@ public static class TrackAligner
                 vZero,
                 videoCaptureTimes.Select(t => t - vZero).ToList(),
                 audioCaptureTimes.Select(t => t - aZero).ToList(),
-                0,
-                0,
                 vZero,
                 aZero);
         }
@@ -69,7 +63,7 @@ public static class TrackAligner
 
         var v = videoCaptureTimes.Select(t => t - zero).ToList();
         var a = audioCaptureTimes.Select(t => t - zero).ToList();
-        return new TrackAlignment(zero, v, a, 0, 0, videoStart, audioStart);
+        return new TrackAlignment(zero, v, a, videoStart, audioStart);
     }
 }
 
