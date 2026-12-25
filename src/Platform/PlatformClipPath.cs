@@ -3,11 +3,9 @@ using System.Globalization;
 namespace Clippy;
 
 /// <summary>
-/// The clip-file naming, shared by both platforms. Windows owns the original in
-/// ScreenCapture.ClipPath, which cannot be touched or reached from Program.cs any more (the class
-/// is Windows-only), so the format lives here for the startup path -- the two must stay identical:
-/// an ISO-shaped stamp, zero-padded and widest-field-first, so a plain lexicographic sort IS
-/// chronological order, plus a -N suffix when two clips land inside the same second.
+/// The name of a clip on both platforms: clip_yyyy-MM-dd_HH-mm-ss.mp4. The stamp is zero-padded and
+/// widest-field-first, so a plain lexicographic sort (Explorer's default, and any script's) IS
+/// chronological order. <see cref="ClipsQuota"/> recognises our own clips by this shape.
 /// </summary>
 internal static class PlatformClipPath
 {
@@ -16,6 +14,8 @@ internal static class PlatformClipPath
         var stamp = when.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture);
         var path = Path.Combine(directory, $"clip_{stamp}.mp4");
 
+        // Two clips inside the same second must not overwrite each other: a suffix is added when that
+        // exact second is already taken.
         for (var n = 2; File.Exists(path); n++)
             path = Path.Combine(directory, $"clip_{stamp}-{n}.mp4");
 

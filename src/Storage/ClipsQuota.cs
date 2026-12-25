@@ -32,7 +32,7 @@ internal static class ClipsQuota
     /// True for the names this app has given its clips, and for nothing else.
     /// </summary>
     /// <remarks>
-    /// clip_yyyy-MM-dd_HH-mm-ss[-N].mp4 is what ScreenCapture.ClipPath and PlatformClipPath write.
+    /// clip_yyyy-MM-dd_HH-mm-ss[-N].mp4 is what PlatformClipPath writes.
     /// Releases before v1.3.8 wrote clip-HHmmssfff.mp4 for an export and clip-yyyyMMdd-HHmmss.mp4 for
     /// a --record run; those are still counted, or the clips of a long-time user would never be
     /// trimmed. Nine bare digits are also what a downloaded clip's numeric id looks like, so that

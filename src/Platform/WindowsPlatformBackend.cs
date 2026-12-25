@@ -57,21 +57,11 @@ internal sealed class WindowsPlatformBackend : IPlatformBackend
             : $"DPI: awareness not set (error {Marshal.GetLastWin32Error()}); layout assumes 96 DPI.");
     }
 
-    /// <summary>
-    /// Forwards to the unchanged ScreenCapture.RunVideo. When the caller supplies no output path the
-    /// default name is built through ScreenCapture.ClipPath, which owns the clip-name format -- no
-    /// second implementation of the naming scheme may appear on this platform.
-    /// </summary>
     public int RunVideo(PlatformRecordingOptions options)
     {
-        var outputPath = options.OutputPath;
-        if (string.IsNullOrEmpty(outputPath))
-            outputPath = ScreenCapture.ClipPath(
-                Path.Combine(AppContext.BaseDirectory, options.Config.OutputFolder), DateTime.Now);
-
         return ScreenCapture.RunVideo(
             options.Duration,
-            outputPath,
+            options.OutputPath,
             options.EncoderName,
             options.FpsMode,
             options.WithAudio,

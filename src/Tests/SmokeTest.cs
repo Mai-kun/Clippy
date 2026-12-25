@@ -726,7 +726,7 @@ private static void FolderPickerApartment()
                 Add("clip-20260110-101112.mp4", epoch.AddDays(9)),
                 Add("clip_2026-02-01_10-00-00.mp4", epoch.AddDays(31)),
                 Add("clip_2026-02-01_10-00-00-2.mp4", epoch.AddDays(31).AddSeconds(1)),
-                Add(Path.GetFileName(ScreenCapture.ClipPath(folder, epoch.AddDays(60))), epoch.AddDays(60)),
+                Add(Path.GetFileName(PlatformClipPath.ClipPath(folder, epoch.AddDays(60))), epoch.AddDays(60)),
                 Add(Path.GetFileName(PlatformClipPath.ClipPath(folder, epoch.AddDays(61))), epoch.AddDays(61)),
             ];
 
@@ -756,15 +756,15 @@ private static void FolderPickerApartment()
         Directory.CreateDirectory(folder);
         try
         {
-            var a = Path.GetFileName(ScreenCapture.ClipPath(folder, new DateTime(2026, 10, 10, 21, 14, 33)));
+            var a = Path.GetFileName(PlatformClipPath.ClipPath(folder, new DateTime(2026, 10, 10, 21, 14, 33)));
             if (a != "clip_2026-10-10_21-14-33.mp4")
                 throw new InvalidOperationException($"stamp is '{a}', expected 'clip_2026-10-10_21-14-33.mp4'");
 
             // Written out and re-generated at the SAME instant: the second clip must not take the
             // first one's name.
-            var same = ScreenCapture.ClipPath(folder, new DateTime(2026, 10, 10, 21, 14, 33));
+            var same = PlatformClipPath.ClipPath(folder, new DateTime(2026, 10, 10, 21, 14, 33));
             File.WriteAllText(same, "first");
-            var again = Path.GetFileName(ScreenCapture.ClipPath(folder, new DateTime(2026, 10, 10, 21, 14, 33)));
+            var again = Path.GetFileName(PlatformClipPath.ClipPath(folder, new DateTime(2026, 10, 10, 21, 14, 33)));
             if (again == a)
                 throw new InvalidOperationException("a second clip in the same second overwrote the first");
 
@@ -775,10 +775,10 @@ private static void FolderPickerApartment()
             // zero-padded widest-field-first stamp.
             var names = new[]
             {
-                Path.GetFileName(ScreenCapture.ClipPath(Path.Combine(folder, "n1"), new DateTime(2026, 10, 10, 10, 15, 0))),
-                Path.GetFileName(ScreenCapture.ClipPath(Path.Combine(folder, "n2"), new DateTime(2026, 10, 10, 9, 30, 0))),
-                Path.GetFileName(ScreenCapture.ClipPath(Path.Combine(folder, "n3"), new DateTime(2026, 10, 10, 23, 59, 0))),
-                Path.GetFileName(ScreenCapture.ClipPath(Path.Combine(folder, "n4"), new DateTime(2026, 10, 11, 0, 1, 0))),
+                Path.GetFileName(PlatformClipPath.ClipPath(Path.Combine(folder, "n1"), new DateTime(2026, 10, 10, 10, 15, 0))),
+                Path.GetFileName(PlatformClipPath.ClipPath(Path.Combine(folder, "n2"), new DateTime(2026, 10, 10, 9, 30, 0))),
+                Path.GetFileName(PlatformClipPath.ClipPath(Path.Combine(folder, "n3"), new DateTime(2026, 10, 10, 23, 59, 0))),
+                Path.GetFileName(PlatformClipPath.ClipPath(Path.Combine(folder, "n4"), new DateTime(2026, 10, 11, 0, 1, 0))),
             };
             var chronological = new[]
             {
@@ -813,10 +813,10 @@ private static void FolderPickerApartment()
         Expect((int)Math.Round(0.4, MidpointRounding.AwayFromZero), 0, "0.4 s");
         Expect((int)Math.Round(0.5, MidpointRounding.AwayFromZero), 1, "0.5 s (ties go up)");
 
-        Expect(ScreenCapture.ClipStamp(30), "0:30", "stamp of 30 s");
-        Expect(ScreenCapture.ClipStamp(180), "3:00", "stamp of 180 s");
-        Expect(ScreenCapture.ClipStamp(9), "0:09", "stamp of 9 s");
-        Expect(ScreenCapture.ClipStamp(60), "1:00", "stamp of 60 s");
+        Expect(NotificationCenter.ClipStamp(30), "0:30", "stamp of 30 s");
+        Expect(NotificationCenter.ClipStamp(180), "3:00", "stamp of 180 s");
+        Expect(NotificationCenter.ClipStamp(9), "0:09", "stamp of 9 s");
+        Expect(NotificationCenter.ClipStamp(60), "1:00", "stamp of 60 s");
 
         Console.WriteLine("       29.96 s -> 0:30, 179.96 s -> 3:00");
     }

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
@@ -359,7 +358,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         // The folder can be deleted, or changed in the tray, while the recorder runs.
         Directory.CreateDirectory(clipsDirectory);
-        var path = ClipPath(clipsDirectory, DateTime.Now);
+        var path = PlatformClipPath.ClipPath(clipsDirectory, DateTime.Now);
         try
         {
             writer.BuildToFile(path);
@@ -406,34 +405,6 @@ internal sealed partial class ScreenCapture : IDisposable
         return path;
     }
 }
-
-    /// <summary>
-    /// clip_yyyy-MM-dd_HH-mm-ss.mp4: an ISO-shaped stamp instead of the old HHmmssfff. The point is
-    /// not readability alone -- zero-padded, widest-field-first fields mean a plain lexicographic sort
-    /// (Explorer's default, and any script's sort) IS chronological order, while "93000" sorted after
-    /// "101500" and a name told you nothing about which day it was.
-    /// </summary>
-    internal static string ClipPath(string directory, DateTime when)
-    {
-        var stamp = when.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture);
-        var path = Path.Combine(directory, $"clip_{stamp}.mp4");
-
-        // Two clips inside the same second used to collide and the second silently overwrote the
-        // first, losing a recording the user asked for. Keep the documented name for the common case
-        // and only add a suffix when that exact second is already taken.
-        for (var n = 2; File.Exists(path); n++)
-            path = Path.Combine(directory, $"clip_{stamp}-{n}.mp4");
-
-        return path;
-    }
-
-    /// <summary>
-    /// m:ss for the overlay card, from a whole-second count that has already been rounded to the
-    /// nearest second. Minutes are NOT padded and seconds always are, so the line grows only when
-    /// it has to: "0:30" reads as half a minute, "03:00" would just be wider.
-    /// </summary>
-    internal static string ClipStamp(int totalSeconds) =>
-        $"{totalSeconds / 60}:{totalSeconds % 60:D2}";
 
     /// <summary>Megabytes actually on disk, so the toast reports a real size and not a bitrate guess.</summary>
     private static double FileMegabytes(string path)
