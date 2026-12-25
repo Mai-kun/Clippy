@@ -4,6 +4,11 @@ namespace Clippy;
 internal sealed record StreamFormat(byte[] Sps, byte[] Pps, byte[]? Vps, int Width, int Height)
 {
     public bool Hevc => Vps is not null;
+
+    /// <summary>Whether one clip can hold pictures of both: it says all of this only once.</summary>
+    public bool SameAs(StreamFormat other) =>
+        Width == other.Width && Height == other.Height && Sps.AsSpan().SequenceEqual(other.Sps) &&
+        Pps.AsSpan().SequenceEqual(other.Pps) && Vps.AsSpan().SequenceEqual(other.Vps);
 }
 
 /// <param name="Seconds">Real length, up to the end of the last picture or sound, for the notification.</param>

@@ -29,6 +29,7 @@ internal static class ClipBuilderSelfTest
         failures += Check("clip: a late start of the sound is filled with silence", LateSound);
         failures += Check("clip: no sound gives a clip without a sound track", NoSound);
         failures += Check("clip: nothing that can be decoded gives no clip", NoKeyframe);
+        failures += Check("clip: only streams of the same kind can share one", SameFormat);
         failures += Check("clip: a write that fails leaves no file behind", FailedWrite);
         return failures;
     }
@@ -107,6 +108,26 @@ internal static class ClipBuilderSelfTest
     private static string? NoSound() =>
         Compare(ClipBuilder.Build(H264, [Unit(10.0, "6501")], []), "0:6501", "", seconds: 0.04)
         ?? Compare(ClipBuilder.Build(H264, [Unit(10.0, "6501")], [Unit(9.0, Stereo48 + "A1")]), "0:6501", "", seconds: 0.04);
+
+    private static string? SameFormat()
+    {
+        static StreamFormat Copy(StreamFormat format) => new([.. format.Sps], [.. format.Pps], format.Vps?.ToArray(), format.Width, format.Height);
+        foreach (var format in new[] { H264, Hevc })
+        {
+            if (!format.SameAs(Copy(format)))
+                return "a second encoder with the same settings counts as another kind";
+            StreamFormat[] others =
+            [
+                format with { Width = format.Width + 2 }, format with { Height = format.Height + 2 },
+                format with { Sps = [.. format.Sps, 1] }, format with { Pps = [.. format.Pps, 1] },
+                format with { Vps = format.Hevc ? null : [1] },
+            ];
+            if (Array.FindIndex(others, other => other.SameAs(format) || format.SameAs(other)) is var same and >= 0)
+                return $"difference {same} went unnoticed";
+        }
+
+        return null;
+    }
 
     private static string? NoKeyframe()
     {

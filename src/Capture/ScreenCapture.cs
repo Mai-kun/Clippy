@@ -159,7 +159,9 @@ internal sealed partial class ScreenCapture : IDisposable
         var start = videoPackets.Count > 0 ? videoPackets[0].CaptureClockSeconds : from;
         var audioPackets = DiskSpooler.SliceHybrid(audioRing, audioSpool, start, to);
 
-        if (!ReferenceEquals(source, encoder))
+        // A replacement that writes the same kind of stream went on in the same history.
+        var current = encoder;
+        if (!ReferenceEquals(source, current) && current?.Format?.SameAs(format) != true)
         {
             Console.WriteLine("Export: the video pipeline restarted during the export; its packets do not match.");
             ReleaseExportMemory();
@@ -171,6 +173,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // delivers nothing at all, and throwing the video away as well would be the worse failure.
         var clip = ClipBuilder.Build(format, videoPackets, audioPackets);
         UpdateService.LogDiagnostic($"Export: video {videoPackets.Count} pkts, " +
+            $"last frame from the screen {Math.Max(0, to - lastFrameTime.TotalSeconds):F1} s before the end, " +
             $"audio {audioPackets.Count} pkts behind {clip?.SilentFrames ?? 0} silent frames; " +
             (audio is null ? "audio capture is OFF" : audio.TakeLevelReport()));
         if (clip is null)
@@ -624,13 +627,7 @@ internal sealed partial class ScreenCapture : IDisposable
             videoRing = new RingBuffer(RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
             audioRing = new RingBuffer(RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
 
-            encoder = StartVideoEncoder(
-                videoPath,
-                videoWidth,
-                videoHeight,
-                videoEncoder ?? config.VideoEncoder,
-                logsDirectory);
-            encoder.StartDrain(videoRing);
+            RestartVideoPipeline(videoWidth, videoHeight);
 
             Console.WriteLine($"Encoding {videoWidth}x{videoHeight} into ring, " +
                 (withAudio ? "with audio" : "no audio") + $" (RAM {RamHeadSeconds:F0}s, disk to {DiskSpooler.ReplayHistorySeconds(config):F0}s).");
@@ -754,6 +751,11 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             Console.WriteLine($"[wgc] frame callback threw ({ex.GetType().Name}: {ex.Message}). " +
                 "Skipping this frame; recording continues.");
+
+            // One line for a whole run of them: there can be 60 a second.
+            if (!frameFailed)
+                UpdateService.LogDiagnostic($"Capture: a frame was skipped ({ex.GetType().Name}: {ex.Message}).");
+            frameFailed = true;
         }
     }
 
@@ -772,23 +774,24 @@ internal sealed partial class ScreenCapture : IDisposable
             // the ones the limiter skips: the last of a burst is what stays on the screen.
             HoldFrame(frame);
 
+            // An encoder that ended is replaced by CheckCaptureHealth.
+            if (videoPath is not null && encoder is not { Failed: false })
+                return;
+
             if (frame.ContentSize.Width != videoWidth || frame.ContentSize.Height != videoHeight)
             {
                 var size = frame.ContentSize;
                 HoldFrame(null);
+                // Before the textures go: the direct encoder has one of them registered.
+                encoder?.Dispose();
                 sender.Recreate(
                     direct3DDevice,
                     DirectXPixelFormat.B8G8R8A8UIntNormalized,
                     FramePoolBufferCount,
                     size);
 
-                // An avc1 track has one resolution for its whole life, so frames of two different
-                // sizes can never share one MP4. The old ring is dropped rather than trimmed, and
-                // the encoder is restarted with the new -video_size, or ffmpeg would keep writing
-                // the old geometry and every frame after this one would be mis-scaled.
                 RestartVideoPipeline(size.Width, size.Height);
-                Console.WriteLine($"[wgc] Resolution changed to {size.Width}x" +
-                    $"{size.Height}. Video ring reset, encoder restarted.");
+                Console.WriteLine($"[wgc] Resolution changed to {size.Width}x{size.Height}, encoder restarted.");
                 return;
             }
 
@@ -803,16 +806,6 @@ internal sealed partial class ScreenCapture : IDisposable
                 if (lastEncodedFrameTime is { } last && (now - last).TotalMilliseconds < MinFrameIntervalMs)
                     return;
                 lastEncodedFrameTime = now;
-            }
-
-            // A dead encoder stops the recorder. Without this the only symptom was one
-            // "[wgc] frame callback threw" line per frame -- hundreds of them a second -- while the
-            // process kept "recording" into a pipe nobody was reading, and the real reason surfaced
-            // much later as an unhandled exception out of Dispose.
-            if (encoder is FfmpegVideoEncoder { Failed: true })
-            {
-                Stop("the video encoder stopped");
-                return;
             }
 
             if (videoPath is not null)
@@ -834,10 +827,8 @@ internal sealed partial class ScreenCapture : IDisposable
                 // the GPU copy took, and that lands directly on the A/V offset. Like the audio's
                 // qpcPosition it is that clock in real time (100 ns units), not in counter ticks, so
                 // the stopwatch origin is subtracted once and both tracks share one hardware clock.
-                if (encoder is null)
-                    return;
-
-                EncodeFrame(encoder, frame, frame.SystemRelativeTime.TotalSeconds - masterZeroSeconds);
+                EncodeFrame(encoder!, frame, frame.SystemRelativeTime.TotalSeconds - masterZeroSeconds);
+                frameFailed = false;
                 return;
             }
 
@@ -875,21 +866,22 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     private const double KeepAliveSeconds = 0.9;
 
-    private const double MaxRecoveryDelaySeconds = 10;
-
     /// <summary>
-    /// How often recovery insists on the direct encoder before it takes the ffmpeg fallback. A driver
-    /// that is still installing itself refuses NVENC for a while, and the fallback would then last
-    /// until the next restart.
+    /// How many refusals of a direct encoder that used to work are waited out before ffmpeg is taken
+    /// instead. A driver that is still installing itself refuses NVENC for a while, and the fallback would
+    /// then last until the next restart.
     /// </summary>
-    private const int DirectEncoderAttempts = 6;
+    private const int DirectEncoderPatience = 6;
+
+    private bool directWorked;
+    private int directRefusals;
 
     /// <summary>Set by WGC's own thread without the lock, hence volatile.</summary>
     private volatile bool captureLost;
     private bool deviceLost;
-    private int recoveryAttempts;
-    private double nextRecoverySeconds;
+    private readonly RecoveryBackoff recovery = new();
     private int healthCheckRunning;
+    private bool frameFailed;
 
     /// <summary>The newest picture of the screen, kept so that a still one can be encoded again.</summary>
     private Direct3D11CaptureFrame? heldFrame;
@@ -949,10 +941,16 @@ internal sealed partial class ScreenCapture : IDisposable
                 if (disposed || stopped.IsSet)
                     return;
 
-                if (!deviceLost && (encoder is NvencDirectVideoEncoder { Failed: true } || d3d11Device.DeviceRemovedReason.Failure))
+                if (recovery.Observe(videoRing?.NewestSeconds ?? lastFrameTime.TotalSeconds))
+                    UpdateService.LogDiagnostic($"Capture: recording again at {videoWidth}x{videoHeight}.");
+
+                // A dead encoder takes the same way as a lost device, which is often what killed it.
+                var encoderDown = videoPath is not null && encoder is not { Failed: false };
+                if (!deviceLost && (encoderDown || d3d11Device.DeviceRemovedReason.Failure))
                 {
-                    UpdateService.LogDiagnostic("Capture: the graphics device or the encoder session is lost " +
-                        $"(reason 0x{d3d11Device.DeviceRemovedReason.Code:X8}); rebuilding.");
+                    if (recovery.Attempts == 0)
+                        UpdateService.LogDiagnostic($"Capture: the {(encoderDown ? "video encoder is down" : "graphics device is lost")} " +
+                            $"(device status 0x{d3d11Device.DeviceRemovedReason.Code:X8}); rebuilding.");
                     deviceLost = true;
                     captureLost = true;
                 }
@@ -963,8 +961,14 @@ internal sealed partial class ScreenCapture : IDisposable
                     return;
                 }
 
-                if (stopwatch.Elapsed.TotalSeconds < nextRecoverySeconds)
+                var now = stopwatch.Elapsed.TotalSeconds;
+                if (!recovery.Due(now))
                     return;
+                recovery.Begin(now);
+
+                // Before the textures and the device go: the direct encoder has one of them registered.
+                if (deviceLost)
+                    encoder?.Dispose();
                 CloseCapture();
             }
 
@@ -974,19 +978,20 @@ internal sealed partial class ScreenCapture : IDisposable
             {
                 if (disposed || stopped.IsSet)
                     return;
+
+                // From here on the new item can be lost as well.
+                captureLost = false;
                 RestoreCapture(target);
             }
         }
         catch (Exception ex)
         {
-            recoveryAttempts++;
-            var delay = Math.Min(MaxRecoveryDelaySeconds, Math.Pow(2, recoveryAttempts - 1));
-            nextRecoverySeconds = stopwatch.Elapsed.TotalSeconds + delay;
+            captureLost = true;
 
             // A laptop can sit without a display for days; one line says it as well as thousands.
-            if (recoveryAttempts == 1)
+            if (recovery.Attempts <= 1)
                 UpdateService.LogDiagnostic($"Capture: not running ({ex.GetType().Name}: {ex.Message}); trying again until it is.");
-            Console.WriteLine($"[wgc] recovery attempt {recoveryAttempts} failed ({ex.Message}); next in {delay:F0} s.");
+            Console.WriteLine($"[wgc] recovery attempt {recovery.Attempts} failed ({ex.Message}).");
         }
         finally
         {
@@ -1001,20 +1006,14 @@ internal sealed partial class ScreenCapture : IDisposable
         if (stopwatch.Elapsed.TotalSeconds - lastEncodeSeconds < KeepAliveSeconds)
             return;
 
-        // The same rule as in the frame callback: a recorder whose ffmpeg is gone stops and says so.
-        if (target is FfmpegVideoEncoder { Failed: true })
-        {
-            Stop("the video encoder stopped");
-            return;
-        }
-
         var now = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         EncodeFrame(target, frame, now - masterZeroSeconds);
     }
 
     /// <summary>
-    /// Points the recorder at a fresh capture item, on a fresh device when the old one is gone. The
-    /// caller holds sync. The audio keeps running and keeps its history through all of this.
+    /// Points the recorder at a fresh capture item, on a fresh device and with a fresh encoder when one
+    /// of the old ones is gone. The caller holds sync, and has closed what is replaced here. The audio
+    /// keeps running and keeps its history through all of this.
     /// </summary>
     private void RestoreCapture(GraphicsCaptureItem target)
     {
@@ -1030,24 +1029,12 @@ internal sealed partial class ScreenCapture : IDisposable
             oldContext.Dispose();
             oldDevice.Dispose();
 
-            if (encoder is NvencDirectVideoEncoder && recoveryAttempts < DirectEncoderAttempts)
-            {
-                using var probe = TryCreateNvencDirect(target.Size.Width, target.Size.Height, encoder.Format!.Hevc, out var refusal);
-                if (probe is null)
-                    throw new InvalidOperationException($"NVENC is not available yet: {refusal}");
-            }
-
-            // Drops the history with it: the packets belong to the parameter sets of the old session.
             RestartVideoPipeline(target.Size.Width, target.Size.Height);
         }
 
         OpenCapture(target);
         session!.StartCapture();
-        captureLost = false;
         deviceLost = false;
-        recoveryAttempts = 0;
-        nextRecoverySeconds = 0;
-        UpdateService.LogDiagnostic($"Capture: running again at {target.Size.Width}x{target.Size.Height}.");
     }
 
     private void LogFrameTiming()
@@ -1087,47 +1074,41 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     /// <summary>
-    /// Phase 7 scenario A: the display changed resolution, so the video track has to start over.
+    /// Replaces the video encoder: the display has another resolution, or the encoder is dead. When none
+    /// can be opened, the old one stays in its field. It is disposed, and so CheckCaptureHealth goes on
+    /// trying.
     ///
     /// Only the video pipeline is rebuilt. The audio capture and its ring are untouched, because
-    /// audio is resolution-independent -- tearing those down would drop sound that is still valid
-    /// and would re-run the WASAPI start-up, which is exactly where the A/V offset comes from.
+    /// audio is resolution-independent -- tearing those down would drop sound that is still valid.
     ///
     /// Called with the capture lock already held, like the rest of OnFrameArrived.
     /// </summary>
     private void RestartVideoPipeline(int newWidth, int newHeight)
     {
-        var ring = videoRing;
-
-        if (ring is not null)
+        if (videoPath is not null && videoRing is { } ring)
         {
-            // The old encoder is stopped and its process reaped BEFORE the ring is cleared: the
-            // drain thread reads from that ring, so clearing it under a live reader would race.
+            // Its last pictures go into the ring, and must not end up behind those of the new one.
             encoder?.Dispose();
-            encoder = null;
+            var replacement = StartVideoEncoder(
+                videoPath, newWidth, newHeight, videoEncoder ?? config.VideoEncoder, logsDirectory);
 
-            // The disk tail holds the same old-resolution packets the ring does, and it survives
-            // ring.Clear() -- so it has to be dropped explicitly, for the same reason: a clip muxed
-            // with the new SPS/PPS cannot contain frames encoded at the old size.
-            videoSpool?.Reset(ring.NewestSeconds);
-            ring.Clear();
+            // A track has one size and one set of parameters for its whole life, so the history goes unless
+            // the new pictures are of the same kind. That is certain only for the direct encoder: ffmpeg
+            // does not tell before its first picture.
+            if (encoder?.Format is not { } old || replacement.Format is not { } format || !format.SameAs(old))
+            {
+                // An export that is reading the history right now sees by the empty field that it changed.
+                encoder = null;
+                videoSpool?.Reset(ring.NewestSeconds);
+                ring.Clear();
+            }
+
+            replacement.StartDrain(ring);
+            encoder = replacement;
         }
 
         videoWidth = newWidth;
         videoHeight = newHeight;
-
-        // No check for a previous encoder: when the last restart threw there is none, and giving up
-        // here would leave the recorder running without video for good.
-        if (videoPath is null || ring is null)
-            return;
-
-        encoder = StartVideoEncoder(
-            videoPath,
-            newWidth,
-            newHeight,
-            videoEncoder ?? config.VideoEncoder,
-            logsDirectory);
-        encoder.StartDrain(ring);
     }
 
     /// <summary>
@@ -1175,6 +1156,9 @@ internal sealed partial class ScreenCapture : IDisposable
                 return other;
             }
 
+            if (directWorked && ++directRefusals <= DirectEncoderPatience)
+                throw new InvalidOperationException($"NVENC is not available yet: {refusal}");
+
             // The fallback name has to be replaced here rather than left to fall through. "nvenc_direct"
             // is a Clippy-level preference and not an ffmpeg encoder, so handing it to ffmpeg below
             // would produce a confusing "unknown encoder" further down instead of this one clear line.
@@ -1186,7 +1170,6 @@ internal sealed partial class ScreenCapture : IDisposable
             wanted = "h264_nvenc";
             if (otherRefusal != refusal)
                 refusal += $"; {otherRefusal}";
-            Report($"Video: NVENC cannot be used directly ({refusal}); recording through ffmpeg, which costs more.");
         }
 
         IVideoEncoder fallback;
@@ -1194,18 +1177,25 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             fallback = FfmpegVideoEncoder.StartWithFallback(clipPath, width, height, MaxFps, wanted, config.VideoBitrateMbps, logs);
         }
-        catch (InvalidOperationException ex) when (refusal.Length > 0)
+        catch (InvalidOperationException ex)
         {
+            recovery.NoEncoder(stopwatch.Elapsed.TotalSeconds);
+            if (refusal.Length == 0)
+                throw;
+
             // Few have ffmpeg, and to the others the reason that counts is the one NVENC gave.
             throw new InvalidOperationException($"NVENC cannot be used ({refusal}), and {ex.Message}", ex);
         }
 
-        // A reason such as an outdated driver is one the player can do something about. The lack of an
-        // NVIDIA card is not.
-        if (refusal.Length > 0 && !nvencRefusalShown && FfmpegVideoEncoder.NvidiaDriverPresent())
+        if (refusal.Length > 0 && refusal != reportedRefusal)
         {
-            nvencRefusalShown = true;
-            NotificationCenter.Info("Recording Without NVENC", refusal);
+            reportedRefusal = refusal;
+            Report($"Video: NVENC cannot be used directly ({refusal}); recording through ffmpeg, which costs more.");
+
+            // A reason such as an outdated driver is one the player can do something about. The lack of an
+            // NVIDIA card is not.
+            if (FfmpegVideoEncoder.NvidiaDriverPresent())
+                NotificationCenter.Info("Recording Without NVENC", refusal);
         }
 
         return fallback;
@@ -1220,12 +1210,17 @@ internal sealed partial class ScreenCapture : IDisposable
     /// lives. D3D11 cannot copy between two devices, so a session opened on any other one would
     /// quietly put every frame back through system memory and undo the point of the class.
     /// </remarks>
-    private IVideoEncoder? TryCreateNvencDirect(int width, int height, bool hevc, out string refusal) =>
-        NvencDirectVideoEncoder.TryCreate(
+    private IVideoEncoder? TryCreateNvencDirect(int width, int height, bool hevc, out string refusal)
+    {
+        var opened = NvencDirectVideoEncoder.TryCreate(
             d3d11Device, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, hevc, out refusal);
+        if (opened is not null)
+            (directWorked, directRefusals) = (true, 0);
+        return opened;
+    }
 
     private bool codecSwapShown;
-    private bool nvencRefusalShown;
+    private string reportedRefusal = "";
 
     // What CopyTextureToCpu copies through and into.
     private ID3D11Texture2D? stagingTexture;

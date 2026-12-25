@@ -30,6 +30,7 @@ internal static class RingBufferSelfTest
         failures += Check("spool: segments older than the history limit are deleted", SpoolPrunesOldSegments);
         failures += Check("spool: a longer clip setting deepens the history of a running recorder", SpoolHistoryFollowsSettings);
         failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
+        failures += Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);
 
         Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
         return failures;
@@ -57,6 +58,48 @@ internal static class RingBufferSelfTest
     }
 
     private static byte[] Rented(int size = 64) => PacketBufferPool.Rent(size);
+
+    private static string? RecoveryPauses()
+    {
+        // Attempts as soon as they are allowed, looked at ten times a second as the health check would.
+        static string Pauses(RecoveryBackoff backoff, ref double now, int attempts, bool withEncoder)
+        {
+            var pauses = new List<double>();
+            for (var i = 0; i < attempts; i++)
+            {
+                backoff.Begin(now);
+                if (!withEncoder)
+                    backoff.NoEncoder(now);
+                var started = now;
+                while (!backoff.Due(now))
+                    now += 0.1;
+                pauses.Add(Math.Round(now - started));
+            }
+
+            return string.Join(' ', pauses);
+        }
+
+        var backoff = new RecoveryBackoff();
+        var now = 100.0;
+        if (!backoff.Due(now) || backoff.Observe(now))
+            return "a healthy recorder has to wait, or hears that it is healthy again";
+
+        if (Pauses(backoff, ref now, 6, withEncoder: true) is var first && first != "1 2 4 8 10 10")
+            return $"pauses are {first}";
+
+        // Six attempts so far. An encoder that dies early, or pictures from before the attempt, change nothing.
+        backoff.Begin(now);
+        if (backoff.Observe(now - 1) || backoff.Observe(now + 9.9) || backoff.Attempts != 7 || backoff.Due(now + 9.9))
+            return "10 s without a dead encoder were not waited for";
+        if (!backoff.Observe(now + 10.1) || backoff.Attempts != 0 || !backoff.Due(now + 10.1))
+            return "the attempts still count after 10 s of pictures";
+        if (backoff.Observe(now + 11))
+            return "the end of the outage is reported twice";
+
+        now += 20;
+        var second = Pauses(backoff, ref now, 8, withEncoder: false);
+        return second == "1 2 4 8 16 32 60 60" ? null : $"pauses without any encoder are {second}";
+    }
 
     /// <summary>
     /// Called by a pushing thread: holds it until the slicing one has finished one more slice, so that
