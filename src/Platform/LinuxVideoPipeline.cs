@@ -313,6 +313,11 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         // The encoder is settled before gst starts. An ffmpeg that opens the FIFO and then gives up
         // on its encoder takes gst down with a broken pipe, and the next ffmpeg would wait forever
         // for somebody to open the other end.
+        //
+        // The size it is given has to be even for 4:2:0. The portal reports the size on the desktop,
+        // and there a 2560x1440 screen at 150 % is 1707 wide.
+        Width &= ~1;
+        Height &= ~1;
         var encoderName = DesiredFfmpegEncoder(config);
         if (!IsSoftware(encoderName) && !FfmpegCanEncode(encoderName, config.VideoBitrateMbps))
         {
@@ -618,9 +623,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // keeps videorate from filling a slow stream up to 60: every raw frame has to go through
             // the FIFO, and a copy buys nothing.
             "video/x-raw", "!", "videorate", "max-duplication-time=20000000", "!", "video/x-raw,framerate=60/1", "!",
-            "videoconvert", "!",
-            // BGRx maps byte-for-byte onto ffmpeg's bgra rawvideo input.
-            "video/x-raw,format=BGRx", "!", "filesink", $"location={fifo}",
+            "videoscale", "!", "videoconvert", "!",
+            RawCaps, "!", "filesink", $"location={fifo}",
         })
         {
             startInfo.ArgumentList.Add(argument);
@@ -636,6 +640,14 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             return null;
         }
     }
+
+    /// <summary>
+    /// What gst writes into the FIFO, and it has to be exactly what ffmpeg is told to expect: raw video
+    /// carries no size. On a scaled desktop the stream has more pixels than the portal says, so the size
+    /// is enforced here; where the two agree videoscale passes the frames through untouched. BGRx maps
+    /// byte-for-byte onto ffmpeg's bgra rawvideo input.
+    /// </summary>
+    private string RawCaps => $"video/x-raw,format=BGRx,width={Width},height={Height}";
 
     /// <summary>
     /// Direct mode, path 1: the whole capture+encode in ONE gst process, with ximagesrc reading
@@ -694,9 +706,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         foreach (var argument in new[]
         {
             "ximagesrc", $"display-name={DirectDisplay}", "use-damage=0", "show-pointer=true", "!",
-            "video/x-raw", "!", "videoconvert", "!",
-            // BGRx maps byte-for-byte onto ffmpeg's bgra rawvideo input.
-            "video/x-raw,format=BGRx", "!", "filesink", $"location={fifo}",
+            "video/x-raw", "!", "videoscale", "!", "videoconvert", "!",
+            RawCaps, "!", "filesink", $"location={fifo}",
         })
         {
             startInfo.ArgumentList.Add(argument);
