@@ -451,17 +451,17 @@ internal static class UpdateService
     /// </summary>
     private static async Task ApplyViaTarballAsync(string version, string downloadUrl, string releaseNotes)
     {
-        var temp = Path.GetTempPath();
-        var tarPath = Path.Combine(temp, $"clippy_update_{Guid.NewGuid():N}.tar.gz");
-        var extractDir = Path.Combine(temp, "clippy_extracted_linux");
+        // A new folder that only this user can enter: /tmp is shared, and a fixed name there belongs to
+        // whichever account updated first.
+        var work = Directory.CreateTempSubdirectory("clippy-update-").FullName;
+        var tarPath = Path.Combine(work, "release.tar.gz");
+        var extractDir = Path.Combine(work, "files");
 
         try
         {
             await DownloadReleaseAsync(version, downloadUrl, tarPath, "tarball").ConfigureAwait(false);
             NotificationCenter.UpdateInstalling(version, "Extracting & updating app + native bridge...");
 
-            if (Directory.Exists(extractDir))
-                Directory.Delete(extractDir, true);
             Directory.CreateDirectory(extractDir);
             // System.Formats.Tar's strict parser chokes on the GNU-flavoured headers the release
             // CI writes ("Unable to parse number"), so extraction goes through the same tar binary
@@ -521,6 +521,8 @@ internal static class UpdateService
                     if (OperatingSystem.IsLinux())
                         File.SetUnixFileMode(destination, File.GetUnixFileMode(file));
                 }
+
+                VerifyStarts(currentBinary);
             }
             catch (Exception)
             {
@@ -544,13 +546,14 @@ internal static class UpdateService
             }
             foreach (var (_, backup) in backups)
                 RemoveIfPresent(backup);
+            // Not left to the end: an exec that works never comes back here.
+            RemoveFolder(work);
 
             await HoldExportsAsync().ConfigureAwait(false);
 
 #if LINUX
-            // The lock must go before the replacement starts: it is held by an fd opened without
-            // close-on-exec, which even survives an exec -- the successor would otherwise find
-            // its own predecessor holding it and exit as a duplicate after the 5 s handoff wait.
+            // Before the replacement starts, which would otherwise wait for a lock that this process
+            // still holds and leave as a duplicate.
             LinuxSingleInstance.Release();
 #endif
 
@@ -577,9 +580,35 @@ internal static class UpdateService
         }
         catch (Exception)
         {
-            RemoveIfPresent(tarPath);
+            RemoveFolder(work);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Runs a program once with --help and throws unless it answers. A binary that needs a newer glibc
+    /// than this system has is replaced and exec'd without an error, and dies before its first line: by
+    /// then the version that worked is gone. --help is answered before the instance lock is touched, so
+    /// the recorder that is running does not notice.
+    /// </summary>
+    internal static void VerifyStarts(string binary)
+    {
+        using var process = Process.Start(new ProcessStartInfo(binary, "--help")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        }) ?? throw new InvalidOperationException($"{binary} could not be started");
+        _ = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(20_000))
+        {
+            process.Kill();
+            throw new InvalidOperationException("the new version did not answer --help within 20 s");
+        }
+
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException(
+                $"the new version does not run on this system (exit {process.ExitCode}): {errors.Result.Trim()}");
     }
 
     /// <summary>
@@ -705,6 +734,19 @@ internal static class UpdateService
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Log($"Could not remove temporary file {path} ({ex.GetType().Name}).");
+        }
+    }
+
+    private static void RemoveFolder(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log($"Could not remove temporary folder {path} ({ex.GetType().Name}).");
         }
     }
 

@@ -26,6 +26,10 @@ internal static class ConfigSelfTest
         failures += Check("Update: only a newer release with the file for this copy is offered", ReleaseAnswers);
         failures += Check("Update: a file that differs from its checksum is refused", DownloadChecksum);
         failures += Check("Update: a stalled download fails, a slow one does not", DownloadStall);
+#if LINUX
+        failures += Check("Update: a new version that does not run here is noticed", NewVersionMustStart);
+        failures += Check("Instance lock: neither kept by a child process nor inherited from the old updater", InstanceLock);
+#endif
         Console.WriteLine(failures == 0 ? "CONFIG SELFTEST: OK" : $"CONFIG SELFTEST: FAILED ({failures})");
         return failures;
     }
@@ -609,6 +613,54 @@ internal static class ConfigSelfTest
             File.Delete(target);
         }
     }
+
+#if LINUX
+    private static void NewVersionMustStart() => InFolder(folder =>
+    {
+        UpdateService.VerifyStarts(Environment.ProcessPath!);
+
+        var broken = Path.Combine(folder, "Clippy");
+        File.WriteAllText(broken, "#!/bin/sh\necho 'version GLIBC_9.9 not found' >&2\nexit 1\n");
+        if (OperatingSystem.IsLinux())
+            File.SetUnixFileMode(broken, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        try
+        {
+            UpdateService.VerifyStarts(broken);
+        }
+        catch (InvalidOperationException refused) when (refused.Message.Contains("GLIBC_9.9"))
+        {
+            Console.WriteLine($"       {refused.Message}");
+            return;
+        }
+        throw new InvalidOperationException("a program that failed to start was accepted");
+    });
+
+    /// <summary>With a lock file of its own; the one of a running recorder is not touched.</summary>
+    private static void InstanceLock() => InFolder(folder =>
+    {
+        var path = Path.Combine(folder, "instance.lock");
+        Expect(LinuxSingleInstance.TryAcquire(path), true, "a free lock is taken");
+        Expect(LinuxSingleInstance.TryAcquire(path), false, "a held lock is taken");
+
+        // Stands in for the file manager that "Open Clips Folder" starts.
+        using var child = System.Diagnostics.Process.Start("sleep", "30");
+        try
+        {
+            LinuxSingleInstance.Release();
+            Expect(LinuxSingleInstance.TryAcquire(path), true, "the lock is free while a child of its last holder lives");
+        }
+        finally
+        {
+            child.Kill();
+        }
+
+        // An open descriptor of the lock is what a process started by v1.7.0 finds in itself.
+        Expect(LinuxSingleInstance.CloseInherited(path), true, "the inherited descriptor is found");
+        Expect(LinuxSingleInstance.CloseInherited(path), false, "there is a second one");
+        Expect(LinuxSingleInstance.TryAcquire(path), true, "the lock is free once it is closed");
+        LinuxSingleInstance.Release();
+    });
+#endif
 
     internal static void WithConfigFile(string? content, Action<string> action) => InFolder(folder =>
     {

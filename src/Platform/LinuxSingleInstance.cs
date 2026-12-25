@@ -15,6 +15,8 @@ namespace Clippy;
 /// </summary>
 internal static partial class LinuxSingleInstance
 {
+    private const string LockPath = "/tmp/clippy-instance.lock";
+
     private static int lockFd = -1;
 
     /// <summary>
@@ -22,13 +24,14 @@ internal static partial class LinuxSingleInstance
     /// Clippy owns it (or, fail-open, when the lock file cannot be opened at all -- a read-only
     /// /tmp must not stop the recorder; the worst case is the pre-lock behaviour).
     /// </summary>
-    public static bool TryAcquire()
+    internal static bool TryAcquire(string path = LockPath)
     {
-        // O_WRONLY | O_CREAT = 0x241, 0600.
-        var fd = open("/tmp/clippy-instance.lock", 0x241, 0x180);
+        // O_WRONLY | O_CREAT | O_TRUNC = 0x241, 0600. O_CLOEXEC = 0x80000: a flock lives as long as any
+        // copy of its descriptor, so a file manager opened from the tray would keep it after Clippy.
+        var fd = open(path, 0x80241, 0x180);
         if (fd < 0)
         {
-            Console.WriteLine($"Instance: could not open /tmp/clippy-instance.lock (errno {Marshal.GetLastWin32Error()}); the single-instance guard is off.");
+            Console.WriteLine($"Instance: could not open {path} (errno {Marshal.GetLastWin32Error()}); the single-instance guard is off.");
             return true;
         }
 
@@ -68,6 +71,11 @@ internal static partial class LinuxSingleInstance
     /// </summary>
     public static bool TryAcquireWithTimeout(TimeSpan timeout)
     {
+        // The updater up to v1.7.0 starts its replacement as a child without either handoff flag, and
+        // the child inherits the lock it is waiting for.
+        if (CloseInherited() && timeout < InheritedLockPatience)
+            timeout = InheritedLockPatience;
+
         var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
         while (true)
         {
@@ -77,6 +85,31 @@ internal static partial class LinuxSingleInstance
                 return false;
             Thread.Sleep(100);
         }
+    }
+
+    private static readonly TimeSpan InheritedLockPatience = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Closes this process's copies of the lock's descriptor. Before the first acquire they can only
+    /// come from the process that started this one. True when there was one.
+    /// </summary>
+    internal static bool CloseInherited(string path = LockPath)
+    {
+        var found = false;
+        try
+        {
+            foreach (var entry in new DirectoryInfo("/proc/self/fd").GetFileSystemInfos())
+            {
+                if (entry.LinkTarget == path && int.TryParse(entry.Name, out var fd))
+                    found |= close(fd) == 0;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Instance: could not look for an inherited lock ({ex.Message}).");
+        }
+
+        return found;
     }
 
     [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
