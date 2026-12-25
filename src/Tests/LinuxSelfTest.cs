@@ -412,6 +412,19 @@ internal static partial class LinuxSelfTest
             }
         }
 
+        // The hotkeys, the capture and the updater each report from a thread of their own.
+        using (var shared = new LinuxNotificationPresenter(() => new ClippyConfig { NotificationType = "overlay" }))
+        {
+            var senders = Enumerable.Range(0, 4).Select(_ => new Thread(() =>
+                shared.ShowOrUpdate(new NotificationPayload { Title = "Test", Subtitle = "card", HoldMs = 500 }))).ToList();
+            senders.ForEach(sender => sender.Start());
+            senders.ForEach(sender => sender.Join());
+            var cards = Directory.GetDirectories("/proc/self/task")
+                .Count(task => File.ReadAllText(Path.Combine(task, "comm")).Trim() == "clippy-overlay");
+            if (cards != 1)
+                return $"{cards} cards instead of 1 for four threads";
+        }
+
         const int isViewable = 2;
         // Its connection is the one that notices the end of the server; a card between two shows is idle.
         using var service = new LinuxHotkeyService(_ => "", new ClippyConfig());
