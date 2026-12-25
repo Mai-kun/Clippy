@@ -28,19 +28,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 {
     public const double RamHeadSeconds = 32;
 
-    public RingBuffer Ring { get; } = new(RamHeadSeconds, isVideo: true);
-
     public byte[]? Sps { get; private set; }
     public byte[]? Pps { get; private set; }
     public byte[]? Vps { get; private set; }
-
-    /// <summary>
-    /// Encoded access units pushed into the ring. The raw frame count is unknowable here -- frames
-    /// travel from gst to ffmpeg without passing through this process -- so both halves of the
-    /// Windows pair report the same number, which is why the ExportClip mismatch check always sees
-    /// 1:1 on Linux.
-    /// </summary>
-    public (int Captured, int AccessUnits) TimingCounts => (accessUnits, accessUnits);
 
     public int Width { get; private set; }
     public int Height { get; private set; }
@@ -54,7 +44,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private readonly Stopwatch stopwatch;
     private readonly LinuxPipelineSupervisor supervisor;
     private Thread? drainThread;
-    private int accessUnits;
 
     private IntPtr nativeStream = IntPtr.Zero;
     private LinuxNativeBridge.VideoPacketCallback? nativeVideoCallback;
@@ -520,7 +509,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
         history.Enter(format);
         history.Ring.Push(nal, time, isIdr);
-        Interlocked.Increment(ref accessUnits);
     }
 
     /// <summary>
@@ -929,7 +917,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
                         history.Enter(format);
                         history.Ring.Push(nal, time, isIdr);
-                        Interlocked.Increment(ref accessUnits);
                     });
                 }
                 if (read == 0)
@@ -1075,11 +1062,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
     [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
     private static partial int mkfifo(string path, uint mode);
-
-    /// <summary>Blocks until the drain has consumed what ffmpeg emitted. The drain thread exits of its own when stdout closes.</summary>
-    public void WaitForDrain(TimeSpan timeout)
-    {
-    }
 
     public void Dispose() => supervisor.Stop();
 }

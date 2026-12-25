@@ -48,7 +48,6 @@ internal sealed partial class OverlayNotification : IDisposable
     private const int SW_SHOWNOACTIVATE = 4;
 
     // SetWindowPos flags: never activate, never reorder z, and the two "I am only changing this" ones.
-    private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
 

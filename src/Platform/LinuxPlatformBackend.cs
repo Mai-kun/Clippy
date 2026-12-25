@@ -260,9 +260,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             stopped.Wait();
             Console.WriteLine("Recording stopped.");
 
-            // Let the drains hand over what ffmpeg already emitted before any final export slices.
-            video?.WaitForDrain(TimeSpan.FromSeconds(3));
-            audio?.WaitForDrain(TimeSpan.FromSeconds(3));
             audio?.PrintSampleAccounting();
 
             // With an explicit --record N the file IS the point of the run; the infinite mode exits
@@ -690,9 +687,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             videoPackets = DiskSpooler.SliceHybrid(videoRing!, videoSpool, from, to);
         }
         var audioPackets = DiskSpooler.SliceHybrid(audioRing!, audioSpool, from, to);
-
-        var (captured, accessUnits) = pipeline.TimingCounts;
-        Console.WriteLine($"Export: access units in {captured}, pushed {accessUnits} (1:1 on Linux by construction).");
 
         // An empty audio slice produces a VIDEO-ONLY mp4, not a refusal, exactly as on Windows.
         if (videoPackets.Count == 0)

@@ -24,11 +24,6 @@ internal sealed class LinuxAudioPipeline : IDisposable
     public const int SampleRate = 48000;
     public const int SamplesPerFrame = 1024;
 
-    public RingBuffer Ring { get; } = new(LinuxVideoPipeline.RamHeadSeconds, isVideo: false);
-
-    /// <summary>ADTS frames in versus frames pushed (they are the same frames; kept for the accounting print).</summary>
-    public (int FramesIn, int FramesOut) Counts => (framesIn, framesIn);
-
     private Process? ffmpeg;
     private LinuxDebugLog? debugLog;
     private readonly Stopwatch stopwatch;
@@ -507,10 +502,6 @@ internal sealed class LinuxAudioPipeline : IDisposable
     /// <summary>The Windows encoder's reconciliation print, fed from the same counters.</summary>
     public void PrintSampleAccounting() =>
         Console.WriteLine($"[audioacct] adtsFramesOut={framesIn}.");
-
-    public void WaitForDrain(TimeSpan timeout)
-    {
-    }
 
     /// <summary>Waits for ffmpeg's exit: without that a killed child would sit as a zombie until we exit.</summary>
     public void Dispose() => supervisor.Stop();

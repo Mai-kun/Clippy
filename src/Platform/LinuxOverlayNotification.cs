@@ -912,12 +912,6 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
     private static partial nint XDefaultRootWindow(nint display);
 
     [LibraryImport("libX11.so.6")]
-    private static partial nint XDefaultVisual(nint display, int screen);
-
-    [LibraryImport("libX11.so.6")]
-    private static partial nint XDefaultColormap(nint display, int screen);
-
-    [LibraryImport("libX11.so.6")]
     private static partial int XDisplayWidth(nint display, int screen);
 
     [LibraryImport("libX11.so.6")]

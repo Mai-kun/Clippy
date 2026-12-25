@@ -40,7 +40,6 @@ internal sealed class Mp4Writer
 
     public int AudioSampleRate => audioSampleRate;
 
-    public int AudioChannels => audioChannels;
     public int SampleCount => samples.Count + audioSamples.Count;
 
     /// <summary>
