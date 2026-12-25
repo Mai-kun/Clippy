@@ -66,8 +66,10 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
 
         // -g is a FRAME count, and WGC delivers a variable frame rate (measured 11-55 fps), so a
         // keyframe every N frames would land at an unpredictable interval in seconds. Clips are cut in
-        // real time, so the I-frame interval is forced in seconds.
-        "-force_key_frames", "expr:gte(t,n_forced*1)",
+        // real time, so the I-frame interval is forced in seconds. They count from the last keyframe
+        // and not from the start: after a night in which the PC slept, every picture would become one
+        // until there was one for each second of the night.
+        "-force_key_frames", "expr:isnan(prev_forced_t)+gte(t,prev_forced_t+1)",
     ];
 
     /// <summary>
