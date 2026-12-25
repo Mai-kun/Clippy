@@ -380,7 +380,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     private void StopAccepting(string reason)
     {
         broken = true;
-        UpdateService.LogDiagnostic($"Audio: the AAC encoder failed ({reason}); no sound is recorded until restart.");
+        UpdateService.LogDiagnostic($"Audio: the AAC encoder failed ({reason}).");
     }
 
     /// <summary>Encodes one packet, preceded by the silence that belongs between it and the last one.</summary>

@@ -27,6 +27,7 @@ internal static class AudioPipelineSelfTest
         FormatConversion();
         FormatChangeInCapture();
         UnusualDevices();
+        ReplacedPair();
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
@@ -326,6 +327,51 @@ internal static class AudioPipelineSelfTest
         }
 
         Console.WriteLine("       format: devices at 96 kHz, 192 kHz, 32 kHz and in 32-bit integers are recorded in 48 kHz stereo");
+    }
+
+    /// <summary>
+    /// After an encoder failed, it and the capture are replaced. By then the device can be another one, but
+    /// the sound goes on in the same history, and one track holds only one sample rate.
+    /// </summary>
+    private static void ReplacedPair()
+    {
+        var before = PcmFormat.Float32(44100, 2);
+        var endpoints = new FakeEndpoints { Devices = { ["speakers"] = PcmFormat.Float32(96000, 8) } };
+        using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, endpoints, Fast, before);
+        Require(capture.OutputFormat == before, $"the second capture delivers {capture.OutputFormat} after {before}");
+        long bytes = 0;
+        var packets = 0;
+        capture.Sink = (buffer, _) =>
+        {
+            Interlocked.Add(ref bytes, buffer.Length);
+            Interlocked.Increment(ref packets);
+        };
+        capture.Start();
+        Require(SpinWait.SpinUntil(() => Volatile.Read(ref packets) > 200, 3000), "no sound from the second capture");
+        Within(3000, capture.Dispose, "stopping the capture");
+        RequireNear(bytes / (double)packets / before.BlockAlign, before.SampleRate / 100.0, 5, "frames per 10 ms packet");
+
+        var tone = TonePacket();
+        var ring = new RingBuffer(double.MaxValue, isVideo: false);
+        var clock = 5.0;
+        for (var part = 0; part < 2; part++, clock += 20)
+        {
+            IAudioEncoder encoder = MfAudioEncoder.Start(Stereo, 0);
+            encoder.StartDrain(ring);
+            if (part > 0)
+                encoder.Write([], Position(ring.NewestSeconds + FrameSeconds));
+            for (var i = 0; i < 100; i++, clock += PacketSeconds)
+                encoder.Write(tone, Position(clock));
+            Require(!encoder.Failed, "a working encoder says that it failed");
+            encoder.Dispose();
+            Require(encoder.Failed, "an encoder that is gone says that it works");
+            RequireNear(ring.NewestSeconds, clock, 6 * FrameSeconds, $"newest AAC frame of encoder {part + 1}");
+        }
+
+        var times = ring.Packets.Select(p => p.CaptureClockSeconds).ToList();
+        foreach (var (time, next) in times.Zip(times.Skip(1)))
+            RequireNear(next - time, FrameSeconds, 0.001, "from one AAC frame to the next");
+        Console.WriteLine("       encoder: a second one goes on where the first ended, in the same format on another device");
     }
 
     // ---- Device recovery ---------------------------------------------------------------------------

@@ -38,7 +38,8 @@ internal static class NotificationCenter
     /// pw-play on Linux) and stays at the export site, which already knows the config. The text is
     /// what the player wants -- length and disk cost -- not a path.
     /// </summary>
-    public static void ClipSaved(double clipSeconds, double megabytes)
+    /// <param name="soundIsDown">Sound is wanted and cannot be recorded, which nobody would hear before the next clip.</param>
+    public static void ClipSaved(double clipSeconds, double megabytes, bool soundIsDown = false)
     {
         // Rounded, not truncated: a 30 s clip that the encoder closed at 29.96 s is 30 s to the
         // player, and "0:29" reads as a clip that came up a second short -- i.e. as a recorder
@@ -48,7 +49,7 @@ internal static class NotificationCenter
         {
             Kind = NotificationKind.ClipSaved,
             Title = "Clip Saved",
-            Subtitle = $"{ClipStamp(total)} · {megabytes:F1} MB",
+            Subtitle = $"{ClipStamp(total)} · {megabytes:F1} MB{(soundIsDown ? " · no sound" : "")}",
         });
     }
 

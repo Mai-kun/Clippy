@@ -70,7 +70,9 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
             .. format.FormatArguments,
             "-i", "-",
             "-vn",
-            "-c:a", "aac", "-b:a", "192k",
+            // Two channels whatever the device has, as from the Media Foundation encoder, which can have
+            // made the sound in front of this one.
+            "-c:a", "aac", "-b:a", "192k", "-ac", "2",
             // Raw ADTS on stdout, not an m4a container: the history holds single frames, and there are
             // no time stamps in it to disagree with the video about where time starts.
             "-f", "adts", "pipe:1",

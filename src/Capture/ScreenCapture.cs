@@ -66,13 +66,15 @@ internal sealed partial class ScreenCapture : IDisposable
     public TrayIcon? tray;
     private string? videoEncoder;
     private bool withAudio;
+
+    // Replaced together, by StartAudio, and only under sync.
     private AudioCapture? audio;
     private IAudioEncoder? audioEncoder;
 
     /// <summary>
     /// Retargets the live loopback to another render endpoint, from the tray's Audio Device menu.
-    /// The capture is built lazily at the first frame, so a choice made before that simply joins
-    /// the config the recorder reads when it opens the device; after that it switches in place.
+    /// While there is none, the choice simply joins the config that the recorder reads when it opens
+    /// the device.
     /// </summary>
     public void SwitchAudioDevice(string deviceIdOrName) => audio?.SwitchDevice(deviceIdOrName);
 
@@ -204,7 +206,8 @@ internal sealed partial class ScreenCapture : IDisposable
         // The shared pipeline routes it: overlay card, toast, or nothing per the config, and the
         // text is the same on Linux. A notification is never worth failing an export that already
         // wrote its bytes, and ClipSaved already never throws.
-        NotificationCenter.ClipSaved(clip.Seconds, FileMegabytes(path));
+        NotificationCenter.ClipSaved(clip.Seconds, FileMegabytes(path),
+            soundIsDown: withAudio && audioEncoder is not { Failed: false });
 
         // After the file exists, not before: a quota check that ran first could delete the clip this
         // export is about to write, if the folder were already at the limit and this clip's name
@@ -274,10 +277,6 @@ internal sealed partial class ScreenCapture : IDisposable
     /// swapping the encoder a change that cannot reach the A/V alignment.
     /// </summary>
     private IVideoEncoder? encoder;
-    /// <summary>True once the audio side has been wired on the first frame.</summary>
-    private bool audioInitialised;
-    /// <summary>True once the first frame has reached the encoder.</summary>
-    private bool firstFrameEncoded;
 
     // Phase 4: the encoders feed these in-memory rings instead of writing files, and a clip is
     // produced by slicing them. The only thing the two share is the capture clock on each packet.
@@ -423,9 +422,7 @@ internal sealed partial class ScreenCapture : IDisposable
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                var problem = $"Recording: could not create the folder {directory} ({ex.Message}).";
-                Console.WriteLine(problem);
-                UpdateService.LogDiagnostic(problem);
+                Report($"Recording: could not create the folder {directory} ({ex.Message}).");
             }
         }
         LogPaths.Rotate(logsDirectory);
@@ -641,6 +638,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
             session!.StartCapture();
             using var healthTimer = new Timer(_ => CheckCaptureHealth(), null, HealthCheckInterval, HealthCheckInterval);
+            using var audioTimer = withAudio ? new Timer(_ => StartAudio(), null, TimeSpan.Zero, AudioCheckInterval) : null;
             using var timer = duration is { } timeout
                 ? new Timer(_ => Stop($"capture duration {timeout.TotalSeconds:F0}s elapsed"), null, timeout, Timeout.InfiniteTimeSpan)
                 : null;
@@ -819,43 +817,10 @@ internal sealed partial class ScreenCapture : IDisposable
 
             if (videoPath is not null)
             {
-                // A flag, NOT currentFrame == 1: any early return above that drops frame 1 would keep
-                // audio.Start() below from ever being called -- silent clips.
-                var isFirstFrame = !firstFrameEncoded;
-                firstFrameEncoded = true;
-
-                // Hand the frame over the way this encoder can take it.
-                //
-                // This used to read every frame back to system memory unconditionally, on the comment
-                // that Windows.Graphics.Capture and the hardware encoder "cannot share a device". That
-                // does not hold here: this class creates one D3D11 device and hands the very same one
-                // to both the capture and the encoder, so a frame-pool texture is already on the
-                // encoder's device and no copy between devices is involved. The direct NVENC path
-                // therefore hands the texture to the encoder as it is, in EncodeFrame. Every other
-                // encoder still gets BGRA, because the ffmpeg and media-foundation encoders take CPU
-                // pixels and that has not changed.
-                if (!audioInitialised)
-                {
-                    // The video encoder is already running: it was built before StartCapture, which is
-                    // the whole point of the move. Only the audio side is left, and it starts with the
-                    // first frame.
-                    audioInitialised = true;
-
-                    if (withAudio)
-                    {
-                        audio = new AudioCapture(stopwatch, config.AudioDevice);
-                        ArgumentNullException.ThrowIfNull(audioRing);
-                        audioEncoder = StartAudioEncoder(config, audio, videoPath, masterZeroSeconds, logsDirectory);
-                        audio.Sink = (buffer, qpc) => audioEncoder!.Write(buffer, qpc);
-                        audioEncoder.StartDrain(audioRing);
-                        Console.WriteLine($"Audio: system loopback [{audio.Format}]");
-                    }
-                }
-
                 // Startup cross-check: the compositor's own QPC for the first video frame, against
                 // the first audio packet's QPC. Their difference is the whole A/V offset, measured
                 // directly on the hardware clock, with no alignment or muxer in the way.
-                if (isFirstFrame)
+                if (currentFrame == 1)
                 {
                     Console.WriteLine($"[start] first VIDEO frame: sysRelTicks={frame.SystemRelativeTime.Ticks} " +
                         $"qpc={(frame.SystemRelativeTime.Ticks / 1e7):F6} " +
@@ -873,14 +838,6 @@ internal sealed partial class ScreenCapture : IDisposable
                     return;
 
                 EncodeFrame(encoder, frame, frame.SystemRelativeTime.TotalSeconds - masterZeroSeconds);
-
-                if (isFirstFrame && audio is not null)
-                {
-                    audio.Start();
-                    UpdateService.LogDiagnostic(
-                        $"Audio: WASAPI started on the first encoded frame (capture frame #{currentFrame}).");
-                }
-
                 return;
             }
 
@@ -957,6 +914,9 @@ internal sealed partial class ScreenCapture : IDisposable
         // The texture is opened here and released immediately after: the encoder reads it where it
         // lives, and heldFrame is what keeps the surface from being recycled.
         using var texture = CaptureInterop.GetTexture(frame.Surface);
+
+        // The capture and the direct encoder work on the same D3D11 device, so that one takes the texture
+        // where it is. ffmpeg takes pixels in system memory.
         switch (target)
         {
             case NvencDirectVideoEncoder direct:
@@ -1036,7 +996,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
     private void KeepAlive()
     {
-        if (encoder is not { } target || heldFrame is not { } frame || !firstFrameEncoded)
+        if (encoder is not { } target || heldFrame is not { } frame)
             return;
         if (stopwatch.Elapsed.TotalSeconds - lastEncodeSeconds < KeepAliveSeconds)
             return;
@@ -1226,9 +1186,7 @@ internal sealed partial class ScreenCapture : IDisposable
             wanted = "h264_nvenc";
             if (otherRefusal != refusal)
                 refusal += $"; {otherRefusal}";
-            var report = $"Video: NVENC cannot be used directly ({refusal}); recording through ffmpeg, which costs more.";
-            Console.WriteLine(report);
-            UpdateService.LogDiagnostic(report);
+            Report($"Video: NVENC cannot be used directly ({refusal}); recording through ffmpeg, which costs more.");
         }
 
         IVideoEncoder fallback;
@@ -1360,43 +1318,115 @@ internal sealed partial class ScreenCapture : IDisposable
         return device;
     }
 
+    /// <summary>How often the sound is checked, and so how long it is missing after its encoder failed.</summary>
+    private static readonly TimeSpan AudioCheckInterval = TimeSpan.FromSeconds(30);
+
+    private int audioStarting;
+    private PcmFormat? audioFormat;
+    private string? audioProblem;
+
+    /// <summary>
+    /// Opens the loopback and its encoder, at the start and again whenever the encoder is down. Lost and
+    /// changed devices are not its business: <see cref="LoopbackSupervisor"/> sees to those.
+    /// </summary>
+    /// <remarks>
+    /// The video does not wait for any of this. Every packet carries its capture time, so sound may begin
+    /// before the first picture or a minute after it.
+    /// </remarks>
+    private void StartAudio()
+    {
+        if (audioEncoder is { Failed: false } || Interlocked.Exchange(ref audioStarting, 1) != 0)
+            return;
+
+        AudioCapture? capture = null;
+        IAudioEncoder? opened = null;
+        try
+        {
+            // First, so that the last sound of the old encoder is in the history before any of the new one.
+            audio?.Dispose();
+            audioEncoder?.Dispose();
+
+            capture = new AudioCapture(stopwatch, config.AudioDevice, audioFormat);
+            opened = StartAudioEncoder(capture);
+            opened.StartDrain(audioRing!);
+
+            // Behind an old encoder the new one starts where that one ended, and so fills the time between
+            // with silence like any other pause. A player does not show a hole in a sound track: it plays
+            // on, and everything behind the hole comes too early.
+            if (audioRing!.Count > 0)
+            {
+                var end = audioRing.NewestSeconds + (AudioTimeline.SamplesPerFrame / (double)capture.SampleRate);
+                opened.Write([], (long)((masterZeroSeconds + end) * 10_000_000));
+            }
+
+            capture.Sink = opened.Write;
+            lock (sync)
+            {
+                if (disposed)
+                    return;
+                (audio, audioEncoder) = (capture, opened);
+            }
+
+            capture.Start();
+            Report($"Audio: system loopback [{capture.Format}]");
+            (audioFormat, audioProblem) = (capture.OutputFormat, null);
+            (capture, opened) = (null, null);
+        }
+        catch (Exception ex)
+        {
+            // Twice a minute for as long as it lasts: one line says it as well as thousands.
+            if (audioProblem != ex.Message)
+                Report($"Audio: no sound is recorded ({ex.GetType().Name}: {ex.Message}); trying again until it is.");
+            audioProblem = ex.Message;
+        }
+        finally
+        {
+            capture?.Dispose();
+            opened?.Dispose();
+            Volatile.Write(ref audioStarting, 0);
+        }
+    }
+
     /// <summary>
     /// Builds the audio encoder the config asked for, falling back to ffmpeg if the MFT path cannot be
     /// set up here.
     ///
     /// The fallback is automatic and loud on purpose. A machine without a usable AAC MFT still has to
     /// record audio, and a recorder that silently captured nothing would be discovered much later --
-    /// when a clip had no sound. Saying "fell back" once at startup is the whole difference.
+    /// when a clip had no sound. Saying "fell back" is the whole difference.
     /// </summary>
-    private static IAudioEncoder StartAudioEncoder(
-        ClippyConfig config,
-        AudioCapture audio,
-        string clipPath,
-        double masterZeroSeconds,
-        string? logsDirectory)
+    private IAudioEncoder StartAudioEncoder(AudioCapture source)
     {
-        var wantMf = !string.Equals(config.AudioEncoder, "ffmpeg", StringComparison.OrdinalIgnoreCase);
+        IAudioEncoder Ffmpeg() => new FfmpegAudioEncoder(videoPath!, source, masterZeroSeconds, logsDirectory);
 
-        if (wantMf)
+        if (string.Equals(config.AudioEncoder, "ffmpeg", StringComparison.OrdinalIgnoreCase))
+            return Ffmpeg();
+
+        try
         {
+            return MfAudioEncoder.Start(source.OutputFormat, masterZeroSeconds);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        {
+            var refusal = $"Media Foundation cannot encode it ({ex.GetType().Name}: {ex.Message})";
             try
             {
-                return MfAudioEncoder.Start(audio.OutputFormat, masterZeroSeconds);
+                var fallback = Ffmpeg();
+                Report($"Audio: {refusal}; the sound goes through ffmpeg instead.");
+                return fallback;
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+            catch (InvalidOperationException problem)
             {
-                // The console alone is not evidence: the tray hides it. update.log + clippy-error.log
-                // are where a "my clips have no sound" report gets its first real clue, so the exact
-                // reason is written there before the fallback takes over.
-                var reason = $"[audio] Media Foundation encoder unavailable ({ex.GetType().Name}: {ex.Message}); " +
-                             "falling back to ffmpeg for audio -- the recording still works, it just needs " +
-                             "the ffmpeg process again.";
-                Console.WriteLine(reason);
-                UpdateService.LogDiagnostic(reason);
+                throw new InvalidOperationException($"{refusal}, and {problem.Message}", problem);
             }
         }
+    }
 
-        return new FfmpegAudioEncoder(clipPath, audio, masterZeroSeconds, logsDirectory);
+    /// <summary>The console alone is not evidence: the tray hides it.</summary>
+    private static void Report(string message)
+    {
+        Console.WriteLine(message);
+        UpdateService.LogDiagnostic(message);
     }
 }
 

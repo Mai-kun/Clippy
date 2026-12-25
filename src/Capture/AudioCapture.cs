@@ -70,8 +70,12 @@ internal sealed class AudioCapture : IDisposable
     /// The raw config/tray value: null, empty or "default" follows the system default output; anything else
     /// is matched against the active endpoints' ID or friendly name.
     /// </param>
-    public AudioCapture(Stopwatch stopwatch, string? targetDeviceIdOrName = null)
-        : this(stopwatch, targetDeviceIdOrName, new WasapiEndpoints())
+    /// <param name="outputFormat">
+    /// The format of the capture this one replaces: a clip can hold only one sample rate, and the sound of
+    /// both ends up in the same history. Null for the first one, which takes the format of the device.
+    /// </param>
+    public AudioCapture(Stopwatch stopwatch, string? targetDeviceIdOrName = null, PcmFormat? outputFormat = null)
+        : this(stopwatch, targetDeviceIdOrName, new WasapiEndpoints(), outputFormat: outputFormat)
     {
     }
 
@@ -80,7 +84,8 @@ internal sealed class AudioCapture : IDisposable
         Stopwatch stopwatch,
         string? targetDeviceIdOrName,
         ILoopbackEndpoints endpoints,
-        LoopbackTimings? timings = null)
+        LoopbackTimings? timings = null,
+        PcmFormat? outputFormat = null)
     {
         this.stopwatch = stopwatch;
         supervisor = new LoopbackSupervisor(endpoints, targetDeviceIdOrName, OnDataAvailable, Report, timings);
@@ -89,9 +94,10 @@ internal sealed class AudioCapture : IDisposable
         // With no output device to ask, the common one: the clip gets its sound when a device appears.
         // The same for a device whose format the system encoder refuses, which would otherwise have no
         // sound at all on a machine without ffmpeg.
-        OutputFormat = supervisor.Prepare()?.Format is { } format && MfAudioEncoder.Accepts(format)
-            ? format
-            : PcmFormat.Float32(48000, 2);
+        OutputFormat = outputFormat ??
+            (supervisor.Prepare()?.Format is { } format && MfAudioEncoder.Accepts(format)
+                ? format
+                : PcmFormat.Float32(48000, 2));
     }
 
     /// <summary>The console is hidden once the recorder lives in the tray, so the log gets it too.</summary>
