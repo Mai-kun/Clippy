@@ -36,6 +36,7 @@ Run these from the publish (or build) output directory; every one must exit with
 .\Clippy.exe --test-mp4
 .\Clippy.exe --test-audio-timeline
 .\Clippy.exe --test-card
+.\Clippy.exe --test-config
 .\Clippy.exe --test-nvenc-native   # needs an NVIDIA GPU
 ```
 

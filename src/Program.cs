@@ -75,6 +75,9 @@ if (args.Contains("--test-overlay-lifecycle"))
 if (args.Contains("--test-card"))
     return Clippy.NotificationCardSelfTest.Run();
 
+if (args.Contains("--test-config"))
+    return Clippy.ConfigSelfTest.Run();
+
 if (args.Contains("--test-ring"))
     return Clippy.RingBufferSelfTest.Run();
 
@@ -425,6 +428,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-parsers             H.264 / AAC parser self-test");
     Console.WriteLine("  --test-ring                ring buffer self-test");
     Console.WriteLine("  --test-mp4                 MP4 writer self-test");
+    Console.WriteLine("  --test-config              settings, clips quota, logs and updater self-test");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine("  --test-mft-audio          spike: can the system AAC encoder emit ADTS? (Windows only)");
     Console.WriteLine("  --test-mft-video          spike: can a system H.264 MFT be driven at all? (Windows only)");
