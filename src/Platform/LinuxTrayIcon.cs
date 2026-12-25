@@ -234,9 +234,12 @@ internal sealed class LinuxTrayIcon : IDisposable
         var attempts = 0;
         while (true)
         {
+            // Without a panel this goes on until Clippy exits, and Dispose has then taken the bus away.
+            if (bus is not { } connection)
+                return;
             try
             {
-                bus.Call(WatcherName, "/StatusNotifierWatcher", WatcherName, "RegisterStatusNotifierItem", "s",
+                connection.Call(WatcherName, "/StatusNotifierWatcher", WatcherName, "RegisterStatusNotifierItem", "s",
                     w => w.String(ItemPath), 10_000);
                 break;
             }
@@ -253,7 +256,7 @@ internal sealed class LinuxTrayIcon : IDisposable
 
         registered = true;
         Console.WriteLine("Tray: StatusNotifierItem registered (left click saves the short clip, right click opens the menu).");
-        bus.StartDispatch();
+        bus?.StartDispatch();
     }
 
     /// <summary>
