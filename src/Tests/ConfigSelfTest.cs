@@ -12,6 +12,8 @@ internal static class ConfigSelfTest
         var failures = 0;
         failures += Check("Config: a change leaves the rest of the file alone", ChangeKeepsTheFile);
         failures += Check("Config: a broken file is kept and reported", BrokenFile);
+        failures += Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
+        failures += Check("Config: the storage limit never moves to another folder", LimitStaysWithItsFolder);
         failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
         failures += Check("Clip naming: ISO stamp sorts chronologically and never collides", () => ClipNaming(PlatformClipPath.ClipPath));
 #if WINDOWS
@@ -159,6 +161,12 @@ internal static class ConfigSelfTest
             PickBitrate(config, 12);
             Expect(File.ReadAllText(path), wrongType.Replace("20", "12"), "file after a click");
         });
+        WithConfigFile("{ \"VideoEncoder\": null, \"ShortClipSeconds\": 45 }", path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect(config.VideoEncoder, "nvenc_direct", "encoder instead of null");
+            Expect(config.ShortClipSeconds, 45, "length beside a null");
+        });
 
         // Written by an editor that saves in the local code page: the edit cannot keep those bytes.
         WithConfigFile(null, path =>
@@ -171,6 +179,63 @@ internal static class ConfigSelfTest
         });
 
         Console.WriteLine("       kept as .bad without touching an earlier copy; a wrong value costs only itself");
+    }
+
+    private static void CorrectionsAreReported()
+    {
+        static ClippyConfig Load(string json)
+        {
+            ClippyConfig? config = null;
+            WithConfigFile(json, path =>
+            {
+                config = ClippyConfig.LoadFrom(path);
+                Expect(File.ReadAllText(path), json, "file after a load");
+            });
+            return config!;
+        }
+
+        static void Named(ClippyConfig config, string what)
+        {
+            if (config.Problem?.Contains(what) != true)
+                throw new InvalidOperationException($"'{what}' is not in the report: '{config.Problem}'");
+        }
+
+        var wrong = Load("""
+            { "ShortClipHotkey": "5", "VideoCodec": "av1", "NotificationType": "balloon", "MaxClipsFolderSizeGB": 15,
+              "LongClipSeconds": -1, "VideoBitrateMbps": 100 }
+            """);
+        foreach (var name in new[] { "ShortClipHotkey", "VideoCodec", "NotificationType", "MaxClipsFolderSizeGB", "LongClipSeconds", "VideoBitrateMbps" })
+            Named(wrong, name);
+        Expect((wrong.ShortClipHotkey, wrong.VideoCodec, wrong.NotificationType, wrong.MaxClipsFolderSizeGB, wrong.LongClipSeconds),
+            ("F8", "hevc", "overlay", 0, 180.0), "values in use");
+
+        Expect(wrong.VideoBitrateMbps, ClippyConfig.MaxVideoBitrateMbps, "bitrate above the range");
+        Expect(Load("{ \"VideoBitrateMbps\": 1 }").VideoBitrateMbps, ClippyConfig.MinVideoBitrateMbps, "bitrate below the range");
+        Named(Load("{ \"ShortClipHotkey\": \"f9\" }"), "key of both clips");
+        Expect(Load("{ \"ShortClipHotkey\": \"NumPad1\", \"VideoCodec\": \"H264\", \"MicrophoneDevice\": \"\" }").Problem, null, "problem with good values");
+    }
+
+    /// <summary>
+    /// The clips folder and its limit belong together. With the folder unusable the default one takes its
+    /// place, and what lies there was never meant to be trimmed.
+    /// </summary>
+    private static void LimitStaysWithItsFolder()
+    {
+        foreach (var folder in new[] { "42", "\" \"", "null" })
+        {
+            var json = $"{{ \"OutputFolder\": {folder}, \"MaxClipsFolderSizeGB\": 10 }}";
+            WithConfigFile(json, path =>
+            {
+                var config = ClippyConfig.LoadFrom(path);
+                Expect(config.MaxClipsFolderSizeGB, 0, $"limit with OutputFolder {folder}");
+                config.Save();
+                Expect(File.ReadAllText(path), json, "file after a save that changed nothing");
+            });
+        }
+
+        // Any other mistake leaves the limit in force, or a typo would let the folder grow for good.
+        WithConfigFile("{ \"VideoCodec\": \"av1\", \"MaxClipsFolderSizeGB\": 10 }", path =>
+            Expect(ClippyConfig.LoadFrom(path).MaxClipsFolderSizeGB, 10, "limit beside an unknown codec"));
     }
 
     /// <summary>

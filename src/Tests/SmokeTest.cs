@@ -116,7 +116,7 @@ internal static class SmokeTest
     /// The tray's bitrate table has to satisfy two things that only fail at runtime, and both fail
     /// silently: an id used twice makes one of the two rates unselectable while the other one still
     /// gets its check mark, and a value outside the config's clamp is written to config.json and
-    /// then replaced with 6 on the next load, so the menu would offer a setting that does not stick.
+    /// then moved into the range on the next load, so the menu would offer a setting that does not stick.
     /// </summary>
     private static void BitrateOptions()
     {

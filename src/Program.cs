@@ -171,6 +171,7 @@ var nonOptionArgs = args.Where(a => !IsRunOption(a)).ToArray();
 if (nonOptionArgs.Length == 0)
 {
     var defaults = ClippyConfig.Load();
+    ClipsQuota.Enforce(defaults.ResolveOutputFolder(), defaults.MaxClipsFolderSizeGB);
     return platform.RunVideo(new PlatformRecordingOptions(
         // No timeout: this mode runs until the user quits it from the tray, which is what an instant
         // replay is for. A duration would silently stop the recorder at an arbitrary moment.
@@ -308,6 +309,7 @@ if (args.FirstOrDefault() == "--record")
     // Loaded once here and passed down, so the output folder, the hotkey bindings and the sound
     // setting all come from the same file for the whole run.
     var config = ClippyConfig.Load();
+    ClipsQuota.Enforce(config.ResolveOutputFolder(), config.MaxClipsFolderSizeGB);
     var videoSeconds = args.Length > 1 && double.TryParse(args[1], CultureInfo.InvariantCulture, out var parsed) && parsed > 0
         ? parsed
         : 60;
