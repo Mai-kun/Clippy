@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Clippy;
@@ -58,16 +59,9 @@ internal static class UpdateService
     public static bool IsInstalled =>
         File.Exists(Path.Combine(AppContext.BaseDirectory, "unins000.exe"));
 
-    /// <summary>
-    /// The asset that updates THIS copy, or the other one when a release ships only that. On Linux
-    /// there is no fallback: a release without the tarball (an older, Windows-only one) reads as
-    /// "no matching asset" and therefore no update, which is the honest answer -- a Linux copy
-    /// must never land on a Windows asset.
-    /// </summary>
-    private static string WantedAsset => !OperatingSystem.IsWindows() ? AssetLinux
+    /// <summary>The only asset that can update THIS copy: how it is applied follows from what it is.</summary>
+    internal static string WantedAsset => !OperatingSystem.IsWindows() ? AssetLinux
         : IsInstalled ? AssetSetup : AssetPortable;
-    private static string FallbackAsset => !OperatingSystem.IsWindows() ? ""
-        : IsInstalled ? AssetPortable : AssetSetup;
 
     public static string Version => CurrentVersion;
 
@@ -130,53 +124,23 @@ internal static class UpdateService
             if (root.TryGetProperty("body", out var bodyElement) && bodyElement.ValueKind == JsonValueKind.String)
                 releaseNotes = ExtractChangeSummary(bodyElement.GetString() ?? "");
 
-            if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+            if (!IsNewer(tag, CurrentVersion))
             {
-                Log($"Release {tag} has no valid assets array; staying on {CurrentVersion}.");
+                Log($"The latest release '{tag}' is not newer than {CurrentVersion}; staying on {CurrentVersion}.");
                 return UpdateInfo.UpToDate;
             }
 
-            var assetList = new List<(string Name, string Url)>();
-            foreach (var asset in assets.EnumerateArray())
-            {
-                if (asset.TryGetProperty("name", out var name) &&
-                    asset.TryGetProperty("browser_download_url", out var download))
-                {
-                    assetList.Add((name.GetString() ?? "", download.GetString() ?? ""));
-                }
-            }
-
-            Log($"Release {tag} contains {assetList.Count} asset(s):" + Environment.NewLine +
-                string.Join(Environment.NewLine, assetList.Select(a => $"  - {a.Name}: {a.Url}")));
-
-            var isInstalled = IsInstalled;
             var wanted = WantedAsset;
-            var fallback = FallbackAsset;
-            Log($"Mode: {(isInstalled ? "Installed (Setup)" : "Portable (Zip)")}. Wanted: '{wanted}', fallback: '{fallback}'.");
-
-            var chosen = assetList.FirstOrDefault(a => string.Equals(a.Name, wanted, StringComparison.OrdinalIgnoreCase));
-            if (chosen.Url is null)
+            if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array ||
+                FindAsset(assets, wanted) is not { } downloadUrl)
             {
-                Log($"Wanted asset '{wanted}' not found, trying fallback '{fallback}'...");
-                chosen = assetList.FirstOrDefault(a => string.Equals(a.Name, fallback, StringComparison.OrdinalIgnoreCase));
+                // There is something newer, so "up to date" would be the wrong answer.
+                Log($"Release {tag} has no '{wanted}'; staying on {CurrentVersion}.");
+                return UpdateInfo.Unknown($"Release {tag} has no {wanted} yet");
             }
 
-            if (chosen.Url is null)
-            {
-                Log($"No matching asset ('{wanted}' or '{fallback}') found in release {tag}.");
-                return UpdateInfo.UpToDate;
-            }
-
-            Log($"Selected asset: '{chosen.Name}' with URL: {chosen.Url}");
-
-            if (tag.Length == 0 || !IsNewer(tag, CurrentVersion))
-            {
-                Log($"{tag} is not newer than {CurrentVersion}; staying on {CurrentVersion}.");
-                return UpdateInfo.UpToDate;
-            }
-
-            Log($"Update available: {CurrentVersion} -> {tag} ({chosen.Url}).");
-            return new UpdateInfo(true, tag, chosen.Url, releaseNotes);
+            Log($"Update available: {CurrentVersion} -> {tag} ({downloadUrl}).");
+            return new UpdateInfo(true, tag, downloadUrl, releaseNotes);
         }
         catch (Exception ex)
         {
@@ -184,6 +148,31 @@ internal static class UpdateService
             return UpdateInfo.Unknown(ex is JsonException ? "GitHub sent an unexpected answer" : "GitHub could not be reached");
         }
     }
+
+    /// <summary>
+    /// The download address of an asset, or null. The checksum GitHub reports for it becomes the fragment
+    /// of the address, a part that is never sent to a server, so that <see cref="DownloadReleaseAsync"/>
+    /// can compare it with what arrived.
+    /// </summary>
+    private static string? FindAsset(JsonElement assets, string wanted)
+    {
+        foreach (var asset in assets.EnumerateArray())
+        {
+            if (!asset.TryGetProperty("name", out var name) || !asset.TryGetProperty("browser_download_url", out var url) ||
+                !string.Equals(name.GetString(), wanted, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // Null for files uploaded before GitHub began to report it.
+            var digest = asset.TryGetProperty("digest", out var element) ? element.GetString() : null;
+            return digest?.StartsWith("sha256:", StringComparison.Ordinal) == true
+                ? $"{url.GetString()}{ChecksumFragment}{digest["sha256:".Length..]}"
+                : url.GetString();
+        }
+
+        return null;
+    }
+
+    private const string ChecksumFragment = "#sha256=";
 
     /// <summary>
     /// Compares two tags as dotted numbers. Anything unparseable counts as "not newer", so a
@@ -365,6 +354,9 @@ internal static class UpdateService
     /// HttpClient.Timeout ends with the headers when the body is streamed, so a server that stops
     /// halfway would be waited for forever. The clock here is restarted by every chunk instead.
     ///
+    /// A checksum in the fragment of the address is compared as well. It comes from the same place as the
+    /// file, so it proves that the file arrived as it was published, not who published it.
+    ///
     /// file:// is not a scheme the release server hands out; it exists for --test-update-apply,
     /// which exercises the apply logic against a local archive without a GitHub release.
     /// </summary>
@@ -421,6 +413,14 @@ internal static class UpdateService
             {
                 throw new IOException($"{what}: the server sent nothing for {stall.TotalSeconds:F0} s; nothing is applied.");
             }
+        }
+
+        if (uri?.Fragment.StartsWith(ChecksumFragment, StringComparison.Ordinal) == true)
+        {
+            await using var file = File.OpenRead(targetPath);
+            var actual = Convert.ToHexString(await SHA256.HashDataAsync(file).ConfigureAwait(false));
+            if (!actual.Equals(uri.Fragment[ChecksumFragment.Length..], StringComparison.OrdinalIgnoreCase))
+                throw new IOException($"{what}: the checksum differs from the published one ({actual}); nothing is applied.");
         }
 
         Log($"Downloaded {what} successfully ({new FileInfo(targetPath).Length} bytes).");

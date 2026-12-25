@@ -23,6 +23,8 @@ internal static class ConfigSelfTest
         failures += Check("Logs: threads that log at once lose no line", LogTogether);
         failures += Check("Logs: rotation removes our own old logs and nothing else", LogRotation);
         failures += Check("Update: a check that failed does not claim to be up to date", UpdateCheckFailure);
+        failures += Check("Update: only a newer release with the file for this copy is offered", ReleaseAnswers);
+        failures += Check("Update: a file that differs from its checksum is refused", DownloadChecksum);
         failures += Check("Update: a stalled download fails, a slow one does not", DownloadStall);
         Console.WriteLine(failures == 0 ? "CONFIG SELFTEST: OK" : $"CONFIG SELFTEST: FAILED ({failures})");
         return failures;
@@ -464,24 +466,79 @@ internal static class ConfigSelfTest
     /// <summary>A refused connection and an error answer; neither is news about the version.</summary>
     private static void UpdateCheckFailure()
     {
+        if (CheckForUpdate("403 Forbidden", "", out var url) is not { Available: false, Problem: "GitHub answered 403" })
+            throw new InvalidOperationException("an error answer was not reported as a problem");
+
+        // Nobody listens there any more.
+        if (UpdateService.CheckForUpdateAsync(url, CancellationToken.None).GetAwaiter().GetResult() is not { Available: false, Problem: not null })
+            throw new InvalidOperationException("a refused connection was not reported as a problem");
+    }
+
+    /// <summary>Asks a local server that gives one answer.</summary>
+    private static UpdateInfo CheckForUpdate(string status, string body, out string url)
+    {
         using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
         listener.Start();
-        var url = $"http://127.0.0.1:{((System.Net.IPEndPoint)listener.LocalEndpoint).Port}/";
+        url = $"http://127.0.0.1:{((System.Net.IPEndPoint)listener.LocalEndpoint).Port}/";
 
         var check = UpdateService.CheckForUpdateAsync(url, CancellationToken.None);
         using (var client = listener.AcceptTcpClient())
         {
             var stream = client.GetStream();
             _ = stream.Read(new byte[4096]);
-            stream.Write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8);
+            stream.Write(System.Text.Encoding.UTF8.GetBytes(
+                $"HTTP/1.1 {status}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}"));
         }
-        if (check.GetAwaiter().GetResult() is not { Available: false, Problem: "GitHub answered 403" })
-            throw new InvalidOperationException("an error answer was not reported as a problem");
-
-        listener.Stop();
-        if (UpdateService.CheckForUpdateAsync(url, CancellationToken.None).GetAwaiter().GetResult() is not { Available: false, Problem: not null })
-            throw new InvalidOperationException("a refused connection was not reported as a problem");
+        return check.GetAwaiter().GetResult();
     }
+
+    private static void ReleaseAnswers()
+    {
+        static UpdateInfo Release(string tag, params string[] files) => CheckForUpdate("200 OK",
+            $$"""
+            { "tag_name": "{{tag}}", "assets": [{{string.Join(',', files.Select(f =>
+                $$"""{ "name": "{{f}}", "browser_download_url": "https://example.org/{{f}}", "digest": "sha256:AB12" }"""))}}] }
+            """, out _);
+
+        string[] all = ["Clippy-Setup.exe", "Clippy-win-x64.zip", "Clippy-linux-x64.tar.gz"];
+        var wanted = UpdateService.WantedAsset;
+        Expect(all.Contains(wanted), true, $"release ships {wanted}");
+
+        var newer = Release("v999.0.0", all);
+        Expect((newer.Available, newer.Tag, newer.DownloadUrl, newer.Problem),
+            (true, "v999.0.0", $"https://example.org/{wanted}#sha256=AB12", (string?)null), "newer release");
+
+        // The file of another kind of copy cannot be installed over this one, and "up to date" is not true.
+        var incomplete = Release("v999.0.0", all.Where(f => f != wanted).ToArray());
+        Expect((incomplete.Available, incomplete.Problem), (false, $"Release v999.0.0 has no {wanted} yet"), "release without our file");
+
+        foreach (var tag in new[] { UpdateService.CurrentVersion, "v1.0.4", "nightly" })
+            Expect(Release(tag), UpdateInfo.UpToDate, $"release {tag}");
+    }
+
+    private static void DownloadChecksum() => InFolder(folder =>
+    {
+        var source = Path.Combine(folder, "release.bin");
+        File.WriteAllText(source, "abc");
+        void Download(string fragment) => UpdateService
+            .DownloadReleaseAsync("test", new Uri(source).AbsoluteUri + fragment, Path.Combine(folder, "copy.bin"), "test file")
+            .GetAwaiter().GetResult();
+
+        // The published example of the algorithm: the hash of "abc".
+        const string hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        Download("");
+        Download("#sha256=" + hash);
+        try
+        {
+            Download("#sha256=" + hash.Replace('b', 'c'));
+        }
+        catch (IOException refused)
+        {
+            Console.WriteLine($"       {refused.Message}");
+            return;
+        }
+        throw new InvalidOperationException("a file with another checksum was accepted");
+    });
 
     /// <summary>
     /// A local server that announces a body and stops halfway, then one that takes several times the
