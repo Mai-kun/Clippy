@@ -18,6 +18,7 @@ internal static class LinuxSelfTest
         failures += Check("supervisor: a caller with a fallback gets its answer at once", FailedFirstBuildIsFinal);
         failures += Check("dbus: a slow handshake is waited for, a dead one is given up", BusHandshake);
         failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
+        failures += Check("portal: the cursor is asked for", PortalSession);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
@@ -173,5 +174,132 @@ internal static class LinuxSelfTest
         bus.Dispose(); // a second time does nothing
         return wait.Wait(2000) ? wait.Result : "still waiting";
     });
+
+    /// <summary>A real message bus of this test's own, or null on a machine without dbus-daemon.</summary>
+    private sealed class PrivateBus : IDisposable
+    {
+        private readonly string? address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
+        private readonly Process daemon;
+
+        public string Folder { get; }
+
+        private PrivateBus(string folder, Process daemon)
+        {
+            (Folder, this.daemon) = (folder, daemon);
+            Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", $"unix:path={folder}/bus");
+        }
+
+        public static PrivateBus? Start()
+        {
+            var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
+            try
+            {
+                var daemon = Process.Start("dbus-daemon", ["--session", "--nofork", $"--address=unix:path={folder}/bus"]);
+                for (var i = 0; i < 100 && !File.Exists($"{folder}/bus"); i++)
+                    Thread.Sleep(50);
+                return new PrivateBus(folder, daemon);
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine("[SKIP] there is no dbus-daemon here");
+                Directory.Delete(folder);
+                return null;
+            }
+        }
+
+        public void Dispose()
+        {
+            Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", address);
+            daemon.Kill();
+            daemon.WaitForExit(5000);
+            daemon.Dispose();
+            Directory.Delete(Folder, recursive: true);
+        }
+    }
+
+    private static byte[] Body(Action<DbusWriter> write)
+    {
+        var writer = new DbusWriter();
+        write(writer);
+        return writer.ToBytes();
+    }
+
+    private static void Own(LinuxDbus bus, string name) =>
+        bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su",
+            w => { w.WriteString(name); w.UInt32(0); }, 5000);
+
+    /// <summary>
+    /// The desktop's side of a screen share, on a private bus: the picker's answers and the cursor. The descriptor for PipeWire is the one thing it cannot hand out, so the
+    /// handshake ends right there.
+    /// </summary>
+    private static string? PortalSession()
+    {
+        using var bus = PrivateBus.Start();
+        if (bus is null)
+            return null;
+
+        using var desktop = LinuxDbus.Connect();
+        // The bus numbers its connections, and the portal client is the next one.
+        var client = $"1_{int.Parse(desktop.Hello().Split('.')[1]) + 1}";
+        Dictionary<string, DbusValue>? sources = null;
+
+        byte[] Answer(Dictionary<string, DbusValue> options, Action<DbusWriter> writeResults)
+        {
+            var request = $"/org/freedesktop/portal/desktop/request/{client}/{options["handle_token"].String}";
+            desktop.SendSignal(request, "org.freedesktop.portal.Request", "Response", "ua{sv}",
+                w => { w.UInt32(0); writeResults(w); });
+            return Body(w => w.ObjectPath(request));
+        }
+        void Serve(string interfaceName, string member, string signature, Func<DbusReader, byte[]> handler) =>
+            desktop.AddMethodHandler("/org/freedesktop/portal/desktop", interfaceName, member, handler, signature);
+
+        const string screenCast = "org.freedesktop.portal.ScreenCast";
+        const string sessionPath = "/org/freedesktop/portal/desktop/session/test";
+        Dictionary<string, (string, Action<DbusWriter>)> nothing = [];
+        Serve("org.freedesktop.DBus.Properties", "Get", "v", _ => Body(w => w.Variant("u", v => v.UInt32(3))));
+        Serve(screenCast, "CreateSession", "o", body => Answer(body.ReadStringVariantDict(), w =>
+            w.WriteOptionsDict(new Dictionary<string, (string, Action<DbusWriter>)>
+            {
+                ["session_handle"] = ("s", v => v.WriteString(sessionPath)),
+            })));
+        Serve(screenCast, "SelectSources", "o", body =>
+        {
+            body.ReadObjectPath();
+            sources = body.ReadStringVariantDict();
+            return Answer(sources, w => w.WriteOptionsDict(nothing));
+        });
+        Serve(screenCast, "Start", "o", body =>
+        {
+            body.ReadObjectPath();
+            body.ReadString();
+            return Answer(body.ReadStringVariantDict(), w =>
+                w.WriteOptionsDict(new Dictionary<string, (string, Action<DbusWriter>)>
+                {
+                    ["streams"] = ("a(ua{sv})", v =>
+                    {
+                        var streams = v.BeginArray(8);
+                        v.UInt32(42);
+                        v.WriteOptionsDict(nothing);
+                        v.EndArray(streams.LengthPosition, streams.ContentStart);
+                    }),
+                }));
+        });
+        Serve(screenCast, "OpenPipeWireRemote", "u", _ => Body(w => w.UInt32(0)));
+        Own(desktop, "org.freedesktop.portal.Desktop");
+        desktop.StartDispatch();
+
+        using var portal = LinuxPortal.Create(Path.Combine(bus.Folder, "token"));
+        try
+        {
+            portal.StartSession();
+            return "the handshake ended without a descriptor";
+        }
+        catch (IOException ex) when (ex.Message.Contains("no descriptor"))
+        {
+        }
+        if (sources is null || !sources.TryGetValue("cursor_mode", out var cursor) || cursor.UInt32 != 2)
+            return "the mouse cursor was not asked for";
+        return null;
+    }
 }
 #endif

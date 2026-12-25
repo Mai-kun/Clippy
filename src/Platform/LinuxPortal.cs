@@ -38,7 +38,7 @@ internal sealed class LinuxPortal : IDisposable
     private const uint PersistModePermanent = 2;
     /// <summary>Source types: 1 = MONITOR.</summary>
     private const uint SourceTypesMonitor = 1;
-    /// <summary>Cursor modes: 1 = hidden, 2 = embedded. Embedded matches the Windows capture, which includes the cursor.</summary>
+    /// <summary>Cursor modes: 1 = hidden (the default), 2 = embedded. Embedded matches the Windows capture, which includes the cursor.</summary>
     private const uint CursorModeEmbedded = 2;
 
     /// <summary>Long enough for a user to find the monitor picker on the first run.</summary>
@@ -216,6 +216,8 @@ internal sealed class LinuxPortal : IDisposable
         selectOptions["multiple"] = ("b", w => w.Bool(false));
         selectOptions["types"] = ("u", w => w.UInt32(SourceTypesMonitor));
         selectOptions["persist_mode"] = ("u", w => w.UInt32(PersistModePermanent));
+        if (HasEmbeddedCursor())
+            selectOptions["cursor_mode"] = ("u", w => w.UInt32(CursorModeEmbedded));
         if (!string.IsNullOrEmpty(restoreToken))
             selectOptions["restore_token"] = ("s", w => w.WriteString(restoreToken));
 
@@ -292,6 +294,27 @@ internal sealed class LinuxPortal : IDisposable
             LinuxDbus.close(extra);
 
         return new Session(node, fd, width, height);
+    }
+
+    /// <summary>A mode the desktop does not have would end the session, so it is asked first.</summary>
+    private bool HasEmbeddedCursor()
+    {
+        try
+        {
+            var modes = bus.Call(PortalDestination, PortalPath, "org.freedesktop.DBus.Properties", "Get", "ss",
+                w =>
+                {
+                    w.WriteString(ScreenCastInterface);
+                    w.WriteString("AvailableCursorModes");
+                }, (int)StepTimeout.TotalMilliseconds)
+                .Apply(body => new DbusReader(body).ReadVariant().UInt32);
+            return (modes & CursorModeEmbedded) != 0;
+        }
+        catch (IOException ex)
+        {
+            Console.WriteLine($"Portal: the desktop does not say how it records the mouse cursor ({ex.Message}).");
+            return false;
+        }
     }
 
     /// <summary>
