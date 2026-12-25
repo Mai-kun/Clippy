@@ -254,9 +254,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // --export-at exports while the recording is still running, same as on Windows.
             if (options.ExportAt is { } at)
             {
-                midExportTimer = new Timer(_ => HandleTrigger((options.ExportDuration ?? 10) <= config.ShortClipSeconds
-                        ? LinuxHotkeyService.Trigger.Short
-                        : LinuxHotkeyService.Trigger.Long),
+                midExportTimer = new Timer(_ => RunExport(options.ExportDuration ?? 10),
                     null, TimeSpan.FromSeconds(at), Timeout.InfiniteTimeSpan);
             }
 

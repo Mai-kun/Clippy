@@ -311,8 +311,8 @@ if (args.FirstOrDefault() == "--record")
     var videoEncoder = args.FirstOrDefault(a => a.StartsWith("--encoder=", StringComparison.Ordinal))?["--encoder=".Length..]
         ?? config.VideoEncoder;
     var withAudio = args.Any(a => a.Equals("--audio", StringComparison.OrdinalIgnoreCase));
-    // --export-at <seconds> exports while the recording is still running; --export-dur sets its
-    // length in seconds. Phase 6 replaces this timer with a hotkey.
+    // --export-at <seconds> exports while the recording is still running; --export-dur sets the length
+    // of that clip in seconds.
     TimeSpan? exportAt = null;
     if (args.FirstOrDefault(a => a.StartsWith("--export-at=", StringComparison.Ordinal)) is { } atArg
         && double.TryParse(atArg["--export-at=".Length..], CultureInfo.InvariantCulture, out var at) && at > 0)
