@@ -975,7 +975,7 @@ internal sealed partial class ScreenCapture : IDisposable
                 recovery.NoEncoder(stopwatch.Elapsed.TotalSeconds);
 
             // A laptop can sit without a display for days; one line says it as well as thousands.
-            var reason = (ex as NoEncoderException)?.Reason ?? "The screen cannot be captured right now";
+            var reason = (ex as NoEncoderException)?.Reason ?? "The display or its driver is not ready";
             if (recovery.Attempts <= 1 || reason != problem)
                 UpdateService.LogDiagnostic($"Capture: not running ({ex.GetType().Name}: {ex.Message}); trying again until it is.");
             Console.WriteLine($"[wgc] recovery attempt {recovery.Attempts} failed ({ex.Message}).");
@@ -1296,6 +1296,8 @@ internal sealed partial class ScreenCapture : IDisposable
             d3d11Device!, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, hevc, out refusal);
         if (opened is not null)
             (directWorked, directRefusals) = (true, 0);
+        else
+            refusal = nvidiaRefusal ?? refusal;
         return opened;
     }
 
@@ -1379,6 +1381,13 @@ internal sealed partial class ScreenCapture : IDisposable
     private const uint NvidiaVendorId = 0x10DE;
 
     /// <summary>
+    /// Why NVENC does not open on the NVIDIA adapter, when there is one and another adapter is used for
+    /// that reason. An outdated driver is something the player can change, and what NVENC says about the
+    /// adapter of another maker is of no use to anybody.
+    /// </summary>
+    private string? nvidiaRefusal;
+
+    /// <summary>
     /// Opens the default graphics adapter: it drives the display, so the pictures are there already.
     /// </summary>
     /// <remarks>
@@ -1388,6 +1397,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </remarks>
     private ID3D11Device CreateD3D11Device(int width, int height, out ID3D11DeviceContext context)
     {
+        nvidiaRefusal = null;
         if (WantsDirect || !FfmpegLocator.Present)
         {
             using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
@@ -1405,7 +1415,8 @@ internal sealed partial class ScreenCapture : IDisposable
 
                     if (OpenAdapter(adapter, out var nvidia, out context).Failure)
                         continue;
-                    if (HasNvenc(nvidia, width, height))
+                    nvidiaRefusal = WhyNoNvenc(nvidia, width, height);
+                    if (nvidiaRefusal is null)
                     {
                         UpdateService.LogDiagnostic($"Capture: using {description.Description}, which is not the default adapter, for its NVENC.");
                         return nvidia;
@@ -1434,18 +1445,23 @@ internal sealed partial class ScreenCapture : IDisposable
             out _,
             out context);
 
-    /// <summary>Opens a session and closes it again. Either codec will do, as for the recording itself.</summary>
-    private bool HasNvenc(ID3D11Device device, int width, int height)
+    /// <summary>
+    /// Opens a session and closes it again. Null when that works, with either codec, as for the recording
+    /// itself.
+    /// </summary>
+    private string? WhyNoNvenc(ID3D11Device device, int width, int height)
     {
+        string? reason = null;
         foreach (var hevc in new[] { config.UseHevc, !config.UseHevc })
         {
             using var session = NvencDirectVideoEncoder.TryCreate(
-                device, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, hevc, out _);
+                device, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, hevc, out var refusal);
             if (session is not null)
-                return true;
+                return null;
+            reason ??= refusal;
         }
 
-        return false;
+        return reason;
     }
 
     /// <summary>How often the sound is checked, and so how long it is missing after its encoder failed.</summary>
