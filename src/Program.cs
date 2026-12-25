@@ -118,10 +118,11 @@ var handoff = args.Contains("--updated", StringComparer.OrdinalIgnoreCase)
 if (!LinuxSingleInstance.TryAcquireWithTimeout(handoff ? TimeSpan.FromSeconds(5) : TimeSpan.Zero))
 {
     Console.WriteLine("Clippy is already running");
-    // The shared pipeline routes it (a toast here -- the second process has no overlay of its
-    // own); ForceVisual so a Sound Only user still learns why nothing started.
-    NotificationCenter.SetPresenter(new LinuxNotificationPresenter(ClippyConfig.Load));
+    using var alreadyRunning = new LinuxNotificationPresenter(ClippyConfig.Load);
+    NotificationCenter.SetPresenter(alreadyRunning);
     NotificationCenter.AlreadyRunning();
+    // The card lives on a thread of this process, so leaving at once would take it off the screen.
+    Thread.Sleep(3500);
     NotificationCenter.SetPresenter(null);
     return 0;
 }
