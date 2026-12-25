@@ -32,8 +32,15 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     public byte[]? Pps { get; private set; }
     public byte[]? Vps { get; private set; }
 
-    public int Width { get; private set; }
-    public int Height { get; private set; }
+    /// <summary>
+    /// The size of the recorded pictures, which the stream itself knows best. Until it has begun, what
+    /// the desktop says about the screen: on a scaled one that is less than its pixels.
+    /// </summary>
+    public int Width => pictureSize?.Width ?? sourceWidth;
+    public int Height => pictureSize?.Height ?? sourceHeight;
+    private (int Width, int Height)? pictureSize;
+    private int sourceWidth, sourceHeight;
+
     public double Framerate { get; private set; } = 60;
     public bool IsHevc { get; private set; }
 
@@ -157,8 +164,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         startLogDirectory = logDirectory;
         history = videoHistory;
         IsHevc = config.UseHevc;
-        Width = width;
-        Height = height;
+        sourceWidth = width;
+        sourceHeight = height;
         Framerate = 60;
 
         // The inherited descriptor must not be closed on exec, or the gst child would inherit a
@@ -178,8 +185,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     public bool StartDirect(ClippyConfig config, string? logDirectory, LinuxVideoHistory videoHistory)
     {
         var (width, height) = ProbeScreenSize();
-        Width = width;
-        Height = height;
+        sourceWidth = width;
+        sourceHeight = height;
         Framerate = 60;
         IsHevc = config.UseHevc;
         directCapture = true;
@@ -278,7 +285,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                     return false;
                 if (!gst.HasExited)
                 {
-                    Console.WriteLine($"Video: encoding {Width}x{Height} [{nvencElement}] at " +
+                    Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [{nvencElement}] at " +
                         $"{config.VideoBitrateMbps} Mbit/s in a single gst process, GOP 1 s, no B-frames, " +
                         $"codec {(IsHevc ? "HEVC" : "H.264")}.");
                     return true;
@@ -301,8 +308,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         //
         // The size it is given has to be even for 4:2:0. The portal reports the size on the desktop,
         // and there a 2560x1440 screen at 150 % is 1707 wide.
-        Width &= ~1;
-        Height &= ~1;
+        sourceWidth &= ~1;
+        sourceHeight &= ~1;
         var encoderName = DesiredFfmpegEncoder(config);
         if (!IsSoftware(encoderName) && !FfmpegCanEncode(encoderName, config.VideoBitrateMbps))
         {
@@ -339,13 +346,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 Console.WriteLine($"  {line}");
             return false;
         }
-        Console.WriteLine($"Video: capture {Width}x{Height} at {Framerate:F0} fps via pipewiresrc fd={pipeWireFd}.");
+        Console.WriteLine($"Video: capture {sourceWidth}x{sourceHeight} at {Framerate:F0} fps via pipewiresrc fd={pipeWireFd}.");
 
         ffmpeg = StartFfmpeg(encoderName, config.VideoBitrateMbps, fifo, startLogDirectory);
         if (ffmpeg is null)
             return false;
 
-        Console.WriteLine($"Video: encoding {Width}x{Height} [{encoderName}] at {config.VideoBitrateMbps} Mbit/s, " +
+        Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [{encoderName}] at {config.VideoBitrateMbps} Mbit/s, " +
             $"GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
         StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         return true;
@@ -371,7 +378,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         foreach (var argument in new[]
         {
             "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{Width}x{Height}", "-i", "/dev/zero",
+            "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{sourceWidth}x{sourceHeight}", "-i", "/dev/zero",
             "-frames:v", "1",
         }
         .Concat(CodecArguments(encoderName, bitrateMbps))
@@ -458,7 +465,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 }
             }
 
-            Console.WriteLine($"Video: encoding {Width}x{Height} [native NVENC] at " +
+            Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [native NVENC] at " +
                 $"{config.VideoBitrateMbps} Mbit/s in-process, GOP 1 s, no B-frames, " +
                 $"codec {(IsHevc ? "HEVC" : "H.264")}.");
             return true;
@@ -640,7 +647,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// is enforced here; where the two agree videoscale passes the frames through untouched. BGRx maps
     /// byte-for-byte onto ffmpeg's bgra rawvideo input.
     /// </summary>
-    private string RawCaps => $"video/x-raw,format=BGRx,width={Width},height={Height}";
+    private string RawCaps => $"video/x-raw,format=BGRx,width={sourceWidth},height={sourceHeight}";
 
     /// <summary>
     /// Direct mode, path 1: the whole capture+encode in ONE gst process, with ximagesrc reading
@@ -773,7 +780,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             return false;
         }
 
-        Console.WriteLine($"Video: encoding {Width}x{Height} [{encoderName}] via x11grab at " +
+        Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [{encoderName}] via x11grab at " +
             $"{config.VideoBitrateMbps} Mbit/s, GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
         StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         return true;
@@ -819,7 +826,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         {
             "-hide_banner", "-loglevel", "debug", "-y",
             "-f", "rawvideo", "-pix_fmt", "bgra",
-            "-s", $"{Width}x{Height}",
+            "-s", $"{sourceWidth}x{sourceHeight}",
             // All input options precede the -i they apply to. Same wallclock-PTS policy as the
             // Windows encoder; the container-side PTS are ignored either way, because every output
             // NAL is stamped here on arrival.
@@ -997,7 +1004,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     }
 
     private string FormatName(string encoderName) =>
-        $"{(IsHevc ? "HEVC" : "H.264")} {Width}x{Height} [{encoderName}]";
+        $"{(IsHevc ? "HEVC" : "H.264")} {sourceWidth}x{sourceHeight} [{encoderName}]";
 
     private void StoreParameterSet(ReadOnlySpan<byte> nal)
     {
@@ -1007,9 +1014,11 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         switch (type)
         {
             case 32: Vps = copy; break;
-            case 33: Sps = copy; break;
+            case 33 or 7:
+                Sps = copy;
+                pictureSize = PictureSize.Read(nal, IsHevc);
+                break;
             case 34: Pps = copy; break;
-            case 7: Sps = copy; break;
             case 8: Pps = copy; break;
         }
     }
