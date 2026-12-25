@@ -61,6 +61,8 @@ public sealed partial class TrayIcon : IDisposable
     private const uint IDC_EXIT = 1004;
     private const uint IDC_RESTART = 1006;
     private const uint IDC_OPEN_LAST_CLIP = 1007;
+    private const uint IDC_SAVE_SHORT = 1009;
+    private const uint IDC_SAVE_LONG = 1010;
 
     // One id per selectable value across the settings submenus. They are grouped by hundreds so a
     // mis-numbered id lands in an obvious neighbourhood rather than silently colliding with an
@@ -618,6 +620,10 @@ public sealed partial class TrayIcon : IDisposable
         if (menu == 0)
             return 0;
 
+        var whenRecording = MF_STRING | (saveClip is null ? MF_GRAYED : 0);
+        AppendMenu(menu, whenRecording, IDC_SAVE_SHORT, TraySettings.SaveLabel(config.ShortClipSeconds, config.ShortClipHotkey));
+        AppendMenu(menu, whenRecording, IDC_SAVE_LONG, TraySettings.SaveLabel(config.LongClipSeconds, config.LongClipHotkey));
+        AppendMenu(menu, MF_SEPARATOR, 0, "");
         AppendMenu(menu, MF_STRING, IDC_OPEN_FOLDER, "Open Clips Folder");
         AppendMenu(menu, MF_STRING, IDC_OPEN_LAST_CLIP, "Open Last Clip");
         AppendMenu(menu, MF_STRING, IDC_PICK_FOLDER, "Select Clips Folder...");
@@ -677,6 +683,12 @@ public sealed partial class TrayIcon : IDisposable
 
         switch (id)
         {
+            case IDC_SAVE_SHORT:
+                saveClip?.Invoke(config.ShortClipSeconds);
+                break;
+            case IDC_SAVE_LONG:
+                saveClip?.Invoke(config.LongClipSeconds);
+                break;
             case IDC_OPEN_FOLDER:
                 OpenOutputFolder();
                 break;
@@ -1175,6 +1187,12 @@ public sealed partial class TrayIcon : IDisposable
     /// has no business knowing how the hook is implemented, and ScreenCapture owns its lifetime.
     /// </summary>
     public Action<ClippyConfig>? rebindHotkeys;
+
+    /// <summary>
+    /// Set beside <see cref="rebindHotkeys"/>: has a clip of so many seconds saved, without waiting for it.
+    /// Null until there is a recording to save from, and the two rows are grey until then.
+    /// </summary>
+    public Action<double>? saveClip;
 
     private void RebindHotkeys()
     {

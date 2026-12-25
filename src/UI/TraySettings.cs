@@ -52,6 +52,13 @@ internal static class TraySettings
             : null;
     }
 
+    /// <summary>The row that saves a clip, with the key that does the same.</summary>
+    public static string SaveLabel(double seconds, string key)
+    {
+        var (count, unit) = seconds >= 120 && seconds % 60 == 0 ? (seconds / 60, "Minutes") : (seconds, "Seconds");
+        return string.Create(CultureInfo.InvariantCulture, $"Save Last {count} {unit} ({key})");
+    }
+
     public static readonly int[] BitratesMbps = [2, 4, 6, 8, 12, 16, 20, 25, 30, 50];
 
     /// <summary>With what the choice costs: a megabit per second is 7.5 MB of clip per minute.</summary>

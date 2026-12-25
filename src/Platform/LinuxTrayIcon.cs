@@ -81,6 +81,8 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdRestart = 1006;            // Restart
     private const uint IdOpenLastClip = 1007;       // Open Last Clip
     private const uint IdSelectScreen = 1008;       // Select Screen / Monitor...
+    private const uint IdSaveShort = 1009;          // Save Last 30 Seconds (F8)
+    private const uint IdSaveLong = 1010;           // Save Last 3 Minutes (F9)
 
     private const uint IdShort15 = 1101;
     private const uint IdShort30 = 1102;
@@ -258,8 +260,8 @@ internal sealed class LinuxTrayIcon : IDisposable
     private void RegisterHandlers()
     {
         // org.kde.StatusNotifierItem: Activate = left click = save a short clip now.
-        bus!.AddMethodHandler(ItemPath, SniInterface, "Activate", _ => { SaveShort(); return []; });
-        bus.AddMethodHandler(ItemPath, SniInterface, "SecondaryActivate", _ => { SaveLong(); return []; });
+        bus!.AddMethodHandler(ItemPath, SniInterface, "Activate", _ => { SaveClip(shortClip: true); return []; });
+        bus.AddMethodHandler(ItemPath, SniInterface, "SecondaryActivate", _ => { SaveClip(shortClip: false); return []; });
         bus.AddMethodHandler(ItemPath, SniInterface, "ContextMenu", _ => []);
         bus.AddMethodHandler(ItemPath, SniInterface, "Scroll", _ => []);
 
@@ -473,6 +475,9 @@ internal sealed class LinuxTrayIcon : IDisposable
 
         // The order mirrors the Windows TrayIcon exactly: the clips block, the settings block,
         // then logs/updates/restart/exit, with the Linux-only autostart checkbox before Restart.
+        root.Children.Add(new MenuEntry { Id = (int)IdSaveShort, Label = TraySettings.SaveLabel(config.ShortClipSeconds, config.ShortClipHotkey) });
+        root.Children.Add(new MenuEntry { Id = (int)IdSaveLong, Label = TraySettings.SaveLabel(config.LongClipSeconds, config.LongClipHotkey) });
+        Sep();
         root.Children.Add(new MenuEntry { Id = (int)IdOpenFolder, Label = "Open Clips Folder" });
         root.Children.Add(new MenuEntry { Id = (int)IdOpenLastClip, Label = "Open Last Clip" });
         root.Children.Add(new MenuEntry { Id = (int)IdPickFolder, Label = "Select Clips Folder..." });
@@ -832,6 +837,12 @@ internal sealed class LinuxTrayIcon : IDisposable
 
         switch ((uint)id)
         {
+            case IdSaveShort:
+                SaveClip(shortClip: true);
+                break;
+            case IdSaveLong:
+                SaveClip(shortClip: false);
+                break;
             case IdOpenFolder:
                 OpenFolder(host.ClipsFolder);
                 break;
@@ -1062,19 +1073,16 @@ internal sealed class LinuxTrayIcon : IDisposable
         });
     }
 
-    private void SaveShort()
+    /// <summary>
+    /// Not on this thread: it is the one that answers the panel, and a long clip takes seconds. The save
+    /// shows its own card, whichever way it ends.
+    /// </summary>
+    private void SaveClip(bool shortClip) => Task.Run(() =>
     {
-        var path = host.SaveClip(true);
+        var path = host.SaveClip(shortClip);
         if (!string.IsNullOrEmpty(path))
             Console.WriteLine($"Tray: saved {path}");
-    }
-
-    private void SaveLong()
-    {
-        var path = host.SaveClip(false);
-        if (!string.IsNullOrEmpty(path))
-            Console.WriteLine($"Tray: saved {path}");
-    }
+    });
 
     private static void OpenFolder(string path)
     {

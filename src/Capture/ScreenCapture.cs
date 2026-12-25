@@ -893,9 +893,14 @@ internal sealed partial class ScreenCapture : IDisposable
                 Console.WriteLine($"Hotkeys: {config.ShortClipHotkey} saves {config.ShortClipSeconds:F0} s, " +
                                     $"{config.LongClipHotkey} saves {config.LongClipSeconds:F0} s.");
 
-                // Lets the tray menu rebind without a restart, the one setting that can.
+                // Lets the tray menu rebind without a restart, and save a clip without a key.
                 if (tray is not null)
+                {
                     tray.rebindHotkeys = hotkeys.Rebind;
+                    tray.saveClip = hotkeys.Request;
+                    if (!hotkeys.HearsKeys)
+                        tray.ShowNotification("Clippy", "Hotkeys are unavailable. Save clips from the tray menu.");
+                }
             }
 
             stopped.Wait();

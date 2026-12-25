@@ -63,6 +63,9 @@ public sealed class HotkeyService : IDisposable
     private HookProcDelegate? hookProc;
     private IntPtr hook = IntPtr.Zero;
 
+    /// <summary>False after <see cref="Start"/> when Windows refused the hook, so that no key saves anything.</summary>
+    public bool HearsKeys => hook != IntPtr.Zero;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct Msg
     {
@@ -231,10 +234,14 @@ public sealed class HotkeyService : IDisposable
 
         // One load, then a read: the map reference is swapped by Rebind, never mutated.
         if (Volatile.Read(ref bindings).TryGetValue(vk, out var seconds))
-        {
-            Interlocked.Exchange(ref pendingTicks, (long)(seconds * 1000));
-            work.Set();
-        }
+            Request(seconds);
+    }
+
+    /// <summary>Has a clip of this length saved on the export thread, as a key press does. Returns at once.</summary>
+    public void Request(double seconds)
+    {
+        Interlocked.Exchange(ref pendingTicks, (long)(seconds * 1000));
+        work.Set();
     }
 
     private IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam)

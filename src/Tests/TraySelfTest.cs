@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 #if WINDOWS
 using System.Runtime.InteropServices;
 #endif
@@ -18,6 +19,7 @@ internal static class TraySelfTest
         failures += Check("Tray: a storage limit names what it deletes", LimitTexts);
         failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
         failures += Check("Tray: only encoders that can run are offered", Encoders);
+        failures += Check("Tray: a clip can be saved from the menu", SaveRows);
 #if LINUX
         failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
         failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
@@ -200,6 +202,28 @@ internal static class TraySelfTest
         }
     });
 
+    private static void SaveRows() => WithConfigFile("{ \"ShortClipSeconds\": 90, \"LongClipHotkey\": \"NumPad1\" }", path =>
+    {
+        using var menu = new Menu(path);
+        List<Row> SaveRows() => [.. menu.Rows().Where(r => r.Label.StartsWith("Save Last", StringComparison.Ordinal)).OrderBy(r => r.Id)];
+#if WINDOWS
+        Expect(SaveRows().Any(r => r.Enabled), false, "a clip can be saved before there is a recording");
+        menu.StartRecording();
+#endif
+        var rows = SaveRows();
+        Expect(string.Join(", ", rows.Select(r => r.Label)), "Save Last 90 Seconds (F8), Save Last 3 Minutes (NumPad1)", "rows");
+        foreach (var (row, seconds) in new[] { (rows[0], 90.0), (rows[1], 180.0) })
+        {
+            Expect(row.Enabled, true, $"'{row.Label}' can be clicked");
+            menu.Click(row.Id);
+            Expect(menu.Saved.TryTake(out var saved, 5000) ? saved : 0, seconds, $"seconds saved by '{row.Label}'");
+        }
+
+        Expect(TraySettings.SaveLabel(60, "F8"), "Save Last 60 Seconds (F8)", "row for one minute");
+        Expect(TraySettings.SaveLabel(120, "F9"), "Save Last 2 Minutes (F9)", "row for two minutes");
+        Expect(TraySettings.SaveLabel(12.5, "F9"), "Save Last 12.5 Seconds (F9)", "row for a length set by hand");
+    });
+
 #if WINDOWS
     /// <summary>The Windows menu, built but never shown, and read back from Windows.</summary>
     private sealed class Menu(string configPath) : IDisposable
@@ -240,6 +264,16 @@ internal static class TraySelfTest
         }
 
         public void Click(int id) => Tray.OnMenuClicked((uint)id);
+
+        public readonly BlockingCollection<double> Saved = [];
+
+        /// <summary>The thread that saves clips, without the keyboard hook that also feeds it.</summary>
+        public void StartRecording()
+        {
+            var hotkeys = new HotkeyService(Saved.Add, Config);
+            hotkeys.StartWorker();
+            Tray.saveClip = hotkeys.Request;
+        }
 
         public void Dispose() => tray?.Dispose();
 
@@ -283,7 +317,8 @@ internal static class TraySelfTest
         public string ClipsFolder => Path.Combine(folder, "clips");
         public string LogsFolder => Path.Combine(folder, "logs");
         public string ConfigPath => Path.Combine(folder, "config.json");
-        public string SaveClip(bool shortClip) { Asked.Add(shortClip ? "short" : "long"); return ""; }
+        public readonly BlockingCollection<double> Saved = [];
+        public string SaveClip(bool shortClip) { Saved.Add(shortClip ? config.ShortClipSeconds : config.LongClipSeconds); return ""; }
         public void SetVideoEncoding(int bitrateMbps, string codec, string encoder) => Asked.Add($"video {bitrateMbps} {codec} {encoder}");
         public int Listed;
         public IReadOnlyList<(string Name, string Description)> ListAudioSinks() { Listed++; return Sinks; }
@@ -300,12 +335,15 @@ internal static class TraySelfTest
     private sealed class Menu : IDisposable
     {
         public readonly ClippyConfig Config;
+        public readonly BlockingCollection<double> Saved;
         private readonly LinuxTrayIcon tray;
 
         public Menu(string configPath)
         {
             Config = ClippyConfig.LoadFrom(configPath);
-            tray = new LinuxTrayIcon(new Host(Config, Path.GetDirectoryName(configPath)!));
+            var host = new Host(Config, Path.GetDirectoryName(configPath)!);
+            Saved = host.Saved;
+            tray = new LinuxTrayIcon(host);
         }
 
         // "Start with System" is marked like a setting, but a click would change this system's autostart.

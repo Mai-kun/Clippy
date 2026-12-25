@@ -98,7 +98,7 @@ After every saved clip (and at startup) the clips are added up: once the total e
 
 If you choose a limit or a folder in the tray and the clips already there are over the limit, Clippy names how many it would delete and how large they are. On Windows it asks first and deletes nothing unless you answer Yes. On Linux a card warns you: the clips go at the next save or start, so until then you can choose Unlimited again.
 
-Clips are saved **strictly** on hotkey press. On exit (Exit in the tray menu) Clippy saves nothing extra and releases its resources immediately.
+Clips are saved **strictly** when you ask for one, with a hotkey or from the tray menu. On exit (Exit in the tray menu) Clippy saves nothing extra and releases its resources immediately.
 
 ### Memory architecture and bitrate
 
@@ -137,6 +137,7 @@ Double-click the tray icon next to the clock to open the clips folder (Windows);
 
 | Menu item | What it does |
 |---|---|
+| **Save Last 30 Seconds (F8)**, **Save Last 3 Minutes (F9)** | save a clip without the hotkey; the rows show the lengths and keys you have set |
 | **Open clips folder** | open the clips folder in your default file manager |
 | **Open logs folder** | open the folder with debug logs |
 | **Open Last Clip** | play the freshest clip in your default player |
