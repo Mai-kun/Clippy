@@ -266,13 +266,13 @@ internal sealed partial class ScreenCapture : IDisposable
 
     /// <summary>
     /// Tells the player that there is no clip. With a sound, as a saved one has: over a game that has the
-    /// screen to itself no card is seen.
+    /// screen to itself no card is seen. It comes first, because the first card can take seconds.
     /// </summary>
     private string? Refuse(string reason)
     {
-        NotificationCenter.ClipNotSaved(reason);
         if (config.PlaySoundNotification)
             ExportNotification.PlayNotSaved();
+        NotificationCenter.ClipNotSaved(reason);
         return null;
     }
 

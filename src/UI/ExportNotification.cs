@@ -36,8 +36,8 @@ internal static partial class ExportNotification
 
     // The embedded sounds, loaded once and pinned for the life of the process. They are never released
     // on purpose: SND_ASYNC returns while winmm is still reading the buffer on another thread, so an
-    // array that moves would cut the sound off. Two arrays of ~210 KB living forever are a cheaper
-    // trade than tracking playback end. An empty one falls back to the beep.
+    // array that moves would cut the sound off. ~210 KB for both, forever, is a cheaper trade than
+    // tracking playback end. An empty one falls back to the beep.
     internal static readonly byte[] SavedSound = LoadEmbeddedSound("DefaultSound.wav");
     internal static readonly byte[] NotSavedSound = LoadEmbeddedSound("NotSavedSound.wav");
 

@@ -728,9 +728,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// </summary>
     private string? NotSaved(string reason)
     {
-        NotificationCenter.ClipNotSaved(reason);
         if (config.PlaySoundNotification)
             LinuxNotifications.PlayNotSaved(Path.GetTempPath());
+        NotificationCenter.ClipNotSaved(reason);
         return null;
     }
 
