@@ -222,7 +222,7 @@ internal sealed class AudioCapture : IDisposable
         if (firstBufferHundredNanos == 0)
             Interlocked.CompareExchange(ref firstBufferHundredNanos, qpcPosition, 0);
 
-        // First packet: the measured gap is REPORTED, but no silence is prepended.
+        // First packet: no silence is prepended to line it up with the first picture.
         //
         // The silence used to be necessary: in phase 3 audio went straight into ffmpeg, which had no
         // per-packet timestamps, so the only way to move the audio origin onto the video origin was

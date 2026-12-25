@@ -68,8 +68,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         var arguments = new List<string>
         {
             "-hide_banner", "-loglevel", "debug", "-y",
-            // Demuxer option, so it precedes -i. It keeps ffmpeg from guessing at a rate; its stamps
-            // are not used, because ADTS carries none.
+            // Demuxer option, so it precedes -i. The stamps it makes are not used: ADTS carries none.
             "-use_wallclock_as_timestamps", "1",
             "-thread_queue_size", "1024",
         };
