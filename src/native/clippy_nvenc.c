@@ -5,7 +5,8 @@
 // copy missing one field does not fail cleanly -- it shifts everything after the gap and the driver
 // reads garbage. The earlier attempt to transcribe this interface into C# is what motivated the C shim.
 //
-// The exported surface is a handful of flat functions, so the C# side is a P/Invoke and nothing more. The context is an opaque pointer; the C# side never sees any of these structures.
+// The exported surface is a handful of flat functions, so the C# side is a P/Invoke and nothing more.
+// The context is an opaque pointer; the C# side never sees any of these structures.
 //
 // Written against API 12.2. Since version 8 codecs and presets are GUIDs rather than enums, the encoder
 // config carries the H.264 settings inline in a union instead of through a pointer, and EncodePicture
