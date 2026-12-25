@@ -154,9 +154,10 @@ internal sealed partial class ScreenCapture : IDisposable
 
         // Both tiers: the RAM head first, then (for a clip longer than RamHeadSeconds) the disk
         // tail spliced on. See DiskSpooler.SliceHybrid for why this order cannot lose or duplicate
-        // a packet that was evicted mid-export.
-        var videoPackets = DiskSpooler.SliceHybrid(videoRing, videoSpool, from, to);
-        var audioPackets = DiskSpooler.SliceHybrid(audioRing, audioSpool, from, to);
+        // a packet that was evicted mid-export. The sound goes back as far as the video does.
+        var videoPackets = ClipBuilder.SliceFromKeyframe(videoRing, videoSpool, from, to);
+        var start = videoPackets.Count > 0 ? videoPackets[0].CaptureClockSeconds : from;
+        var audioPackets = DiskSpooler.SliceHybrid(audioRing, audioSpool, start, to);
 
         if (!ReferenceEquals(source, encoder))
         {

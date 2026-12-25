@@ -684,9 +684,10 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                 return NotSaved("The screen capture is restarting");
             }
             (pipeline, sps, pps, vps) = (current, currentSps, currentPps, current.Vps);
-            videoPackets = DiskSpooler.SliceHybrid(videoRing!, videoSpool, from, to);
+            videoPackets = ClipBuilder.SliceFromKeyframe(videoRing!, videoSpool, from, to);
         }
-        var audioPackets = DiskSpooler.SliceHybrid(audioRing!, audioSpool, from, to);
+        var start = videoPackets.Count > 0 ? videoPackets[0].CaptureClockSeconds : from;
+        var audioPackets = DiskSpooler.SliceHybrid(audioRing!, audioSpool, start, to);
 
         // An empty audio slice gives a clip without sound, not a refusal, exactly as on Windows.
         var clip = ClipBuilder.Build(new StreamFormat(sps, pps, vps, pipeline.Width, pipeline.Height), videoPackets, audioPackets);

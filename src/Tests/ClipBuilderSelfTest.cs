@@ -22,6 +22,7 @@ internal static class ClipBuilderSelfTest
     public static int Run()
     {
         var failures = 0;
+        failures += Check("clip: never shorter than asked for while the history holds more", NeverTooShort);
         failures += Check("clip: starts with a keyframe, and loses nothing behind it", StartsWithKeyframe);
         failures += Check("clip: HEVC pictures are told from the other units", HevcPictures);
         failures += Check("clip: sound from before the first picture is dropped", EarlySound);
@@ -30,6 +31,44 @@ internal static class ClipBuilderSelfTest
         failures += Check("clip: nothing that can be decoded gives no clip", NoKeyframe);
         failures += Check("clip: a write that fails leaves no file behind", FailedWrite);
         return failures;
+    }
+
+    /// <summary>
+    /// Ten pictures a second for 150 s, of which the memory keeps 32: the clip has to begin with the
+    /// last keyframe up to the wanted start, wherever that one is, and to run on to the end.
+    /// </summary>
+    private static string? NeverTooShort()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"clippy-clip-selftest-{Guid.NewGuid():N}");
+        try
+        {
+            foreach (var keyframeEvery in (int[])[1, 20, 21, 600])
+            {
+                using var spool = new DiskSpooler("clip", maxHistorySeconds: 190, directory: directory);
+                var ring = new RingBuffer(maxSeconds: 32, isVideo: true) { OnEvicted = spool.Evict };
+                for (var i = 0; i < 1500; i++)
+                    ring.Push([(byte)(i % keyframeEvery == 0 ? 0x65 : 0x41), (byte)i], 100 + (i / 10.0), i % keyframeEvery == 0);
+
+                foreach (var seconds in (int[])[5, 30, 31, 60, 120, 149, 200])
+                {
+                    var clip = ClipBuilder.SliceFromKeyframe(ring, spool, 249.95 - seconds, 250);
+                    var first = Math.Max(0, 1499 - (10 * seconds)) / keyframeEvery * keyframeEvery;
+                    if (clip.Count != 1500 - first || !clip[0].IsKeyframe || Math.Abs(clip[0].CaptureClockSeconds - 100 - (first / 10.0)) > 1e-9)
+                        return $"{seconds} s with a keyframe every {keyframeEvery} pictures: {clip.Count} pictures from " +
+                               $"{clip.FirstOrDefault()?.CaptureClockSeconds - 100:F1} s on, expected {1500 - first} from {first / 10.0:F1} s on";
+                }
+
+                ring.Clear();
+            }
+
+            var empty = new RingBuffer(maxSeconds: 32, isVideo: true);
+            return ClipBuilder.SliceFromKeyframe(empty, null, 100, 130).Count == 0 ? null : "packets out of nowhere";
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
     }
 
     private static string? StartsWithKeyframe()

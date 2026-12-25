@@ -14,6 +14,28 @@ internal sealed record BuiltClip(Mp4Writer Writer, double Seconds, int SilentFra
 internal static class ClipBuilder
 {
     /// <summary>
+    /// The video of a clip that is wanted from <paramref name="from"/> on. It begins with the last
+    /// keyframe up to then, as nothing behind one can be decoded without it. A clip is that much longer
+    /// than asked for, and only shorter when the history is.
+    /// </summary>
+    public static List<StoredPacket> SliceFromKeyframe(RingBuffer ring, DiskSpooler? spool, double from, double to)
+    {
+        // Keyframes are 1 to 3 seconds apart, but an encoder that counts pictures makes them much rarer
+        // on a still screen. The first reach is short, so that 30 seconds still come out of memory.
+        for (var reach = 2.0; ; reach *= 5)
+        {
+            var packets = DiskSpooler.SliceHybrid(ring, spool, from - reach, to);
+            var start = packets.FindLastIndex(p => p.IsKeyframe && p.CaptureClockSeconds <= from);
+            if (start > 0)
+                packets.RemoveRange(0, start);
+
+            // No picture at all in front of the start means that the history begins later.
+            if (start >= 0 || packets.Count == 0 || packets[0].CaptureClockSeconds > from || reach > from)
+                return packets;
+        }
+    }
+
+    /// <summary>
     /// The first keyframe becomes the start of the clip, for both tracks. Null when there is none, so
     /// that nothing in the slice could be decoded. A slice without sound gives a clip without sound.
     /// </summary>
