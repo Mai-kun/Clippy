@@ -236,8 +236,15 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
             StartVideo();
 
-            if (options.WithAudio && !StartAudio())
-                Console.WriteLine("Audio: recording continues without sound.");
+            if (options.WithAudio)
+            {
+                lock (audioRestartGate)
+                {
+                    // The tray is up by now, and a click there may have been faster.
+                    if (audio is null)
+                        StartAudio();
+                }
+            }
 
             if (options.Duration is { } timeout)
             {
@@ -522,24 +529,15 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         return true;
     }
 
-    private bool StartAudio()
+    /// <summary>Under audioRestartGate.</summary>
+    private void StartAudio()
     {
+        if (stopped.IsSet)
+            return; // the tray's thread, while the recorder is leaving
         audio = new LinuxAudioPipeline(stopwatch);
-        var monitor = LinuxAudioPipeline.ResolveMonitorSource(config.AudioDevice);
-        // The microphone rides on the same track only when the config asks for it, and the
-        // pipeline itself rolls back to system-sound-only when the mic will not open.
-        var mic = config.RecordMicrophone
-            ? LinuxAudioPipeline.ResolveMicSource(config.MicrophoneDevice)
-            : null;
-        if (config.RecordMicrophone && mic is null)
-            Console.WriteLine("Audio: RecordMicrophone is on, but no usable microphone was found; recording the system sound only.");
-        if (!audio.Start(monitor, mic, logsDirectory, audioRing!))
-        {
-            audio.Dispose();
-            audio = null;
-            return false;
-        }
-        return true;
+        // The microphone rides on the same track, and only when the config asks for it.
+        if (!audio.Start(config.AudioDevice, config.RecordMicrophone ? config.MicrophoneDevice : null, logsDirectory, audioRing!))
+            Console.WriteLine("Audio: recording goes on without sound until the capture starts.");
     }
 
     private void OnCancel(object? sender, ConsoleCancelEventArgs eventArgs)
@@ -1205,8 +1203,11 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         presenter = null;
         NotificationCenter.SetPresenter(null);
         tray = null;
-        audio?.Dispose();
-        audio = null;
+        lock (audioRestartGate)
+        {
+            audio?.Dispose();
+            audio = null;
+        }
         video?.Dispose(); // outside the gate: this is what cuts short a start that is holding it
         lock (videoRestartGate)
         {

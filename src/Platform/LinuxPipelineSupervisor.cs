@@ -3,7 +3,7 @@ namespace Clippy;
 
 /// <summary>
 /// Brings a capture pipeline back after it ended on its own: a suspend, a PipeWire restart, a
-/// monitor mode change.
+/// monitor mode change. On request also one that did not start in the first place.
 ///
 /// The end is noticed on a thread that belongs to the pipeline -- a drain thread, or PipeWire's own
 /// loop thread, which the rebuild has to stop and join. So <see cref="Ended"/> only takes a note and
@@ -32,7 +32,8 @@ internal sealed class LinuxPipelineSupervisor(string name, Func<bool> build, Act
     private readonly ManualResetEventSlim stop = new(false);
 
     // Restarts in a row that brought no data. The wait grows 2, 4, 8 and then stays at 10 s: a
-    // pipeline that dies the moment the machine wakes is retried politely, not hammered.
+    // pipeline that dies the moment the machine wakes is retried politely, not hammered. After three
+    // minutes something is missing for good, such as ffmpeg, and once a minute is enough.
     private int attempts;
 
     /// <summary>Restarts since the last data, the running one included. 0 during the first build.</summary>
@@ -53,7 +54,12 @@ internal sealed class LinuxPipelineSupervisor(string name, Func<bool> build, Act
     /// <summary>A wait inside a build that a Stop cuts short. True when it did.</summary>
     public bool WaitOrStopped(int milliseconds) => stop.Wait(milliseconds);
 
-    public bool Start()
+    /// <param name="keepTrying">
+    /// Treat a first build that fails like a pipeline that ended: right after login the sound server
+    /// may not be there yet. Without it the caller has something else to put in its place.
+    /// </param>
+    /// <returns>Whether the first build worked.</returns>
+    public bool Start(bool keepTrying = false)
     {
         lock (gate)
             busy = true;
@@ -63,8 +69,14 @@ internal sealed class LinuxPipelineSupervisor(string name, Func<bool> build, Act
 
         lock (gate)
         {
-            if (started && !Stopped && endedSource == source)
-                RunRestarts(); // it started and has ended already
+            if (!started && keepTrying)
+            {
+                endedSource = source;
+                endReason = "it did not start";
+            }
+            // One that started may have ended already.
+            if ((started || keepTrying) && !Stopped && endedSource == source)
+                RunRestarts();
             else
                 busy = false;
         }
@@ -114,9 +126,9 @@ internal sealed class LinuxPipelineSupervisor(string name, Func<bool> build, Act
             }
 
             var attempt = Interlocked.Increment(ref attempts);
-            var delayMs = Math.Min(10_000, 2000 << Math.Min(attempt - 1, 3));
-            Console.WriteLine($"{name}: the capture pipeline closed on its own ({reason}); " +
-                $"restarting in {delayMs / 1000.0:F0} s (attempt {attempt}).");
+            var delayMs = attempt > 20 ? 60_000 : Math.Min(10_000, 2000 << Math.Min(attempt - 1, 3));
+            Console.WriteLine($"{name}: the capture pipeline is not running ({reason}); " +
+                $"starting it again in {delayMs / 1000.0:F0} s (attempt {attempt}).");
             if (stop.Wait(delayMs))
                 continue;
 
