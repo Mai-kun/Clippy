@@ -204,14 +204,12 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
         return -8;
     }
 
-    char target_str[32];
-    snprintf(target_str, sizeof(target_str), "%u", node_id);
-
+    // The portal names its stream by node id, which goes into pw_stream_connect. PW_KEY_TARGET_OBJECT
+    // would look the same number up among the object serials, find another node or none, and win.
     struct pw_properties* props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Video",
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Screen",
-        PW_KEY_TARGET_OBJECT, target_str,
         NULL
     );
 
@@ -224,36 +222,25 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
 
     pw_stream_add_listener(s->stream, &s->stream_listener, &video_stream_events, s);
 
-    // Build format parameters: BGRx and BGRA
-    uint8_t buffer1[512];
-    struct spa_pod_builder b1 = SPA_POD_BUILDER_INIT(buffer1, sizeof(buffer1));
-    struct spa_video_info_raw info1;
-    memset(&info1, 0, sizeof(info1));
-    info1.format = SPA_VIDEO_FORMAT_BGRx;
-    info1.size.width = width;
-    info1.size.height = height;
-    info1.framerate.num = s->fps;
-    info1.framerate.denom = 1;
-
-    uint8_t buffer2[512];
-    struct spa_pod_builder b2 = SPA_POD_BUILDER_INIT(buffer2, sizeof(buffer2));
-    struct spa_video_info_raw info2;
-    memset(&info2, 0, sizeof(info2));
-    info2.format = SPA_VIDEO_FORMAT_BGRA;
-    info2.size.width = width;
-    info2.size.height = height;
-    info2.framerate.num = s->fps;
-    info2.framerate.denom = 1;
-
-    const struct spa_pod* params[2];
-    params[0] = spa_format_video_raw_build(&b1, SPA_PARAM_EnumFormat, &info1);
-    params[1] = spa_format_video_raw_build(&b2, SPA_PARAM_EnumFormat, &info2);
+    // The rate has to be a range that includes 0/1. Compositors announce exactly that, for "whenever
+    // something changes", and two fixed values that differ are no match. Reaching the wanted rate is
+    // left to the throttle in on_video_process.
+    uint8_t buffer[1024];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    const struct spa_pod* params[1];
+    params[0] = spa_pod_builder_add_object(&b,
+        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
+        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&SPA_RECTANGLE(width, height)),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(s->fps, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(1000, 1)));
 
     int conn_res = pw_stream_connect(s->stream,
                                      PW_DIRECTION_INPUT,
                                      node_id,
                                      PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
-                                     params, 2);
+                                     params, 1);
 
     if (conn_res < 0) {
         pw_thread_loop_unlock(s->loop);
