@@ -40,7 +40,7 @@ Unzip anywhere and run `Clippy.exe`.
 ### 3. Linux (`Clippy-linux-x64.tar.gz`)
 Unpack the archive and run `./install.sh`. No sudo needed: it installs to `~/.local/share/Clippy`, symlinks `~/.local/bin/clippy`, adds the icon to the application menu and sets up autostart via `systemd --user`. To remove it, run `~/.local/share/Clippy/uninstall.sh`; your clips and settings stay.
 
-- **System:** the release is built on Ubuntu 24.04 (glibc 2.39), and an older system may not run it. It needs the PipeWire and FDK AAC libraries (`libpipewire-0.3`, `libfdk-aac`).
+- **System:** the release is built on Ubuntu 24.04 (glibc 2.39), and an older system may not run it. The built-in capture uses the PipeWire and FDK AAC libraries (`libpipewire-0.3`, `libfdk-aac`); without them Clippy falls back to `gst-launch-1.0` and `ffmpeg`.
 - **Wayland:** works on KDE Plasma, Niri, Hyprland and other compositors — capture goes through the XDG ScreenCast Portal + PipeWire.
 - **Hardware encoding:** NVIDIA NVENC (`nvh265enc` / `nvh264enc`) via CUDA DMA — 0% CPU on video conversion.
 - **Tray icon:** a `StatusNotifierItem` in the system tray (left click saves a short clip, right click opens the menu).

@@ -22,7 +22,7 @@ body:
     id: clippy-version
     attributes:
       label: Clippy version
-      description: If you are not sure, the last lines of `logs/update.log` name it.
+      description: If you are not sure, on Windows the last update check in `logs/update.log` names it.
       placeholder: v1.9.0
     validations:
       required: true

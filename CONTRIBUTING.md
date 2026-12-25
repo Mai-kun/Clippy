@@ -56,7 +56,7 @@ Every pull request is built on Windows and Linux, and all the flags above except
 ## What must stay compatible
 
 Installed copies update themselves with the updater they already have, so a release has to suit
-every version still in use. Nothing in the build checks these:
+every version still in use. No test notices when one of these breaks:
 
 - Never rename `Clippy-Setup.exe`, `Clippy-win-x64.zip`, `Clippy-linux-x64.tar.gz`, or the
   `Clippy.exe` / `Clippy` at the top level of the archives. Tags stay `vN.N.N`.
@@ -69,7 +69,8 @@ every version still in use. Nothing in the build checks these:
   exports; add a new one. Portable copies updated by v1.7.0 or older keep their old DLL.
 - Never change the type or the meaning of a key in `config.json`, and never nest one. Versions up to
   v1.8.1 drop every setting when a single value has an unexpected type.
-- Ship nothing whose path starts with `clips` or `logs`: updates skip those.
+- Ship nothing whose path starts with `clips` or `logs`: a portable or Linux copy never gets it, and
+  `Clippy-Setup.exe` puts it over the user's own files.
 - Keep `AppId` and the language name `russian` in `installer/clippy.iss`, or an update turns into a
   second installation or loses the language of the first one.
 
