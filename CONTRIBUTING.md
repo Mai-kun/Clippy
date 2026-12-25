@@ -44,6 +44,9 @@ Run these from the publish (or build) output directory; every one must exit with
 - `--test-mp4` shells out to `ffprobe`, so make sure `ffmpeg`/`ffprobe` are on your `PATH`.
 - `--test-nvenc-native` requires an NVIDIA GPU; skip it only if you genuinely cannot run it.
 
+Every pull request is built on Windows and Linux, and all the flags above except `--smoke` and
+`--test-nvenc-native` run there. Those two need real hardware, so please run them yourself.
+
 ## Guidelines
 
 - Keep changes focused: one fix or feature per pull request.
