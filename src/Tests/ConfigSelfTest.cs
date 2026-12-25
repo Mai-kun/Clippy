@@ -2,8 +2,9 @@ namespace Clippy;
 
 /// <summary>
 /// The code that writes, deletes or replaces the user's files -- settings, clips, logs, updates -- on
-/// both systems. Works in temporary folders and against a local server, so it needs no hardware, no
-/// desktop and no network, and can run next to a recorder.
+/// both systems, and the tray menus that set it off (<see cref="TraySelfTest"/>). Works in temporary
+/// folders and against a local server, so it needs no hardware, no desktop and no network, and can run
+/// next to a recorder.
 /// </summary>
 internal static class ConfigSelfTest
 {
@@ -31,7 +32,7 @@ internal static class ConfigSelfTest
         failures += Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
         failures += Check("Config: the storage limit never moves to another folder", LimitStaysWithItsFolder);
         failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
-        failures += Check("Tray: a storage limit names what it deletes", LimitTexts);
+        failures += TraySelfTest.RunChecks();
         failures += Check("Clip naming: ISO stamp sorts chronologically and never collides", ClipNaming);
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
         failures += Check("Logs: threads that log at once lose no line", LogTogether);
@@ -52,7 +53,7 @@ internal static class ConfigSelfTest
         return failures;
     }
 
-    private static int Check(string name, Action test)
+    internal static int Check(string name, Action test)
     {
         try
         {
@@ -67,7 +68,7 @@ internal static class ConfigSelfTest
         }
     }
 
-    private static void Expect<T>(T actual, T expected, string label)
+    internal static void Expect<T>(T actual, T expected, string label)
     {
         if (!EqualityComparer<T>.Default.Equals(actual, expected))
             throw new InvalidOperationException($"{label}: got '{actual}', expected '{expected}'");
@@ -279,26 +280,6 @@ internal static class ConfigSelfTest
             Expect(ClippyConfig.LoadFrom(path).MaxClipsFolderSizeGB, 10, "limit beside an unknown codec"));
     }
 
-    private static void LimitTexts()
-    {
-        const long megabyte = 1024 * 1024;
-        Expect(TraySettings.LimitQuestion(10, 214, 83251 * megabyte),
-            "A 10 GB limit permanently deletes the 214 oldest clips (81.3 GB) now. Continue?", "question about a limit");
-        Expect(TraySettings.LimitQuestion(20, 1, 109 * megabyte),
-            "A 20 GB limit permanently deletes the oldest clip (109 MB) now. Continue?", "question about one clip");
-        Expect(TraySettings.FolderQuestion(10, 2, 300 * megabyte),
-            "This folder is over your 10 GB limit. The 2 oldest clips in it (300 MB) will be permanently deleted. Use this folder?",
-            "question about a folder");
-        Expect(TraySettings.LimitWarning(10, 214, 83251 * megabyte),
-            "10 GB limit: the next save or start deletes the 214 oldest clips (81.3 GB) for good. Choose Unlimited to keep them.",
-            "card about a limit");
-        Expect(TraySettings.LimitWarning(10, 1, 1024 * megabyte),
-            "10 GB limit: the next save or start deletes the oldest clip (1.0 GB) for good. Choose Unlimited to keep it.",
-            "card about one clip");
-        Expect((TraySettings.Deleted(0), TraySettings.Deleted(1), TraySettings.Deleted(214)),
-            ("", " 1 old clip deleted.", " 214 old clips deleted."), "what was deleted");
-        Expect((TraySettings.LimitLabel(0), TraySettings.LimitLabel(50)), ("Unlimited", "50 GB"), "labels");
-    }
 
     /// <summary>
     /// The quota deletes for good, and the folder it works in may be the user's own video library.
@@ -841,7 +822,7 @@ internal static class ConfigSelfTest
             throw new InvalidOperationException("the temporary file was left behind");
     });
 
-    private static void InFolder(Action<string> action)
+    internal static void InFolder(Action<string> action)
     {
         var folder = Directory.CreateTempSubdirectory("clippy-test-").FullName;
         try

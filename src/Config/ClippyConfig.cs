@@ -411,27 +411,35 @@ public sealed class ClippyConfig
     /// The change is also tried on what the file holds right now. Picking the value that is already in
     /// force here is still a change when the file says something else by now, and comparing this object
     /// with itself would miss it.
+    /// <para>
+    /// So <paramref name="change"/> runs twice. A toggle has to work out the new value beforehand, or it
+    /// may write the opposite of what it left in memory.
+    /// </para>
     /// </remarks>
     public string? Update(Action<ClippyConfig> change)
     {
-        change(this);
-        var changes = Changes(synced, Values(this));
-        try
+        // From the first read to the write: a change made in between would be undone by this one.
+        lock (WriteGate)
         {
-            if (File.Exists(file) && Parse(File.ReadAllText(file), out _) is { } onDisk)
+            change(this);
+            var changes = Changes(synced, Values(this));
+            try
             {
-                var before = Values(onDisk);
-                change(onDisk);
-                foreach (var (key, value) in Changes(before, Values(onDisk)))
-                    changes[key] = value;
+                if (File.Exists(file) && Parse(File.ReadAllText(file), out _) is { } onDisk)
+                {
+                    var before = Values(onDisk);
+                    change(onDisk);
+                    foreach (var (key, value) in Changes(before, Values(onDisk)))
+                        changes[key] = value;
+                }
             }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Write runs into the same problem and reports it.
-        }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Write runs into the same problem and reports it.
+            }
 
-        return Write(changes);
+            return Write(changes);
+        }
     }
 
     // Everything below goes through the source-generated context. JsonSerializer.Serialize(this, options)

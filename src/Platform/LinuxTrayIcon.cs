@@ -25,8 +25,6 @@ internal sealed class LinuxTrayIcon : IDisposable
         string ConfigPath { get; }
         /// <summary>Saves a clip on the caller's thread; returns the path or an empty string.</summary>
         string SaveClip(bool shortClip);
-        /// <summary>Hot-swaps the captured audio device, restarting the audio pipeline.</summary>
-        void SetAudioDevice(string device);
 
         /// <summary>
         /// Applies encoder settings (bitrate, codec, encoder), restarting the video pipeline when
@@ -43,7 +41,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         /// portal's screen picker appears again. Can block for up to a minute on the picker.
         /// </summary>
         void SelectScreen();
-        /// <summary>Rebuilds the audio pipeline against the current config (microphone settings).</summary>
+        /// <summary>Rebuilds the audio pipeline against the current config (output device and microphone).</summary>
         void RestartAudio();
         /// <summary>The real input devices for the Microphone menu: no *.monitor loopbacks.</summary>
         IReadOnlyList<(string Name, string Description)> ListMicrophones();
@@ -176,6 +174,13 @@ internal sealed class LinuxTrayIcon : IDisposable
     private Thread? registrationThread;
     private uint menuRevision = 1;
     private volatile bool registered;
+
+    /// <summary>
+    /// The devices as the last menu listed them. A click brings back an index, and the lists may have
+    /// changed since the menu was drawn.
+    /// </summary>
+    private IReadOnlyList<(string Name, string Description)> audioSinks = [];
+    private IReadOnlyList<(string Name, string Description)> microphones = [];
 
     public LinuxTrayIcon(IHost host) => this.host = host;
 
@@ -476,7 +481,7 @@ internal sealed class LinuxTrayIcon : IDisposable
 
     // --- com.canonical.dbusmenu serving ---
 
-    private sealed class MenuEntry
+    internal sealed class MenuEntry
     {
         public int Id;
         public string Label = "";
@@ -491,7 +496,7 @@ internal sealed class LinuxTrayIcon : IDisposable
     /// come from the host at this moment, which is what makes a hotplug visible on the next menu
     /// open.
     /// </summary>
-    private MenuEntry BuildMenu()
+    internal MenuEntry BuildMenu()
     {
         var config = host.Config;
         var root = new MenuEntry { Id = 0 };
@@ -615,7 +620,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 ToggleType = "radio",
                 ToggleState = isDefault ? 1 : 0,
             });
-            var sinks = host.ListAudioSinks();
+            var sinks = audioSinks = host.ListAudioSinks();
             if (sinks.Count > 0)
                 entry.Children.Add(new MenuEntry { Id = (int)(IdSepBase + 200), Separator = true });
             for (var i = 0; i < Math.Min(sinks.Count, MaxAudioDevices); i++)
@@ -656,7 +661,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 ToggleType = "radio",
                 ToggleState = isDefault ? 1 : 0,
             });
-            var mics = host.ListMicrophones();
+            var mics = microphones = host.ListMicrophones();
             if (mics.Count > 0)
                 entry.Children.Add(new MenuEntry { Id = (int)(IdSepBase + 301), Separator = true });
             for (var i = 0; i < Math.Min(mics.Count, MaxMicDevices); i++)
@@ -791,14 +796,33 @@ internal sealed class LinuxTrayIcon : IDisposable
         return [];
     }
 
-    private void OnMenuClicked(int id)
+    internal void OnMenuClicked(int id)
     {
         var config = host.Config;
-        void SaveConfig(string what)
+
+        // Applies one choice here and in the file. False when the user had to be told something about the
+        // file: a card shows only the newest text, so nothing else may follow it.
+        bool Save(string what, Action<ClippyConfig> change)
         {
-            config.Save();
+            var notice = config.Update(change);
             BumpMenu();
-            Console.WriteLine($"Tray: {what} saved to config.json.");
+            Console.WriteLine($"Tray: {what}.");
+            if (notice is null)
+                return true;
+            NotificationCenter.Reply(notice);
+            return false;
+        }
+
+        void SaveEncoding(string what, Action<ClippyConfig> change)
+        {
+            Save(what, change);
+            host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
+        }
+
+        void SaveAudio(string what, Action<ClippyConfig> change)
+        {
+            Save(what, change);
+            host.RestartAudio();
         }
 
         // Bitrates and hotkeys are matched from their tables rather than one case per value --
@@ -806,17 +830,16 @@ internal sealed class LinuxTrayIcon : IDisposable
         var bitrate = Array.Find(BitrateOptions, o => o.Id == (uint)id);
         if (bitrate.Mbps > 0)
         {
-            config.VideoBitrateMbps = bitrate.Mbps;
-            SaveConfig($"Video bitrate {bitrate.Mbps} Mbps");
-            host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
+            SaveEncoding($"Video bitrate {bitrate.Mbps} Mbps", c => c.VideoBitrateMbps = bitrate.Mbps);
             return;
         }
 
         var limitIndex = id - (int)IdLimitBase;
         if (limitIndex >= 0 && limitIndex < ClippyConfig.SupportedClipLimitsGB.Length)
         {
-            config.MaxClipsFolderSizeGB = ClippyConfig.SupportedClipLimitsGB[limitIndex];
-            SaveConfig($"Clips storage limit {TraySettings.LimitLabel(config.MaxClipsFolderSizeGB)}");
+            var limit = ClippyConfig.SupportedClipLimitsGB[limitIndex];
+            Save($"Clips storage limit {TraySettings.LimitLabel(limit)}", c => c.MaxClipsFolderSizeGB = limit);
+            // Even when the file could not be written: the limit is in force, and this is about losing clips.
             WarnAboutLimit(host.ClipsFolder);
             return;
         }
@@ -845,19 +868,18 @@ internal sealed class LinuxTrayIcon : IDisposable
             if (string.Equals(hotkeyKey, other, StringComparison.OrdinalIgnoreCase))
             {
                 Console.WriteLine($"Tray: {hotkeyKey} is already bound to the other clip; ignored.");
+                NotificationCenter.Reply(
+                    $"{other} already saves the {(hotkeyIsShort ? "long" : "short")} clip. Choose another key.");
                 return;
             }
 
-            if (hotkeyIsShort)
+            Save($"{(hotkeyIsShort ? "Short" : "Long")} clip hotkey {hotkeyKey}", c =>
             {
-                config.ShortClipHotkey = hotkeyKey;
-                SaveConfig($"Short clip hotkey {hotkeyKey}");
-            }
-            else
-            {
-                config.LongClipHotkey = hotkeyKey;
-                SaveConfig($"Long clip hotkey {hotkeyKey}");
-            }
+                if (hotkeyIsShort)
+                    c.ShortClipHotkey = hotkeyKey;
+                else
+                    c.LongClipHotkey = hotkeyKey;
+            });
             // The hook rebinds live: the next keypress follows the menu, no restart.
             host.RebindHotkeys(config.ShortClipHotkey, config.LongClipHotkey);
             return;
@@ -866,7 +888,10 @@ internal sealed class LinuxTrayIcon : IDisposable
         switch ((uint)id)
         {
             case IdOpenFolder:
-                OpenPath(host.ClipsFolder);
+                OpenFolder(host.ClipsFolder);
+                break;
+            case IdOpenLogs:
+                OpenFolder(host.LogsFolder);
                 break;
             case IdOpenLastClip:
                 OpenLastClip();
@@ -880,83 +905,54 @@ internal sealed class LinuxTrayIcon : IDisposable
                 _ = Task.Run(host.SelectScreen);
                 break;
             case IdOpenConfig:
+                // Write the defaults out first when the file is gone, so there is something to open.
+                if (!File.Exists(host.ConfigPath))
+                    config.Save();
                 OpenPath(host.ConfigPath);
                 break;
-            case IdShort15: config.ShortClipSeconds = 15; SaveConfig("Short clip duration 15 s"); break;
-            case IdShort30: config.ShortClipSeconds = 30; SaveConfig("Short clip duration 30 s"); break;
-            case IdShort60: config.ShortClipSeconds = 60; SaveConfig("Short clip duration 60 s"); break;
-            case IdLong60: config.LongClipSeconds = 60; SaveConfig("Long clip duration 1 m"); break;
-            case IdLong120: config.LongClipSeconds = 120; SaveConfig("Long clip duration 2 m"); break;
-            case IdLong180: config.LongClipSeconds = 180; SaveConfig("Long clip duration 3 m"); break;
-            case IdLong300: config.LongClipSeconds = 300; SaveConfig("Long clip duration 5 m"); break;
-            case IdEncoderDirect:
-                config.VideoEncoder = "nvenc_direct";
-                SaveConfig("Video encoder Direct NVENC");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
-            case IdEncoderNvenc:
-                config.VideoEncoder = "h264_nvenc";
-                SaveConfig("Video encoder h264_nvenc");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
-            case IdEncoderX264:
-                config.VideoEncoder = "libx264";
-                SaveConfig("Video encoder libx264");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
-            case IdCodecHevc:
-                config.VideoCodec = "hevc";
-                SaveConfig("Video codec HEVC");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
-            case IdCodecH264:
-                config.VideoCodec = "h264";
-                SaveConfig("Video codec H.264");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
+            case IdShort15: Save("Short clip duration 15 s", c => c.ShortClipSeconds = 15); break;
+            case IdShort30: Save("Short clip duration 30 s", c => c.ShortClipSeconds = 30); break;
+            case IdShort60: Save("Short clip duration 60 s", c => c.ShortClipSeconds = 60); break;
+            case IdLong60: Save("Long clip duration 1 m", c => c.LongClipSeconds = 60); break;
+            case IdLong120: Save("Long clip duration 2 m", c => c.LongClipSeconds = 120); break;
+            case IdLong180: Save("Long clip duration 3 m", c => c.LongClipSeconds = 180); break;
+            case IdLong300: Save("Long clip duration 5 m", c => c.LongClipSeconds = 300); break;
+            case IdEncoderDirect: SaveEncoding("Video encoder Direct NVENC", c => c.VideoEncoder = "nvenc_direct"); break;
+            case IdEncoderNvenc: SaveEncoding("Video encoder h264_nvenc", c => c.VideoEncoder = "h264_nvenc"); break;
+            case IdEncoderX264: SaveEncoding("Video encoder libx264", c => c.VideoEncoder = "libx264"); break;
+            case IdCodecHevc: SaveEncoding("Video codec HEVC", c => c.VideoCodec = "hevc"); break;
+            case IdCodecH264: SaveEncoding("Video codec H.264", c => c.VideoCodec = "h264"); break;
             case IdNotifyOverlay:
-                config.NotificationType = "overlay";
-                SaveConfig("Notifications: Game Overlay");
                 // A live preview of what was just picked: the card itself, or the desktop toast
                 // when the card could not come up.
-                NotificationCenter.NotificationModePreview("Overlay Enabled — clip notifications will appear here");
+                if (Save("Notifications: Game Overlay", c => c.NotificationType = "overlay"))
+                    NotificationCenter.NotificationModePreview("Overlay Enabled — clip notifications will appear here");
                 break;
             case IdNotifyToast:
-                config.NotificationType = "windows_toast";
-                SaveConfig("Notifications: Windows Toast");
-                NotificationCenter.NotificationModePreview("System Toast Enabled — clip notifications will appear here");
+                if (Save("Notifications: Windows Toast", c => c.NotificationType = "windows_toast"))
+                    NotificationCenter.NotificationModePreview("System Toast Enabled — clip notifications will appear here");
                 break;
-            case IdNotifyNone:
-                config.NotificationType = "none";
-                SaveConfig("Notifications: Sound Only");
-                break;
+            case IdNotifyNone: Save("Notifications: Sound Only", c => c.NotificationType = "none"); break;
             case IdNotifySound:
-                config.PlaySoundNotification = !config.PlaySoundNotification;
-                SaveConfig($"Play sound notification {(config.PlaySoundNotification ? "on" : "off")}");
-                if (config.PlaySoundNotification)
+            {
+                var on = !config.PlaySoundNotification;
+                Save($"Play sound notification {(on ? "on" : "off")}", c => c.PlaySoundNotification = on);
+                if (on)
                 {
                     // Let the user hear exactly what a saved clip will play, straight from the
                     // toggle that turns it on.
                     LinuxNotifications.PlayExportSaved(config.CustomSoundPath, Path.GetTempPath());
                 }
                 break;
-            case IdAudioDefault:
-                host.SetAudioDevice("default");
-                BumpMenu();
-                break;
+            }
+            case IdAudioDefault: SaveAudio("Audio device: Default (System)", c => c.AudioDevice = "default"); break;
             case IdMicEnabled:
-                config.RecordMicrophone = !config.RecordMicrophone;
-                SaveConfig($"Microphone recording {(config.RecordMicrophone ? "on" : "off")}");
-                // The audio pipeline rebuilds against the new config; the ring and the shared
-                // clock survive the swap, so clips cut across the toggle stay in sync.
-                host.RestartAudio();
+            {
+                var on = !config.RecordMicrophone;
+                SaveAudio($"Microphone recording {(on ? "on" : "off")}", c => c.RecordMicrophone = on);
                 break;
-            case IdMicDefault:
-                config.MicrophoneDevice = "default";
-                SaveConfig("Microphone: Default (System)");
-                host.RestartAudio();
-                BumpMenu();
-                break;
+            }
+            case IdMicDefault: SaveAudio("Microphone: Default (System)", c => c.MicrophoneDevice = "default"); break;
             case IdStartWithSystem:
             {
                 // Autostart lives outside config.json: nothing to save, just flip the boot hook
@@ -980,29 +976,18 @@ internal sealed class LinuxTrayIcon : IDisposable
             {
                 // id - uint is long; the list index and the range check want the int back.
                 var audioIndex = (int)(id - AudioDeviceIdBase);
-                if (audioIndex >= 0 && audioIndex < MaxAudioDevices)
+                if (audioIndex >= 0 && audioIndex < Math.Min(audioSinks.Count, MaxAudioDevices))
                 {
-                    var sinks = host.ListAudioSinks();
-                    if (audioIndex < sinks.Count)
-                    {
-                        host.SetAudioDevice(sinks[audioIndex].Name);
-                        BumpMenu();
-                    }
+                    var (name, description) = audioSinks[audioIndex];
+                    SaveAudio($"Audio device: {description} ({name})", c => c.AudioDevice = name);
                     break;
                 }
 
-                // The Microphone menu's radios: same shape, one save + audio restart per pick.
                 var micIndex = (int)(id - MicDeviceIdBase);
-                if (micIndex >= 0 && micIndex < MaxMicDevices)
+                if (micIndex >= 0 && micIndex < Math.Min(microphones.Count, MaxMicDevices))
                 {
-                    var mics = host.ListMicrophones();
-                    if (micIndex < mics.Count)
-                    {
-                        config.MicrophoneDevice = mics[micIndex].Name;
-                        SaveConfig($"Microphone: {mics[micIndex].Description}");
-                        host.RestartAudio();
-                        BumpMenu();
-                    }
+                    var (name, description) = microphones[micIndex];
+                    SaveAudio($"Microphone: {description} ({name})", c => c.MicrophoneDevice = name);
                 }
                 break;
             }
@@ -1038,12 +1023,11 @@ internal sealed class LinuxTrayIcon : IDisposable
                 if (process.ExitCode != 0 || string.IsNullOrEmpty(dir) || !System.IO.Directory.Exists(dir))
                     continue;
 
-                host.Config.OutputFolder = dir;
-                host.Config.Save();
+                var notice = host.Config.Update(c => c.OutputFolder = dir);
                 host.SetClipsFolder(dir);
                 BumpMenu();
-                Console.WriteLine($"Tray: clips folder set to {dir}.");
-                WarnAboutLimit(dir);
+                if (!WarnAboutLimit(dir))
+                    NotificationCenter.Reply(notice ?? $"Clips folder: {dir}");
                 return;
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
@@ -1056,14 +1040,15 @@ internal sealed class LinuxTrayIcon : IDisposable
 
     /// <summary>
     /// There is no dialog to ask with, so nothing is deleted at the click: the next save or start does it,
-    /// and until then the choice can be taken back.
+    /// and until then the choice can be taken back. True when there was something to warn about.
     /// </summary>
-    private void WarnAboutLimit(string folder)
+    private bool WarnAboutLimit(string folder)
     {
         var limit = host.Config.MaxClipsFolderSizeGB;
         var (count, bytes) = ClipsQuota.Excess(folder, limit);
         if (count > 0)
             NotificationCenter.Reply(TraySettings.LimitWarning(limit, count, bytes), holdMs: 8000);
+        return count > 0;
     }
 
     private void CheckForUpdates()
@@ -1115,22 +1100,38 @@ internal sealed class LinuxTrayIcon : IDisposable
             Console.WriteLine($"Tray: saved {path}");
     }
 
+    private static void OpenFolder(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Tray: could not create {path} ({ex.Message}).");
+        }
+        OpenPath(path);
+    }
+
     private static void OpenPath(string path)
     {
         try
         {
             if (Directory.Exists(path) || File.Exists(path))
+            {
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("xdg-open")
                 {
                     ArgumentList = { path },
                 });
-            else
-                Console.WriteLine($"Tray: {path} does not exist yet.");
+                return;
+            }
+            Console.WriteLine($"Tray: {path} does not exist.");
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             Console.WriteLine($"Tray: xdg-open failed ({ex.Message}).");
         }
+        NotificationCenter.Reply($"Could not open {Path.GetFileName(path.TrimEnd('/'))}.");
     }
 
     private void OpenLastClip()
@@ -1144,6 +1145,7 @@ internal sealed class LinuxTrayIcon : IDisposable
             if (newest is null)
             {
                 Console.WriteLine("Tray: no clip has been saved yet.");
+                NotificationCenter.Reply($"No clips yet. Press {host.Config.ShortClipHotkey} to save one.");
                 return;
             }
             OpenPath(newest.FullName);
@@ -1227,7 +1229,7 @@ internal sealed class LinuxTrayIcon : IDisposable
     }
 
     /// <summary>Every item of the tree, root excluded -- the flat list the property update wants.</summary>
-    private static IEnumerable<MenuEntry> FlattenMenu(MenuEntry root)
+    internal static IEnumerable<MenuEntry> FlattenMenu(MenuEntry root)
     {
         var stack = new Stack<MenuEntry>();
         stack.Push(root);

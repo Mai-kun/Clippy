@@ -391,7 +391,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-mp4                 MP4 writer self-test");
     Console.WriteLine("  --test-audio-timeline      audio time stamps: gaps, losses, clock drift");
     Console.WriteLine("  --test-card                notification card self-test");
-    Console.WriteLine("  --test-config              settings, clips quota, logs and updater self-test");
+    Console.WriteLine("  --test-config              settings, tray menu, clips quota, logs and updater self-test");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");
