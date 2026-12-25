@@ -21,6 +21,8 @@ public sealed partial class TrayIcon : IDisposable
 {
     private const int WM_DESTROY = 0x0002;
     private const int WM_NULL = 0x0000;
+    private const int WM_CLOSE = 0x0010;
+    private const int WM_ENDSESSION = 0x0016;
     private const int WM_TRAY = 0x8000 + 1;
     private const int WM_LBUTTONDBLCLK = 0x0203;
     private const int WM_RBUTTONUP = 0x0205;
@@ -600,7 +602,7 @@ public sealed partial class TrayIcon : IDisposable
         return iconAdded && Shell_NotifyIcon(NIM_MODIFY, &nid) != 0;
     }
 
-    private nint WndProc(nint hWnd, int message, nint wParam, nint lParam)
+    internal nint WndProc(nint hWnd, int message, nint wParam, nint lParam)
     {
         if (message == taskbarCreated && taskbarCreated != 0)
         {
@@ -621,6 +623,24 @@ public sealed partial class TrayIcon : IDisposable
             else if (mouseMessage == WM_LBUTTONDBLCLK)
                 OpenOutputFolder();
 
+            return 0;
+        }
+
+        // Installers and taskkill ask with this. Destroying the window, which is the default, would
+        // only take the icon away from a recorder that runs on.
+        if (message == WM_CLOSE)
+        {
+            onExit();
+            return 0;
+        }
+
+        // The session is over, and Windows ends the process soon after this returns, or after 5 s if it
+        // does not. A clip that is being written gets that time.
+        if (message == WM_ENDSESSION && wParam != 0)
+        {
+            if (UpdateService.ExportSlot.Wait(4000))
+                UpdateService.ExportSlot.Release();
+            onExit();
             return 0;
         }
 

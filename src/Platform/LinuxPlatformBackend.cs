@@ -155,10 +155,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     private Timer? videoRetryTimer;
     private Timer? memoryTrimTimer;
 
-    /// <summary>Serialises exports and answers a second trigger with busy instead of a queue.</summary>
-    private readonly object exportGate = new();
-    private bool exporting;
-
     public LinuxRecorder(PlatformRecordingOptions options)
     {
         this.options = options;
@@ -257,8 +253,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             memoryTrimTimer = new Timer(_ => BackgroundMemoryTrim(),
                 null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
 
+            // What ends the session, the service or the terminal ends the recorder the way its own menu
+            // does. Only from here on, so that a start that hangs can still be killed.
+            using var terminated = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnSignal);
+            using var hungUp = PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnSignal);
+
             stopped.Wait();
             Console.WriteLine("Recording stopped.");
+
+            // A clip that is being written gets finished, and no other one begins: what an export reads
+            // is about to be taken down. Never given back.
+            UpdateService.ExportSlot.Wait(UpdateService.ExportWait);
 
             audio?.PrintSampleAccounting();
 
@@ -548,6 +553,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         Stop("Ctrl+C received");
     }
 
+    private void OnSignal(PosixSignalContext context)
+    {
+        context.Cancel = true;
+        Stop($"{context.Signal} received");
+    }
+
     private void Stop(string reason)
     {
         Console.WriteLine($"Stopping: {reason}.");
@@ -556,7 +567,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     /// <summary>
     /// The single entry point every trigger funnels into. The IPC path needs the saved file's path
-    /// back (the CLI prints it), so the export runs on the caller's thread under the export gate;
+    /// back (the CLI prints it), so the export runs on the caller's thread while it holds the slot;
     /// evdev and signal threads get the same treatment and simply drop the return value. A request
     /// that arrives while an export is running is refused, never queued -- the Windows hotkey
     /// worker behaves the same way, and a queue would silently turn ten key presses into ten
@@ -574,21 +585,14 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     }
 
     /// <summary>
-    /// One export under the export gate, answered as "OK path" or "ERR reason". Nothing may escape
+    /// One export in the export slot, answered as "OK path" or "ERR reason". Nothing may escape
     /// it: the X11, evdev, portal and timer triggers run on plain threads, where a full disk or a
     /// vanished clips folder would otherwise end the recorder along with the replay it holds.
     /// </summary>
     private string RunExport(double seconds)
     {
-        lock (exportGate)
-        {
-            if (exporting)
-                return "ERR busy: an export is already running";
-            exporting = true;
-        }
-
-        // An update that is about to replace this process waits for the slot and then keeps it.
-        UpdateService.ExportSlot.Wait();
+        if (!UpdateService.ExportSlot.Wait(0))
+            return "ERR busy: a clip is being written, or Clippy is about to close";
         try
         {
             var path = ExportClip(seconds);
@@ -604,8 +608,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         finally
         {
             UpdateService.ExportSlot.Release();
-            lock (exportGate)
-                exporting = false;
         }
     }
 
@@ -757,23 +759,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     private void BackgroundMemoryTrim()
     {
-        if (!Monitor.TryEnter(exportGate))
+        // An export cleans up after itself, and in the middle of one there is nothing to win.
+        if (UpdateService.ExportSlot.CurrentCount == 0)
             return;
-        try
-        {
-            if (exporting)
-                return;
-            PacketBufferPool.Trim();
-            GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
-            malloc_trim(0);
-        }
-        catch
-        {
-        }
-        finally
-        {
-            Monitor.Exit(exportGate);
-        }
+        PacketBufferPool.Trim();
+        GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
+        malloc_trim(0);
     }
 
     [LibraryImport("libc", SetLastError = true)]

@@ -100,7 +100,8 @@ if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
 // different second launch: its own predecessor started it and is STILL ALIVE, holding the lock
 // on its way out. Without patience the replacement kills itself as a duplicate, the predecessor
 // exits behind it, and nothing is left running -- which is exactly the dead-recorder-after-update
-// report. A handoff therefore waits up to 5 s for the lock before believing "already running".
+// report. A handoff therefore waits for the lock before believing "already running": on Windows for
+// longer than the predecessor may take to finish a clip, while on Linux that one has ended by then.
 var handoff = args.Contains("--updated", StringComparer.OrdinalIgnoreCase)
     || args.Contains("--restart-handoff", StringComparer.OrdinalIgnoreCase);
 #if LINUX
@@ -117,7 +118,7 @@ if (!LinuxSingleInstance.TryAcquireWithTimeout(handoff ? TimeSpan.FromSeconds(5)
 var ownsSpool = true;
 #else
 var ownsSpool = args.All(IsRunOption) || args.FirstOrDefault() == "--record";
-if (ownsSpool && !WindowsSingleInstance.TryAcquire(handoff ? TimeSpan.FromSeconds(30) : TimeSpan.Zero))
+if (ownsSpool && !WindowsSingleInstance.TryAcquire(handoff ? TimeSpan.FromSeconds(120) : TimeSpan.Zero))
 {
     Console.WriteLine("Clippy is already running");
     using var alreadyRunning = new WindowsNotificationPresenter(ClippyConfig.Load, (_, _) => { });

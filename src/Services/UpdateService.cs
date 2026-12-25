@@ -68,12 +68,13 @@ internal static class UpdateService
     /// <summary>
     /// Held by whoever is writing a clip, for as long as that takes. An update ends the process with
     /// Environment.Exit, which stops the other threads wherever they are, so it takes this first and
-    /// keeps it: the clip in progress is finished and no new one is begun.
+    /// keeps it: the clip in progress is finished and no new one is begun. A recorder that was told to
+    /// stop does the same before it takes the capture and the history down.
     /// </summary>
     internal static readonly SemaphoreSlim ExportSlot = new(1, 1);
 
     /// <summary>A long clip is written in seconds; an export that takes this long is not going to finish.</summary>
-    private static readonly TimeSpan ExportWait = TimeSpan.FromSeconds(60);
+    internal static readonly TimeSpan ExportWait = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// How long a download may go without a single byte. There is deliberately no limit on the whole:

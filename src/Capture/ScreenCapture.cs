@@ -68,7 +68,6 @@ internal sealed partial class ScreenCapture : IDisposable
     private bool withAudio;
     private AudioCapture? audio;
     private IAudioEncoder? audioEncoder;
-    private readonly object exportGate = new();
 
     /// <summary>
     /// Retargets the live loopback to another render endpoint, from the tray's Audio Device menu.
@@ -86,22 +85,21 @@ internal sealed partial class ScreenCapture : IDisposable
 
     /// <summary>
     /// Writes the last <paramref name="durationSeconds"/> still held in the rings to an MP4 file.
-    /// Called from the phase 6 hotkey worker thread, so it must not assume it owns the rings.
+    /// The caller holds <see cref="UpdateService.ExportSlot"/>: one export at a time, and nothing it
+    /// reads is taken down under it. The encoders keep pushing meanwhile.
     /// </summary>
     public string? ExportClip(double durationSeconds)
     {
-        lock (exportGate)
+        // One encoder for the whole export. A resolution change or a driver reset replaces the field
+        // while this runs, and a clip needs the parameter sets its own packets were encoded with.
+        var source = encoder;
+        var (width, height) = (videoWidth, videoHeight);
+        if (videoRing is null || audioRing is null || source?.Sps is null || source.Pps is null)
         {
-            // One encoder for the whole export. A resolution change or a driver reset replaces the field
-            // while this runs, and a clip needs the parameter sets its own packets were encoded with.
-            var source = encoder;
-            var (width, height) = (videoWidth, videoHeight);
-            if (videoRing is null || audioRing is null || source?.Sps is null || source.Pps is null)
-            {
-                Console.WriteLine("Export: nothing to export yet (recorder not started or no SPS/PPS seen).");
-                NotificationCenter.ClipNotSaved(captureLost ? "The screen capture is restarting" : "Recording has not started yet");
-                return null;
-            }
+            Console.WriteLine("Export: nothing to export yet (recorder not started or no SPS/PPS seen).");
+            NotificationCenter.ClipNotSaved(captureLost ? "The screen capture is restarting" : "Recording has not started yet");
+            return null;
+        }
 
         // Snapshot the clock first, then both slices. Slice copies, so the packets stay valid even
         // though the drain threads keep pushing while this runs.
@@ -229,7 +227,6 @@ internal sealed partial class ScreenCapture : IDisposable
 
         return path;
     }
-}
 
     /// <summary>Megabytes actually on disk, so the toast reports a real size and not a bitrate guess.</summary>
     private static double FileMegabytes(string path)
@@ -244,6 +241,20 @@ internal sealed partial class ScreenCapture : IDisposable
             // rather than losing the notification over it.
             Console.WriteLine($"Export: could not read the clip size ({ex.GetType().Name}).");
             return 0;
+        }
+    }
+
+    /// <summary>The --export-at timer. The hotkey thread takes the slot for its own exports.</summary>
+    private void TimedExport()
+    {
+        UpdateService.ExportSlot.Wait();
+        try
+        {
+            GuardedExport(exportDurationSeconds ?? 10);
+        }
+        finally
+        {
+            UpdateService.ExportSlot.Release();
         }
     }
 
@@ -329,20 +340,11 @@ internal sealed partial class ScreenCapture : IDisposable
 
     private void BackgroundMemoryTrim()
     {
-        if (!Monitor.TryEnter(exportGate))
+        // An export cleans up after itself, and in the middle of one there is nothing to win.
+        if (UpdateService.ExportSlot.CurrentCount == 0)
             return;
-        try
-        {
-            PacketBufferPool.Trim();
-            GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
-        }
-        catch
-        {
-        }
-        finally
-        {
-            Monitor.Exit(exportGate);
-        }
+        PacketBufferPool.Trim();
+        GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
     }
 
 
@@ -663,7 +665,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // here rather than inside ExportClip, which returns null for its own expected refusals
             // and should not have to know who called it.
             using var midExport = exportAtSeconds is { } at
-                ? new Timer(_ => GuardedExport(exportDurationSeconds ?? 10), null, TimeSpan.FromSeconds(at), Timeout.InfiniteTimeSpan)
+                ? new Timer(_ => TimedExport(), null, TimeSpan.FromSeconds(at), Timeout.InfiniteTimeSpan)
                 : null;
             using var memoryTrimTimer = new Timer(_ => BackgroundMemoryTrim(), null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
 
@@ -685,6 +687,10 @@ internal sealed partial class ScreenCapture : IDisposable
 
             stopped.Wait();
             Console.WriteLine($"Capture stopped after {frameCount} frames.");
+
+            // A clip that is being written gets finished, and no other one begins: what an export reads
+            // is about to be taken down. Never given back.
+            UpdateService.ExportSlot.Wait(UpdateService.ExportWait);
 
             // Phase 4: the file is produced by slicing the rings, not by the encoders. Let the drains
             // hand over what ffmpeg already emitted, then export whatever the rings still hold.

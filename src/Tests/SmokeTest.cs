@@ -30,6 +30,7 @@ internal static class SmokeTest
         failures += Check("Clip stamp: duration rounds to the nearest second", ClipDurationRounding);
         failures += Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeyRepeat);
         failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
+        failures += Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
         failures += Check("Audio: the timeline stays on the capture clock", () => Expect(AudioTimelineSelfTest.Run(), 0, "failed timeline checks"));
         failures += Check("Tray menu: a changed setting is written to the config file", TrayChangeIsSaved);
         failures += Check("Config, quota, logs and updates", () => Expect(ConfigSelfTest.Run(), 0, "failed checks"));
@@ -384,6 +385,36 @@ private static void FolderPickerApartment()
         if (!begun.WaitOne(5000))
             throw new InvalidOperationException("the export was lost although the update did not happen");
         finish.Set();
+    }
+
+    /// <summary>The messages go straight to the window procedure: no icon, and no session that ends.</summary>
+    private static void CloseMessagesStop()
+    {
+        const int close = 0x0010, endSession = 0x0016;
+        var stops = 0;
+        var clips = 0;
+        var clipsAtStop = 0;
+        using var tray = new TrayIcon(new ClippyConfig(), Path.GetTempPath, () =>
+        {
+            stops++;
+            clipsAtStop = clips;
+        });
+
+        tray.WndProc(0, close, 0, 0);
+        Expect(stops, 1, "stops after WM_CLOSE");
+        tray.WndProc(0, endSession, 0, 0);
+        Expect(stops, 1, "stops after a logoff that was called off");
+
+        UpdateService.ExportSlot.Wait();
+        using var export = new Timer(_ =>
+        {
+            clips++;
+            UpdateService.ExportSlot.Release();
+        }, null, 300, Timeout.Infinite);
+        tray.WndProc(0, endSession, 1, 0);
+        Expect(stops, 2, "stops after the end of the session");
+        Expect(clipsAtStop, 1, "clips written before that stop");
+        Expect(UpdateService.ExportSlot.CurrentCount, 1, "free slots for the teardown");
     }
 
     /// <summary>What a change does to the rest of the file is checked in ConfigSelfTest.</summary>
