@@ -375,7 +375,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             "-frames:v", "1",
         }
         .Concat(CodecArguments(encoderName, bitrateMbps))
-        .Concat(["-pix_fmt", "yuv420p", "-f", "null", "-"]))
+        .Concat(["-vf", ToYuv, "-f", "null", "-"]))
         {
             startInfo.ArgumentList.Add(argument);
         }
@@ -742,7 +742,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         .Concat(new[]
         {
             "-force_key_frames", "expr:gte(t,n_forced*1)",
-            "-pix_fmt", "yuv420p",
+            "-vf", ToYuv,
             "-f", IsHevc ? "hevc" : "h264", "pipe:1",
         }))
         {
@@ -836,7 +836,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // interval regardless of the delivered frame rate. -forced-idr is REQUIRED for nvenc
             // and unknown to libx*, mirroring the Windows argument list exactly.
             "-force_key_frames", "expr:gte(t,n_forced*1)",
-            "-pix_fmt", "yuv420p",
+            "-vf", ToYuv,
             "-f", IsHevc ? "hevc" : "h264", "pipe:1",
         }))
         {
@@ -859,6 +859,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             return null;
         }
     }
+
+    /// <summary>
+    /// 4:2:0 with the colours of HD video, and a label that says so. Left to itself ffmpeg uses the older
+    /// matrix of SD video without a word about it, and players that take HD for granted show other colours.
+    /// </summary>
+    private const string ToYuv = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p," +
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
 
     /// <summary>The Windows encoder's rate-control arguments, verbatim in structure.</summary>
     private static IEnumerable<string> CodecArguments(string encoderName, int bitrateMbps)
