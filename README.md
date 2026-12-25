@@ -96,6 +96,8 @@ The clips folder is protected from filling your drive: **Clips Storage Limit** i
 
 After every saved clip (and at startup) the clips are added up: once the total exceeds the quota, the oldest ones are permanently deleted, FIFO. Only clips made by Clippy are counted and deleted, recognised by their names (`clip_2026-10-10_21-14-33.mp4`, possibly with a `-2` at the end, plus the formats of older versions). Any other file in the folder, your own `*.mp4` videos included, is never touched, and neither is a clip you have renamed. By default the quota is off (`0`).
 
+If you choose a limit or a folder in the tray and the clips already there are over the limit, Clippy names how many it would delete and how large they are. On Windows it asks first and deletes nothing unless you answer Yes. On Linux a card warns you: the clips go at the next save or start, so until then you can choose Unlimited again.
+
 Clips are saved **strictly** on hotkey press. On exit (Exit in the tray menu) Clippy saves nothing extra and releases its resources immediately.
 
 ### Memory architecture and bitrate

@@ -199,6 +199,19 @@ internal static class NotificationCenter
         Subtitle = subtitle,
     });
 
+    /// <summary>
+    /// The answer to something the user just did. Shown in Sound Only mode as well, where a click that
+    /// has no visible effect would look like a broken menu.
+    /// </summary>
+    public static void Reply(string text, int holdMs = 4500) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Clippy",
+        Subtitle = text,
+        ForceVisual = true,
+        HoldMs = holdMs,
+    });
+
     /// <summary>The live preview the tray menu fires when a notification mode is picked.</summary>
     public static void NotificationModePreview(string label) => Dispatch(new NotificationPayload
     {

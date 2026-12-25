@@ -124,10 +124,15 @@ public sealed class ClippyConfig
     /// wrote are counted and deleted, recognised by their names: the folder may hold other files,
     /// videos included, and silently removing those to satisfy a quota would be unforgivable.
     ///
-    /// The permitted values are 0, 10, 20, 30 and 50. Anything else is replaced by 0, so a typo means
-    /// "no limit" rather than "one gigabyte", which would delete clips without the user having asked
-    /// for a limit at all.
+    /// The permitted values are <see cref="SupportedClipLimitsGB"/>. Anything else is replaced by 0, so a
+    /// typo means "no limit" rather than "one gigabyte", which would delete clips without the user having
+    /// asked for a limit at all.
     /// </remarks>
+    public int MaxClipsFolderSizeGB { get; set; }
+
+    /// <summary>The only limits this class accepts, in the order the tray offers them.</summary>
+    public static readonly int[] SupportedClipLimitsGB = [0, 10, 20, 30, 50];
+
     /// <summary>
     /// The clips folder as an absolute path.
     /// </summary>
@@ -151,8 +156,6 @@ public sealed class ClippyConfig
                 : System.IO.Path.Combine(AppContext.BaseDirectory, folder)
         );
     }
-
-    public int MaxClipsFolderSizeGB { get; set; }
 
     /// <summary>
     /// Which audio encoder runs. "media_foundation" (default) uses the Windows AAC MFT in-process and
@@ -355,7 +358,7 @@ public sealed class ClippyConfig
         Check(nameof(LongClipSeconds), LongClipSeconds > 0, () => LongClipSeconds = 180);
         Check(nameof(ShortClipHotkey), TryParseHotkey(ShortClipHotkey, out _), () => ShortClipHotkey = "F8");
         Check(nameof(LongClipHotkey), TryParseHotkey(LongClipHotkey, out _), () => LongClipHotkey = "F9");
-        Check(nameof(MaxClipsFolderSizeGB), MaxClipsFolderSizeGB is 0 or 10 or 20 or 30 or 50, () => MaxClipsFolderSizeGB = 0);
+        Check(nameof(MaxClipsFolderSizeGB), SupportedClipLimitsGB.Contains(MaxClipsFolderSizeGB), () => MaxClipsFolderSizeGB = 0);
         Check(nameof(OutputFolder), !string.IsNullOrWhiteSpace(OutputFolder), () => OutputFolder = "clips");
         Check(nameof(LogsFolder), !string.IsNullOrWhiteSpace(LogsFolder), () => LogsFolder = "logs");
         // A codec this build cannot produce falls back to the default rather than reaching the

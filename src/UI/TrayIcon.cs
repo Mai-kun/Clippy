@@ -83,11 +83,8 @@ public sealed partial class TrayIcon : IDisposable
     private const uint IDC_RATE_50 = 1310;
     private const uint IDC_ENCODER_DIRECT = 1403;
     private const uint IDC_PICK_FOLDER = 1601;
-    private const uint IDC_QUOTA_0 = 1610;
-    private const uint IDC_QUOTA_10 = 1611;
-    private const uint IDC_QUOTA_20 = 1612;
-    private const uint IDC_QUOTA_30 = 1613;
-    private const uint IDC_QUOTA_50 = 1614;
+    /// <summary>Plus the index in <see cref="ClippyConfig.SupportedClipLimitsGB"/>.</summary>
+    private const uint LimitIdBase = 1610;
 
     // The audio-device submenu gets its own id block, far from every setting above: 5000 is
     // "Default (System)" and each enumerated render endpoint takes the next id. A machine with more
@@ -347,6 +344,9 @@ public sealed partial class TrayIcon : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool SetForegroundWindow(nint hWnd);
 
+    [LibraryImport("user32.dll", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int MessageBox(nint owner, string text, string caption, uint type);
+
     [LibraryImport("user32.dll", EntryPoint = "GetCursorPos")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetCursorPos(out Point point);
@@ -376,6 +376,9 @@ public sealed partial class TrayIcon : IDisposable
     private Thread? thread;
     private nint window;
     private volatile bool disposed;
+
+    /// <summary>True while <see cref="Ask"/> waits; only the tray thread looks at it.</summary>
+    private bool asking;
 
     /// <summary>
     /// The message Explorer broadcasts once its taskbar exists. A new Explorer knows nothing of the
@@ -615,6 +618,10 @@ public sealed partial class TrayIcon : IDisposable
 
         if (message == WM_TRAY)
         {
+            // A message box pumps messages. A second menu would open a second question over the first.
+            if (asking)
+                return 0;
+
             var mouseMessage = (int)(lParam & 0xFFFF);
             if (mouseMessage is WM_RBUTTONUP or WM_CONTEXTMENU)
                 ShowContextMenu();
@@ -682,6 +689,12 @@ public sealed partial class TrayIcon : IDisposable
             if (id >= HotkeyLongBase && id - HotkeyLongBase < HotkeyChoices.Length)
             {
                 ApplyHotkeyChoice((int)(id - HotkeyLongBase), isShort: false);
+                return;
+            }
+
+            if (id >= LimitIdBase && id - LimitIdBase < ClippyConfig.SupportedClipLimitsGB.Length)
+            {
+                ApplyLimit(ClippyConfig.SupportedClipLimitsGB[id - LimitIdBase]);
                 return;
             }
 
@@ -771,11 +784,6 @@ public sealed partial class TrayIcon : IDisposable
                 case IDC_PICK_FOLDER:
                     PickClipsFolder();
                     break;
-                case IDC_QUOTA_0: ApplyQuota(0); break;
-                case IDC_QUOTA_10: ApplyQuota(10); break;
-                case IDC_QUOTA_20: ApplyQuota(20); break;
-                case IDC_QUOTA_30: ApplyQuota(30); break;
-                case IDC_QUOTA_50: ApplyQuota(50); break;
                 case IDC_RESTART:
                     Restart();
                     break;
@@ -898,12 +906,8 @@ public sealed partial class TrayIcon : IDisposable
         var shortKey = AppendHotkeySubmenu(menu, "Short Clip Hotkey", isShort: true);
         var longKey = AppendHotkeySubmenu(menu, "Long Clip Hotkey", isShort: false);
 
-        var quota = Submenu(menu, "Clips Storage Limit",
-            (IDC_QUOTA_0, "Unlimited", config.MaxClipsFolderSizeGB == 0),
-            (IDC_QUOTA_10, "10 GB", config.MaxClipsFolderSizeGB == 10),
-            (IDC_QUOTA_20, "20 GB", config.MaxClipsFolderSizeGB == 20),
-            (IDC_QUOTA_30, "30 GB", config.MaxClipsFolderSizeGB == 30),
-            (IDC_QUOTA_50, "50 GB", config.MaxClipsFolderSizeGB == 50));
+        var quota = Submenu(menu, "Clips Storage Limit", [.. ClippyConfig.SupportedClipLimitsGB
+            .Select((gb, i) => (LimitIdBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB == gb))]);
 
         var audioDevicesMenu = AppendAudioSubmenu(menu);
 
@@ -1148,9 +1152,8 @@ public sealed partial class TrayIcon : IDisposable
     /// ResolveOutputFolder returns a rooted folder unchanged, and a relative one would follow whatever
     /// the process happened to start in.
     /// <para>
-    /// The quota runs immediately after, not at the next save. Moving the folder is the one moment a
-    /// user is definitely paying attention, so it is the one moment to find out that the new location is
-    /// already over the limit.
+    /// The limit is applied to the new folder at once, not at the next save, and the user is asked first
+    /// when it costs clips: this is the one moment they are definitely paying attention.
     /// </para>
     /// </remarks>
     private void PickClipsFolder()
@@ -1174,25 +1177,60 @@ public sealed partial class TrayIcon : IDisposable
             return;
         }
 
-        var problem = config.Update(c => c.OutputFolder = picked);
+        var limit = config.MaxClipsFolderSizeGB;
+        var (count, bytes) = ClipsQuota.Excess(picked, limit);
+        if (count > 0 && !Ask(TraySettings.FolderQuestion(limit, count, bytes)))
+        {
+            Console.WriteLine($"Settings: {picked} was not taken, it is over the limit.");
+            return;
+        }
+
+        var notice = config.Update(c => c.OutputFolder = picked);
         Console.WriteLine($"Settings: OutputFolder = {picked}");
-        ShowNotification("Clippy", problem ?? $"Clips folder updated: {picked}");
-
-        var deleted = ClipsQuota.Enforce(picked, config.MaxClipsFolderSizeGB);
-        if (deleted > 0)
-            ShowNotification("Clippy", $"Clips folder updated: {picked} (removed {deleted} old clip(s) over quota)");
+        // Only what was agreed to: a folder that could not be counted is left to the next save.
+        var deleted = count > 0 ? ClipsQuota.Enforce(picked, limit) : 0;
+        ShowNotification("Clippy", notice ?? $"Clips folder: {picked}.{TraySettings.Deleted(deleted)}");
     }
 
-    /// <summary>Stores a new storage ceiling and enforces it against the current folder at once.</summary>
-    private void ApplyQuota(int gigabytes)
+    /// <summary>
+    /// Stores a new storage limit and applies it to the current folder at once, after asking when that
+    /// costs clips.
+    /// </summary>
+    private void ApplyLimit(int gigabytes)
     {
-        ApplySetting("Clips Storage Limit", gigabytes == 0 ? "Unlimited" : $"{gigabytes} GB",
-            c => c.MaxClipsFolderSizeGB = gigabytes, live: false);
+        var folder = outputFolder();
+        var (count, bytes) = ClipsQuota.Excess(folder, gigabytes);
+        if (count > 0 && !Ask(TraySettings.LimitQuestion(gigabytes, count, bytes)))
+            return;
 
-        var deleted = ClipsQuota.Enforce(config.ResolveOutputFolder(), gigabytes);
-        if (deleted > 0)
-            Console.WriteLine($"Quota: {deleted} clip(s) removed immediately.");
+        var notice = config.Update(c => c.MaxClipsFolderSizeGB = gigabytes);
+        Console.WriteLine($"Settings: MaxClipsFolderSizeGB = {gigabytes}");
+        var deleted = count > 0 ? ClipsQuota.Enforce(folder, gigabytes) : 0;
+        ShowNotification("Clippy",
+            notice ?? $"Clips storage limit: {TraySettings.LimitLabel(gigabytes)}.{TraySettings.Deleted(deleted)}");
     }
+
+    /// <summary>
+    /// A yes or no question with No preselected, for what cannot be undone. The box stays on top: its owner
+    /// is the tray's invisible window, so there is no taskbar button to bring it back with.
+    /// </summary>
+    private bool Ask(string question)
+    {
+        const uint MB_YESNO = 0x4, MB_ICONWARNING = 0x30, MB_DEFBUTTON2 = 0x100, MB_SETFOREGROUND = 0x10000, MB_TOPMOST = 0x40000;
+        const int IDYES = 6;
+
+        asking = true;
+        try
+        {
+            return MessageBox(window, question, "Clippy",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) == IDYES;
+        }
+        finally
+        {
+            asking = false;
+        }
+    }
+
     internal void ApplySetting(string name, string value, Action<ClippyConfig> mutate, bool live, string? notification = null)
     {
         var notice = config.Update(mutate);

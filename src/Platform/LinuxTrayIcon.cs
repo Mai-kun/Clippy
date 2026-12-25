@@ -111,11 +111,7 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdNotifyNone = 1503;
     private const uint IdNotifySound = 1504;        // "Play Sound Notification" checkmark (Linux keeps the sound separate from the visual style)
     private const uint IdPickFolder = 1601;
-    private const uint IdQuota0 = 1610;
-    private const uint IdQuota10 = 1611;
-    private const uint IdQuota20 = 1612;
-    private const uint IdQuota30 = 1613;
-    private const uint IdQuota50 = 1614;
+    private const uint IdLimitBase = 1610;          // + index into ClippyConfig.SupportedClipLimitsGB
     private const uint IdMicEnabled = 1701;         // "Record Microphone" checkmark (Linux-only)
     private const uint IdMicDefault = 1702;         // Microphone -> Default (System)
 
@@ -543,11 +539,8 @@ internal sealed class LinuxTrayIcon : IDisposable
         root.Children.Add(HotkeySubmenu(IdSubShortHotkey, "Short Clip Hotkey", isShort: true));
         root.Children.Add(HotkeySubmenu(IdSubLongHotkey, "Long Clip Hotkey", isShort: false));
         root.Children.Add(Submenu(IdSubQuota, "Clips Storage Limit",
-            RadioInt(IdQuota0, "Unlimited", config.MaxClipsFolderSizeGB, 0),
-            RadioInt(IdQuota10, "10 GB", config.MaxClipsFolderSizeGB, 10),
-            RadioInt(IdQuota20, "20 GB", config.MaxClipsFolderSizeGB, 20),
-            RadioInt(IdQuota30, "30 GB", config.MaxClipsFolderSizeGB, 30),
-            RadioInt(IdQuota50, "50 GB", config.MaxClipsFolderSizeGB, 50)));
+            [.. ClippyConfig.SupportedClipLimitsGB.Select((gb, i) =>
+                RadioInt(IdLimitBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB, gb))]));
         root.Children.Add(AudioSubmenu(IdSubAudio));
         root.Children.Add(MicSubmenu(IdSubMic));
 
@@ -819,6 +812,15 @@ internal sealed class LinuxTrayIcon : IDisposable
             return;
         }
 
+        var limitIndex = id - (int)IdLimitBase;
+        if (limitIndex >= 0 && limitIndex < ClippyConfig.SupportedClipLimitsGB.Length)
+        {
+            config.MaxClipsFolderSizeGB = ClippyConfig.SupportedClipLimitsGB[limitIndex];
+            SaveConfig($"Clips storage limit {TraySettings.LimitLabel(config.MaxClipsFolderSizeGB)}");
+            WarnAboutLimit(host.ClipsFolder);
+            return;
+        }
+
         // Hotkey ids are ranges over the choices table, one per clip, exactly like the Windows
         // handler; id - uint is long in C#, so the arithmetic comes back to int explicitly.
         var shortIndex = id - (int)IdHotkeyShortBase;
@@ -938,11 +940,6 @@ internal sealed class LinuxTrayIcon : IDisposable
                     LinuxNotifications.PlayExportSaved(config.CustomSoundPath, Path.GetTempPath());
                 }
                 break;
-            case IdQuota0: config.MaxClipsFolderSizeGB = 0; SaveConfig("Clips storage limit Unlimited"); break;
-            case IdQuota10: config.MaxClipsFolderSizeGB = 10; SaveConfig("Clips storage limit 10 GB"); break;
-            case IdQuota20: config.MaxClipsFolderSizeGB = 20; SaveConfig("Clips storage limit 20 GB"); break;
-            case IdQuota30: config.MaxClipsFolderSizeGB = 30; SaveConfig("Clips storage limit 30 GB"); break;
-            case IdQuota50: config.MaxClipsFolderSizeGB = 50; SaveConfig("Clips storage limit 50 GB"); break;
             case IdAudioDefault:
                 host.SetAudioDevice("default");
                 BumpMenu();
@@ -1046,6 +1043,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 host.SetClipsFolder(dir);
                 BumpMenu();
                 Console.WriteLine($"Tray: clips folder set to {dir}.");
+                WarnAboutLimit(dir);
                 return;
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
@@ -1054,6 +1052,18 @@ internal sealed class LinuxTrayIcon : IDisposable
             }
         }
         Console.WriteLine("Tray: no folder picker found (install zenity or kdialog).");
+    }
+
+    /// <summary>
+    /// There is no dialog to ask with, so nothing is deleted at the click: the next save or start does it,
+    /// and until then the choice can be taken back.
+    /// </summary>
+    private void WarnAboutLimit(string folder)
+    {
+        var limit = host.Config.MaxClipsFolderSizeGB;
+        var (count, bytes) = ClipsQuota.Excess(folder, limit);
+        if (count > 0)
+            NotificationCenter.Reply(TraySettings.LimitWarning(limit, count, bytes), holdMs: 8000);
     }
 
     private void CheckForUpdates()
