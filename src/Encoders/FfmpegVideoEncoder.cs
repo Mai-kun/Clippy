@@ -44,7 +44,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
 
     /// <summary>
     /// Everything between the input and the output: what happens to a picture on its way into the
-    /// encoder, and the encoder's own options. Shared with <see cref="EncoderOpens"/>, whose answer is
+    /// encoder, and the encoder's own options. Shared with <see cref="WhyNot"/>, whose answer is
     /// worth nothing unless it asks about exactly what the recording is going to use.
     /// </summary>
     private static IEnumerable<string> EncodingArguments(string encoder, int bitrateMbps) =>
@@ -139,11 +139,10 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     ///
     /// That has to be known before the recording starts. ffmpeg opens its encoder only when the first
     /// picture arrives, so it accepts any arguments, stays alive, and then dies in the middle of the
-    /// recording. So the question is asked twice before any picture is captured: no NVIDIA driver at all
-    /// means the answer in microseconds, and one throwaway picture through the real arguments says the
-    /// rest. Either way the recorder lands on libx264 instead of vanishing, which is the difference
-    /// between "records at 30 fps in software" and "crashes".
+    /// recording. libx264 is asked as well: some builds of ffmpeg come without it, and a recorder that
+    /// starts one of them again and again looks as if it recorded.
     /// </summary>
+    /// <exception cref="InvalidOperationException">There is no ffmpeg, or it can encode with neither.</exception>
     public static FfmpegVideoEncoder StartWithFallback(
         string clipPath,
         int width,
@@ -155,23 +154,19 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     {
         const string software = "libx264";
 
-        if (!IsSoftware(encoder))
+        var problem = WhyNot(encoder, width, height, fps, bitrateMbps);
+        if (problem is not null && encoder != software)
         {
-            // Ask the driver, not ffmpeg, for the cheap half of the question. ffmpeg needs ~9 seconds to
-            // admit there is no NVIDIA driver at all (it retries every CUDA DLL), which is too long to
-            // spend on the frame thread; LoadLibrary answers the same thing in microseconds.
-            var problem = encoder.Contains("nvenc", StringComparison.OrdinalIgnoreCase) && !NvidiaDriverPresent()
-                ? "it needs an NVIDIA driver, which this machine does not have"
-                : EncoderOpens(encoder, width, height, fps, bitrateMbps);
-            if (problem is not null)
-            {
-                var report = $"Video: {encoder} cannot encode {width}x{height} here ({problem}). " +
-                             $"Falling back to {software} -- recording works, just on the CPU.";
-                Console.WriteLine(report);
-                UpdateService.LogDiagnostic(report);
-                encoder = software;
-            }
+            var report = $"Video: {encoder} cannot encode {width}x{height} here ({problem}). " +
+                         $"Falling back to {software}, which runs on the CPU.";
+            Console.WriteLine(report);
+            UpdateService.LogDiagnostic(report);
+            encoder = software;
+            problem = WhyNot(encoder, width, height, fps, bitrateMbps);
         }
+
+        if (problem is not null)
+            throw new InvalidOperationException($"ffmpeg cannot encode {width}x{height} with {encoder} ({problem}).");
 
         return new FfmpegVideoEncoder(clipPath, width, height, fps, encoder, bitrateMbps, logDirectory);
     }
@@ -209,18 +204,23 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     /// Encodes one throwaway picture of the real size with the real arguments. Null when that works,
     /// otherwise what ffmpeg said. The size matters as much as the options: H.264 on NVENC ends at 4096
     /// pixels, and an encoder that opens for a small picture says nothing about a wide desktop.
-    /// Only worth its cost once the NVIDIA driver question is answered, because "no driver" is the answer
-    /// ffmpeg takes ~9 seconds to reach.
     /// </summary>
-    private static string? EncoderOpens(string encoder, int width, int height, int fps, int bitrateMbps)
+    private static string? WhyNot(string encoder, int width, int height, int fps, int bitrateMbps)
     {
+        // Ask the driver, not ffmpeg, for the cheap half of the question. ffmpeg needs ~9 seconds to
+        // admit there is no NVIDIA driver at all (it retries every CUDA DLL), which is too long to
+        // spend on the frame thread; LoadLibrary answers the same thing in microseconds.
+        if (encoder.Contains("nvenc", StringComparison.OrdinalIgnoreCase) && !NvidiaDriverPresent())
+            return "it needs an NVIDIA driver, which this machine does not have";
+
         using var probe = FfmpegProcess.Launch(
         [
             "-hide_banner", "-loglevel", "error", "-nostdin",
             "-f", "lavfi", "-i", $"color=black:s={width}x{height}:r={fps},format=bgra",
             "-frames:v", "1",
             .. EncodingArguments(encoder, bitrateMbps),
-            "-f", "null", "-",
+            // The real format as well: it is what refuses the encoder of another codec.
+            "-f", "h264", "-y", "NUL",
         ], redirectInput: false);
 
         // Reading starts before the wait: a probe that fills the pipe buffer would otherwise block
