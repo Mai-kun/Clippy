@@ -1021,9 +1021,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (sinkCache is not null && DateTime.UtcNow - sinkCacheTime < SinkCacheTtl)
             return sinkCache;
 
+        // An empty list as well: a PC without a device would start a pactl for every query.
         var sinks = LinuxAudioPipeline.ListSinks();
-        if (sinks.Count == 0)
-            return sinks; // a failed probe is not cached: the next menu open retries
         sinkCache = sinks;
         sinkCacheTime = DateTime.UtcNow;
         return sinks;
@@ -1082,8 +1081,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             return micCache;
 
         var mics = LinuxAudioPipeline.ListSources();
-        if (mics.Count == 0)
-            return mics; // a failed probe is not cached: the next menu open retries
         micCache = mics;
         micCacheTime = DateTime.UtcNow;
         return mics;

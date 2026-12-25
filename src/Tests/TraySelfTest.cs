@@ -13,6 +13,7 @@ internal static class TraySelfTest
         failures += Check("Tray: a storage limit names what it deletes", LimitTexts);
 #if LINUX
         failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
+        failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
         failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
         failures += Check("Tray: the folder dialog asks for a folder and can be cancelled", FolderDialog);
 #endif
@@ -72,7 +73,8 @@ internal static class TraySelfTest
         public string ConfigPath => Path.Combine(folder, "config.json");
         public string SaveClip(bool shortClip) { Asked.Add(shortClip ? "short" : "long"); return ""; }
         public void SetVideoEncoding(int bitrateMbps, string codec, string encoder) => Asked.Add($"video {bitrateMbps} {codec} {encoder}");
-        public IReadOnlyList<(string Name, string Description)> ListAudioSinks() => Sinks;
+        public int Listed;
+        public IReadOnlyList<(string Name, string Description)> ListAudioSinks() { Listed++; return Sinks; }
         public void SetClipsFolder(string path) => Asked.Add($"folder {path}");
         public void SelectScreen() => Asked.Add("screen");
         public void RestartAudio() => Asked.Add($"audio {config.AudioDevice} {config.MicrophoneDevice} {config.RecordMicrophone}");
@@ -121,6 +123,26 @@ internal static class TraySelfTest
         Console.WriteLine($"       {clicked} of {entries.Count} rows clicked");
         Expect(refused, 2, "keys refused, one in each hotkey menu");
         Expect(File.ReadAllText(path).EndsWith("// mine"), true, "the comment in the file is still there");
+    });
+
+    private static void MenuIsBuiltOnce() => InFolder(folder =>
+    {
+        var host = new Host(new ClippyConfig(), folder);
+        using var tray = new LinuxTrayIcon(host);
+        int[] ids = [0, .. LinuxTrayIcon.FlattenMenu(tray.BuildMenu()).Select(e => e.Id), 9999];
+        var request = new DbusWriter();
+        var (length, start) = request.BeginArray(4);
+        foreach (var id in ids)
+            request.Int32(id);
+        request.EndArray(length, start);
+        request.WriteStringArray([]);
+
+        host.Listed = 0;
+        var answer = tray.ServeGetGroupProperties(new DbusReader(request.ToBytes()));
+        Expect(host.Listed, 1, $"menus built for {ids.Length} ids");
+        var text = System.Text.Encoding.UTF8.GetString(answer);
+        foreach (var label in new[] { "Open Clips Folder", "NumPad 9", "Headset", "Exit" })
+            Expect(text.Contains(label), true, $"'{label}' is in the answer");
     });
 
     private static void RefusalsAreShown() => InFolder(folder =>

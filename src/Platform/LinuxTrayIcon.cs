@@ -555,7 +555,7 @@ internal sealed class LinuxTrayIcon : IDisposable
             Id = (int)IdStartWithSystem,
             Label = "Start with System",
             ToggleType = "checkmark",
-            ToggleState = LinuxDesktopIntegration.IsAutostartEnabled() ? 1 : 0,
+            ToggleState = IsAutostartEnabled() ? 1 : 0,
         });
         root.Children.Add(new MenuEntry { Id = (int)IdOpenLogs, Label = "Open Logs Folder" });
         root.Children.Add(new MenuEntry { Id = (int)IdCheckUpdates, Label = "Check for Updates" });
@@ -679,30 +679,14 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
     }
 
-    private MenuEntry? FindEntry(int id)
-    {
-        var root = BuildMenu();
-        if (id == 0)
-            return root;
-        var stack = new Stack<MenuEntry>();
-        stack.Push(root);
-        while (stack.Count > 0)
-        {
-            var entry = stack.Pop();
-            if (entry.Id == id)
-                return entry;
-            foreach (var child in entry.Children)
-                stack.Push(child);
-        }
-        return null;
-    }
 
     private byte[] ServeGetLayout(DbusReader body)
     {
         var parentId = body.ReadInt32();
         body.ReadInt32();  // recursion depth: ignored, the tree is small enough to always send whole
         body.ReadStringArray();
-        var entry = FindEntry(parentId) ?? FindEntry(0)!;
+        var root = BuildMenu();
+        var entry = FlattenMenu(root).FirstOrDefault(e => e.Id == parentId) ?? root;
 
         return WriteBody(w =>
         {
@@ -764,18 +748,20 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
     }
 
-    private byte[] ServeGetGroupProperties(DbusReader body)
+    internal byte[] ServeGetGroupProperties(DbusReader body)
     {
         var ids = body.ReadInt32Array();
         body.ReadStringArray(); // the property-name filter; we always return everything
+        // Built once for the whole request: a panel asks for more than a hundred ids at a time.
+        var root = BuildMenu();
+        var entries = FlattenMenu(root).Append(root).ToDictionary(e => e.Id);
         var (lengthPosition, contentStart) = (0, 0);
         return WriteBody(w =>
         {
             (lengthPosition, contentStart) = w.BeginArray(8);
             foreach (var id in ids)
             {
-                var entry = FindEntry(id);
-                if (entry is null)
+                if (!entries.TryGetValue(id, out var entry))
                     continue;
                 w.Align(8);
                 w.Int32(entry.Id);
@@ -958,8 +944,9 @@ internal sealed class LinuxTrayIcon : IDisposable
             {
                 // Autostart lives outside config.json: nothing to save, just flip the boot hook
                 // and refresh the checkbox.
-                var now = !LinuxDesktopIntegration.IsAutostartEnabled();
+                var now = !IsAutostartEnabled();
                 LinuxDesktopIntegration.SetAutostart(now);
+                autostart = null;
                 Console.WriteLine($"Tray: Start with System {(now ? "enabled" : "disabled")}.");
                 BumpMenu();
                 break;
@@ -994,6 +981,16 @@ internal sealed class LinuxTrayIcon : IDisposable
             }
         }
     }
+
+    /// <summary>Kept for as long as the device lists: finding out starts systemctl, and every menu asks.</summary>
+    private bool IsAutostartEnabled()
+    {
+        if (autostart is not { } known || Environment.TickCount64 - known.Asked > 15_000)
+            autostart = known = (LinuxDesktopIntegration.IsAutostartEnabled(), Environment.TickCount64);
+        return known.Enabled;
+    }
+
+    private (bool Enabled, long Asked)? autostart;
 
     /// <summary>
     /// The clips folder dialog: zenity or kdialog, whichever the desktop ships. Both print the chosen
