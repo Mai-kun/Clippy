@@ -494,7 +494,6 @@ output/
 # pair of a single Clippy.exe invocation (e.g. a1.txt / a1.err).
 *.err
 *.txt
-*.timing.csv
 *.ffmpeg-debug.log
 
 # Reference recordings used to calibrate measure_sync.py against OBS. Large
@@ -509,7 +508,6 @@ config.json
 src/native/clippy_nvenc.dll
 src/native/clippy_nvenc.exp
 src/native/clippy_nvenc.lib
-tools/
 
 # The local Linux release output (dotnet publish lands here, see src/Clippy.csproj PublishDir)
 dist/

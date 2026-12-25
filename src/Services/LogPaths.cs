@@ -4,7 +4,7 @@ namespace Clippy;
 /// Where the debug artifacts go, and how many of them to keep.
 ///
 /// Clips are the product; everything else is evidence. Keeping them in one folder meant every export
-/// left behind a pile of .timing.csv, .ffmpeg-debug.log and events-*.csv next to the user's videos,
+/// left behind a pile of timing tables and ffmpeg logs next to the user's videos,
 /// so the logs get their own directory and the videos get a clean one.
 /// </summary>
 internal static class LogPaths
