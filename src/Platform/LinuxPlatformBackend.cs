@@ -183,15 +183,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         // unidentifiable application"; it is only written when missing or moved.
         LinuxDesktopIntegration.EnsureDesktopFile();
 
-        // Launched with --updated by the update flow's restart: confirm the new version visibly,
-        // even for a Sound Only user -- this is the one notification the update itself owes them.
-        // The summary of what changed travels in the marker file the apply wrote before the
-        // restart; a missing one degrades to the generic card.
-        if (options.Updated)
-        {
-            NotificationCenter.UpdateCompletedFromMarker(UpdateService.Version);
-        }
-
         // Not written into the config instead: the next change in the tray would save it for good.
         if (options.EncoderName != config.VideoEncoder)
             Console.WriteLine("--encoder has no effect on Linux; set VideoEncoder in config.json.");
@@ -219,6 +210,14 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // announces. Unset (and its window torn down) in Dispose.
             presenter = new LinuxNotificationPresenter(() => config);
             NotificationCenter.SetPresenter(presenter);
+
+            // Launched with --updated by the update flow's restart: confirm the new version visibly,
+            // even for a Sound Only user -- this is the one notification the update itself owes them.
+            // The summary of what changed travels in the marker file the apply wrote before the
+            // restart; a missing one degrades to the generic card.
+            if (options.Updated)
+                NotificationCenter.UpdateCompletedFromMarker(UpdateService.Version);
+
             // Forced: with the mistake in the file, "none" may not even be what the user asked for.
             if (config.Problem is { } problem)
                 NotificationCenter.Reply(problem, holdMs: 8000);
@@ -233,6 +232,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             {
                 tray = new LinuxTrayIcon(this);
                 tray.Start();
+                if (config.CheckForUpdates)
+                    _ = Task.Run(UpdateService.CheckInBackgroundAsync);
             }
 
             StartVideo();

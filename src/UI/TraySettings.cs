@@ -59,6 +59,9 @@ internal static class TraySettings
         return string.Create(CultureInfo.InvariantCulture, $"Save Last {count} {unit} ({key})");
     }
 
+    /// <summary>The row that looks for an update, and that installs the one a check has found.</summary>
+    public static string UpdateLabel(string? tag) => tag is null ? "Check for Updates" : $"Update to {tag}";
+
     public static readonly int[] BitratesMbps = [2, 4, 6, 8, 12, 16, 20, 25, 30, 50];
 
     /// <summary>With what the choice costs: a megabit per second is 7.5 MB of clip per minute.</summary>

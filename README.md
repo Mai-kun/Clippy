@@ -82,7 +82,7 @@ Next to `Clippy.exe` you'll find `config.example.json` — a commented sample of
 | `PlaySoundNotification` | `true` | Play a beep in your headphones on save |
 | `CustomSoundPath` | `""` | Custom notification sound (`.wav`); empty or missing file = the sound built into `Clippy.exe` |
 | `NotificationType` | `overlay` | Save notification style: `overlay` (Medal / ShadowPlay banner), `windows_toast` (silent system toast) or `none` (sound only) |
-| `CheckForUpdates` | `true` | Check GitHub for updates on startup |
+| `CheckForUpdates` | `true` | Ask GitHub for a newer version on startup, and every hour until it answers. Nothing is installed without a click |
 | `VideoEncoder` | `nvenc_direct` | Encoder: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `h264_qsv` (Intel) / `h264_amf` (AMD) / `libx264` (CPU). On Windows all but the first need ffmpeg. On Linux `libx264` is the CPU and every other value is NVENC |
 | `VideoCodec` | `hevc` | Video codec: `hevc` (H.265, ~2× more efficient) / `h264` |
 | `VideoBitrateMbps` | `6` | Target video bitrate in Mbps (2–50) |
@@ -152,7 +152,7 @@ Double-click the tray icon next to the clock to open the clips folder (Windows);
 | **Select Clips Folder...** | pick the clips folder via the system dialog |
 | **Clips Storage Limit** | disk quota: Unlimited / 10 / 20 / 30 / 50 GB |
 | **Audio Device** | which system output to capture: Default (System) or any active device — for multi-device setups where the default is not what you hear |
-| **Check for Updates** | check GitHub for a new version and update in one click |
+| **Check for Updates** | check GitHub for a new version and install it. Once one is known, the row reads **Update to v1.10.0** |
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
 

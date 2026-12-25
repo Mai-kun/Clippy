@@ -531,7 +531,7 @@ internal sealed class LinuxTrayIcon : IDisposable
             ToggleState = IsAutostartEnabled() ? 1 : 0,
         });
         root.Children.Add(new MenuEntry { Id = (int)IdOpenLogs, Label = "Open Logs Folder" });
-        root.Children.Add(new MenuEntry { Id = (int)IdCheckUpdates, Label = "Check for Updates" });
+        root.Children.Add(new MenuEntry { Id = (int)IdCheckUpdates, Label = TraySettings.UpdateLabel(UpdateService.AvailableTag) });
         root.Children.Add(new MenuEntry { Id = (int)IdRestart, Label = "Restart" });
         root.Children.Add(new MenuEntry { Id = (int)IdExit, Label = "Exit" });
         return root;
@@ -921,7 +921,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 break;
             }
             case IdCheckUpdates:
-                CheckForUpdates();
+                _ = Task.Run(() => UpdateService.CheckAndReportAsync(userInitiated: true));
                 break;
             case IdRestart:
                 host.RestartProcess();
@@ -1036,41 +1036,6 @@ internal sealed class LinuxTrayIcon : IDisposable
         if (count > 0)
             NotificationCenter.Reply(TraySettings.LimitWarning(limit, count, bytes), holdMs: 8000);
         return count > 0;
-    }
-
-    private void CheckForUpdates()
-    {
-        // Fire and forget: the check is a network call, and the tray must not stall on it. The
-        // shared pipeline routes every step -- Checking, Downloading (with the live bar),
-        // Installing -- through the presenter, so a Sound Only user who explicitly asked for the
-        // check still sees the outcome. An available update is applied right away -- the tarball
-        // path swaps everything the release ships and execs this process into it.
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                NotificationCenter.CheckingForUpdates();
-                var found = await UpdateService.CheckForUpdateAsync();
-                if (found.Problem is { } problem)
-                {
-                    NotificationCenter.UpdateFailed(problem);
-                    return;
-                }
-
-                if (!found.Available)
-                {
-                    NotificationCenter.UpToDate(UpdateService.Version);
-                    return;
-                }
-
-                await UpdateService.ApplyUpdateAsync(found.Tag, found.DownloadUrl, found.ReleaseNotes);
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Tray: update check failed ({ex.Message}).");
-                NotificationCenter.UpdateFailed(ex.Message);
-            }
-        });
     }
 
     /// <summary>

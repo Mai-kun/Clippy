@@ -632,7 +632,7 @@ public sealed partial class TrayIcon : IDisposable
         AppendSettingsMenus(menu);
         AppendMenu(menu, MF_SEPARATOR, 0, "");
         AppendMenu(menu, MF_STRING, IDC_OPEN_LOGS, "📄 Open Logs Folder");
-        AppendMenu(menu, MF_STRING, IDC_CHECK_UPDATES, "Check for Updates");
+        AppendMenu(menu, MF_STRING, IDC_CHECK_UPDATES, TraySettings.UpdateLabel(UpdateService.AvailableTag));
         AppendMenu(menu, MF_STRING, IDC_RESTART, "Restart");
         AppendMenu(menu, MF_STRING, IDC_EXIT, "Exit");
         return menu;
@@ -702,7 +702,7 @@ public sealed partial class TrayIcon : IDisposable
                 OpenLogsFolder();
                 break;
             case IDC_CHECK_UPDATES:
-                CheckForUpdates();
+                _ = Task.Run(() => UpdateService.CheckAndReportAsync(userInitiated: true));
                 break;
             case IDC_SHORT_15:
                 ApplySetting("Short clip: 15 seconds.", c => c.ShortClipSeconds = 15);
@@ -764,62 +764,6 @@ public sealed partial class TrayIcon : IDisposable
                 onExit();
                 break;
         }
-    }
-
-    /// <summary>
-    /// Manual update check from the tray menu, and the one place a failed check is worth telling the
-    /// user about: they asked, so silence would look like a broken menu item.
-    /// </summary>
-    private void CheckForUpdates()
-    {
-        _ = RunUpdateCheck(userInitiated: true);
-    }
-
-    /// <summary>
-    /// Shared by the menu item and the startup check.
-    ///
-    /// The two differ in what they DO about a found update, and that difference is the whole reason
-    /// userInitiated exists. Asking from the menu means "update me", so it downloads and installs --
-    /// which replaces the running exe and ends the process, hence fire-and-forget and a very clear
-    /// log line. The startup check only ever mentions it: replacing an exe under a user who did not
-    /// ask for it, mid-game, is not a decision software should make on its own.
-    /// </summary>
-    internal async Task RunUpdateCheck(bool userInitiated)
-    {
-        // The shared pipeline: the same words and the same card as on Linux, live progress bar
-        // included (Checking → Downloading → Installing ride one in-place card). Only for a check
-        // somebody asked for: this card stays until another replaces it and shows even in Sound Only
-        // mode, and a startup check that finds nothing has no other card to follow.
-        if (userInitiated)
-            NotificationCenter.CheckingForUpdates();
-        var info = await UpdateService.CheckForUpdateAsync().ConfigureAwait(false);
-
-        if (info.Problem is { } problem)
-        {
-            Console.WriteLine($"Update: the check failed, {problem}.");
-            if (userInitiated)
-                NotificationCenter.UpdateFailed(problem);
-            return;
-        }
-
-        if (!info.Available)
-        {
-            Console.WriteLine($"Update: nothing newer than {UpdateService.Version}.");
-            if (userInitiated)
-                NotificationCenter.UpToDate(UpdateService.Version);
-            return;
-        }
-
-        Console.WriteLine($"Update: {info.Tag} is available.");
-        if (!userInitiated)
-        {
-            NotificationCenter.Info(
-                "Clippy Update",
-                $"{info.Tag} is available. Right-click the tray icon and choose Check for Updates.");
-            return;
-        }
-
-        await UpdateService.ApplyUpdateAsync(info.Tag, info.DownloadUrl, info.ReleaseNotes).ConfigureAwait(false);
     }
 
     /// <summary>

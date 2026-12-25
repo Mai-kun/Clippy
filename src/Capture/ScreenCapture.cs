@@ -802,7 +802,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // Fire and forget, deliberately. This is a network call on the way to recording, and a
             // user whose network hangs must still get their recorder running now, not in ten seconds.
             if (options.Config.CheckForUpdates)
-                _ = Task.Run(() => trayIcon.RunUpdateCheck(userInitiated: false));
+                _ = Task.Run(UpdateService.CheckInBackgroundAsync);
         }
 
         return capture.Capture(options.Duration);

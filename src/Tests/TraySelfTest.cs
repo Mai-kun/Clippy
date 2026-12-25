@@ -20,6 +20,7 @@ internal static class TraySelfTest
         failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
         failures += Check("Tray: only encoders that can run are offered", Encoders);
         failures += Check("Tray: a clip can be saved from the menu", SaveRows);
+        failures += Check("Tray: an update is announced once and stays in the menu", UpdateRow);
 #if LINUX
         failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
         failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
@@ -222,6 +223,24 @@ internal static class TraySelfTest
         Expect(TraySettings.SaveLabel(60, "F8"), "Save Last 60 Seconds (F8)", "row for one minute");
         Expect(TraySettings.SaveLabel(120, "F9"), "Save Last 2 Minutes (F9)", "row for two minutes");
         Expect(TraySettings.SaveLabel(12.5, "F9"), "Save Last 12.5 Seconds (F9)", "row for a length set by hand");
+    });
+
+    private static void UpdateRow() => WithConfigFile("{}", path =>
+    {
+        using var menu = new Menu(path);
+        string Row() => menu.Rows().Single(r => r.Id == 1005).Label;
+        string Say(UpdateInfo info, bool asked) => string.Join(" / ", Cards.During(() => UpdateService.Report(info, asked)));
+        static UpdateInfo Found(string tag) => new(true, tag, "", "");
+        const string card = "Clippy Update: v98.0.0 is available. Choose Update to v98.0.0 in the tray menu.";
+
+        Expect((Say(UpdateInfo.Unknown("no network"), asked: false), Row()), ("", "Check for Updates"), "a failure nobody asked about");
+        Expect((Say(Found("v98.0.0"), asked: false), Row()), (card, "Update to v98.0.0"), "a new version");
+        Expect(Say(Found("v98.0.0"), asked: false), "", "the same version again");
+        Expect((Say(UpdateInfo.Unknown("no network"), asked: true), Row()), ("Update Failed: no network", "Update to v98.0.0"), "a failure after a click");
+        Expect((Say(Found("v99.0.0"), asked: true), Row()), ("", "Update to v99.0.0"), "a click, which goes on to install it");
+        Expect((Say(UpdateInfo.UpToDate, asked: true), Row()),
+            ($"Up to Date: Clippy {UpdateService.Version} is the latest version", "Check for Updates"), "nothing newer after a click");
+        Expect(Say(UpdateInfo.UpToDate, asked: false), "", "nothing newer at startup");
     });
 
 #if WINDOWS

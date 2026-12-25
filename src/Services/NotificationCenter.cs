@@ -191,12 +191,13 @@ internal static class NotificationCenter
         }
     }
 
-    /// <summary>Ordinary information (an update is available; a setting changed). Not forced.</summary>
-    public static void Info(string title, string subtitle) => Dispatch(new NotificationPayload
+    /// <summary>Not forced: nobody asked, and the tray menu goes on offering it.</summary>
+    public static void UpdateAvailable(string version) => Dispatch(new NotificationPayload
     {
         Kind = NotificationKind.Info,
-        Title = title,
-        Subtitle = subtitle,
+        Title = "Clippy Update",
+        Subtitle = $"{version} is available. Choose Update to {version} in the tray menu.",
+        HoldMs = 4500,
     });
 
     /// <summary>
