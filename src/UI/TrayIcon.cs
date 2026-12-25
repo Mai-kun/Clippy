@@ -1282,8 +1282,7 @@ public sealed partial class TrayIcon : IDisposable
     /// touches the disk spool or the screen.
     ///
     /// The user's own arguments are replayed verbatim, so `--record --tray` restarts as a --record
-    /// run and a bare launch restarts as a bare launch, reading StartMinimizedToTray from
-    /// config.json exactly like a double-click in Explorer would.
+    /// run and a bare launch restarts as a bare launch.
     /// </summary>
     private void Restart()
     {

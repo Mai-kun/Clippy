@@ -305,11 +305,8 @@ if (args.FirstOrDefault() == "--record")
     {
         exportDuration = dur;
     }
-    // --tray / --minimized imply the tray icon even when the config does not ask for it, so the flag
-    // on the command line wins over the file.
-    var trayRequested = config.StartMinimizedToTray
-        || args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase)
-                      || a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
+    var trayRequested = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase)
+                                   || a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
 
     return platform.RunVideo(new PlatformRecordingOptions(
         TimeSpan.FromSeconds(videoSeconds), videoPath, videoEncoder, withAudio,
@@ -372,7 +369,7 @@ static int PrintUsage()
     Console.WriteLine("Modifiers for --record:");
     Console.WriteLine("  --audio                    include system audio");
     Console.WriteLine("  --hotkeys                  enable the clip hotkeys (F8 / F9 by default)");
-    Console.WriteLine("  --tray                     run in the tray (also --minimized)");
+    Console.WriteLine("  --tray                     show the tray icon (also --minimized)");
     Console.WriteLine("  --encoder=NAME             h264_nvenc | h264_qsv | h264_amf; falls back to libx264");
     Console.WriteLine("  --export-at=SECONDS        export a clip while still recording");
     Console.WriteLine("  --export-dur=SECONDS       its length in seconds");

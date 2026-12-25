@@ -81,7 +81,6 @@ Next to `Clippy.exe` you'll find `config.example.json` — a commented sample of
 | `PlaySoundNotification` | `true` | Play a beep in your headphones on save |
 | `CustomSoundPath` | `""` | Custom notification sound (`.wav`); empty or missing file = the sound built into `Clippy.exe` |
 | `NotificationType` | `overlay` | Save notification style: `overlay` (Medal / ShadowPlay banner), `windows_toast` (silent system toast) or `none` (sound only) |
-| `StartMinimizedToTray` | `true` | Start straight in the system tray, no console window |
 | `CheckForUpdates` | `true` | Check GitHub for updates on startup |
 | `VideoEncoder` | `nvenc_direct` | Encoder: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `libx264` |
 | `VideoCodec` | `hevc` | Video codec: `hevc` (H.265, ~2× more efficient) / `h264` |
@@ -178,7 +177,7 @@ Day to day you just click the shortcut. For automation and diagnostics:
 | `--record [seconds]` | record video to a file for a fixed duration |
 | `--audio` | enable system audio for `--record` |
 | `--hotkeys` | enable hotkey handling for `--record` |
-| `--tray`, `--minimized` | force start in the system tray |
+| `--tray`, `--minimized` | show the tray icon during `--record`; a normal start always has it |
 | `--encoder=NAME` | override the video encoder for this run |
 | `--export-at=S` `--export-dur=S` | automatically cut a clip during a test recording |
 | `--smoke` | end-to-end subsystem integrity check |
