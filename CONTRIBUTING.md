@@ -74,7 +74,9 @@ every version still in use. No test notices when one of these breaks:
 - `--help` exits with 0 and leaves a running recorder alone: the Linux updater runs it to see whether
   the new version starts at all.
 - Never change the parameters of a function `clippy_nvenc.dll` or `libclippy_linux.so` already
-  exports; add a new one. Portable copies updated by v1.7.0 or older keep their old DLL.
+  exports; add a new one. Portable copies updated by v1.7.0 or older keep their old DLL. On Windows a
+  DLL without `Nvenc_BridgeVersion` is taken for one of those: the user is told, and it is used
+  only as far as it is safe.
 - Never change the type or the meaning of a key in `config.json`, and never nest one. Versions up to
   v1.8.1 drop every setting when a single value has an unexpected type.
 - Ship nothing whose path starts with `clips` or `logs`: a portable or Linux copy never gets it, and

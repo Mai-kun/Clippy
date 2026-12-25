@@ -200,6 +200,18 @@ internal static class NotificationCenter
         }
     }
 
+    /// <summary>
+    /// Clippy.exe is new and the DLL next to it is not. Recording may go on, but with faults that were
+    /// fixed long ago, and only the user can put it right.
+    /// </summary>
+    public static void UpdateIncomplete() => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Update Not Complete",
+        Subtitle = "clippy_nvenc.dll is old. Please unpack the whole zip over this folder once.",
+        ForceVisual = true,
+    });
+
     /// <summary>Ordinary information (an update is available; a setting changed). Not forced.</summary>
     public static void Info(string title, string subtitle) => Dispatch(new NotificationPayload
     {

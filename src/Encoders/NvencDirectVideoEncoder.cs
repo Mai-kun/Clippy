@@ -39,6 +39,7 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
     private double newestCaptureSeconds;
     private double lastIdrSeconds = double.NegativeInfinity;
     private bool disposed;
+    private static bool oldBridgeReported;
 
     /// <summary>
     /// The longest stretch of capture time without a keyframe.
@@ -98,6 +99,13 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
         int rc;
         try
         {
+            if (NvencNative.BridgeVersion() == 0 && !oldBridgeReported)
+            {
+                oldBridgeReported = true;
+                UpdateService.LogDiagnostic("Video: clippy_nvenc.dll is older than Clippy.exe. Unpack the whole zip over this folder once.");
+                NotificationCenter.UpdateIncomplete();
+            }
+
             rc = NvencNative.Open((void*)device.NativePointer, width, height, fps, bitrateBps, hevc, &ctx);
         }
         catch (DllNotFoundException)

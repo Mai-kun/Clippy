@@ -21,9 +21,10 @@ internal static unsafe partial class NvencNative
 {
     private const string Library = "clippy_nvenc.dll";
 
+    // hevc is an int in the DLL. As nint it fills its whole stack slot, see Open.
     [LibraryImport(Library)]
     private static partial int Nvenc_Open(void* device, int width, int height, int fps, int bitrate,
-                                         int hevc, void** context);
+                                         nint hevc, void** context);
 
     [LibraryImport(Library)]
     private static partial int Nvenc_EncodeTexture(void* context, void* texture, long timestamp100ns,
@@ -42,6 +43,9 @@ internal static unsafe partial class NvencNative
     [LibraryImport(Library)]
     private static partial uint Nvenc_MaxVersion();
 
+    [LibraryImport(Library)]
+    private static partial int Nvenc_BridgeVersion();
+
     private static string LastError()
     {
         var p = Nvenc_LastError();
@@ -49,10 +53,39 @@ internal static unsafe partial class NvencNative
     }
     internal static uint MaxVersion() => Nvenc_MaxVersion();
 
+    /// <summary>
+    /// 0 for a DLL that cannot tell. A portable copy that was updated by v1.7.0 or older got a new
+    /// Clippy.exe and kept the DLL it was first unpacked with, which can be as old as v1.1.0.
+    /// </summary>
+    internal static int BridgeVersion()
+    {
+        try
+        {
+            return Nvenc_BridgeVersion();
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return 0;
+        }
+    }
+
     internal static string ErrorText => LastError();
 
     internal static int Open(void* device, int width, int height, int fps, int bitrate, bool hevc, void** context)
-        => Nvenc_Open(device, width, height, fps, bitrate, hevc ? 1 : 0, context);
+    {
+        // Up to v1.2.0 there was no hevc parameter: the DLL takes a 1 there for the address of the result
+        // and the process is gone. A 0 is a null pointer to it, which it refuses. So an old DLL is asked
+        // for H.264 first, and only one that knows the parameter gets any further.
+        if (hevc && BridgeVersion() == 0)
+        {
+            var refused = Nvenc_Open(device, 1280, 720, fps, bitrate, 0, context);
+            if (refused != 0)
+                return refused;
+            Nvenc_Close(*context);
+        }
+
+        return Nvenc_Open(device, width, height, fps, bitrate, hevc ? 1 : 0, context);
+    }
 
     internal static int Encode(void* context, void* texture, long timestamp100ns,
                                byte* output, int maxOutSize, int* isKeyframe, bool forceIdr)
@@ -95,7 +128,7 @@ internal static unsafe class NvencNativeSpike
     public static int Run()
     {
         var api = NvencNative.MaxVersion();
-        Console.WriteLine($"clippy_nvenc.dll, built against NVENC API {api & 0xFFFFFF}.{api >> 24}");
+        Console.WriteLine($"clippy_nvenc.dll, version {NvencNative.BridgeVersion()}, built against NVENC API {api & 0xFFFFFF}.{api >> 24}");
         Console.WriteLine($"target {Fps}fps, {Bitrate / 1_000_000} Mbit/s, {Frames} frames");
         Console.WriteLine();
 
@@ -107,7 +140,7 @@ internal static unsafe class NvencNativeSpike
 
         // HEVC is the default codec. At 4K a GPU with several encoder engines would share one picture
         // between them unless it is told not to.
-        var passed = true;
+        var passed = NvencNative.BridgeVersion() > 0;
         foreach (var (width, height, hevc) in new[] { (1280, 720, false), (1280, 720, true), (3840, 2160, true) })
             passed &= Encode(device, context, width, height, hevc);
         return passed ? 0 : 1;

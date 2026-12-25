@@ -45,13 +45,15 @@ typedef struct NvencContext
 
 // Nvenc_Close is called from Nvenc_Open's failure paths before it is defined, so the entry points are
 // declared up front. Their signatures are fixed: an updated Clippy.exe can meet an older copy of this
-// DLL. That is why ts is still here although the driver is never given a time.
+// DLL. That is why ts is still here although the driver is never given a time. Clippy.exe takes a DLL
+// without Nvenc_BridgeVersion for such an old copy; a new export it cannot do without raises the number.
 __declspec(dllexport) int  Nvenc_Open(void* device, int w, int h, int fps, int bitrate, int hevc, NvencContext** out);
 __declspec(dllexport) int  Nvenc_EncodeTexture(NvencContext* c, void* texture, int64_t ts, uint8_t* out, int maxOut, int* isKey, int forceIdr);
 __declspec(dllexport) void Nvenc_Close(NvencContext* c);
 __declspec(dllexport) int  Nvenc_GetSequenceParams(NvencContext* c, uint8_t* out, int maxOut, int* outLen);
 __declspec(dllexport) const char* Nvenc_LastError(void);
 __declspec(dllexport) unsigned Nvenc_MaxVersion(void);
+__declspec(dllexport) int  Nvenc_BridgeVersion(void);
 
 static char g_error[512];
 
@@ -84,6 +86,7 @@ static int SameGuid(const GUID* a, const GUID* b)
 }
 const char* Nvenc_LastError(void) { return g_error; }
 unsigned Nvenc_MaxVersion(void) { return NVENCAPI_VERSION; }
+int Nvenc_BridgeVersion(void) { return 1; }
 // ---------------------------------------------------------------------------
 // Sequence parameters
 // ---------------------------------------------------------------------------
