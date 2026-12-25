@@ -75,6 +75,10 @@
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
     <Compile Remove="Capture\ScreenCapture.cs" />
     <Compile Remove="Capture\AudioCapture.cs" />
+    <Compile Remove="Encoders\EncoderInterfaces.cs" />
+    <Compile Remove="Encoders\FfmpegAudioEncoder.cs" />
+    <Compile Remove="Encoders\FfmpegStartupGate.cs" />
+    <Compile Remove="Encoders\FfmpegVideoEncoder.cs" />
     <Compile Remove="Encoders\MfAudioEncoder.cs" />
     <Compile Remove="Encoders\NvencDirectVideoEncoder.cs" />
     <Compile Remove="Encoders\NvencNative.cs" />

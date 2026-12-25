@@ -227,33 +227,6 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
     public void WaitForDrain(TimeSpan timeout) => drain?.Join(timeout);
 
     /// <summary>
-    /// Self-test: at 48 kHz AAC-LC, frame k sits at k*1024/48000 seconds, and that must not depend
-    /// on how the input was split into WASAPI packets. A per-packet FIFO would fail this.
-    /// </summary>
-    public static bool SelfTest()
-    {
-        const int rate = 48000;
-        const double step = 1024.0 / 48000.0;
-        Console.WriteLine($"[selftest] step = {step:R} s/frame");
-        foreach (var packetSamples in new[] { 480, 512, 1024, 2048 })
-        {
-            var total = 0; var buffers = 0; var frames = 0; var times = new List<double>();
-            while (total < rate) { total += packetSamples; buffers++; while ((frames + 1) * 1024 <= total) { times.Add(frames * step); frames++; } }
-            var expectedFrames = total / 1024;
-            var sample = string.Join(", ", times.Take(5).Select(t => t.ToString("F6")));
-            Console.WriteLine($"[selftest] packet={packetSamples} buffers={buffers} totalSamples={total} expectedFrames={expectedFrames} actualFrames={frames} firstTimes=[{sample}]");
-            if (frames != expectedFrames) { Console.WriteLine($"[selftest] FAIL packet={packetSamples}: frames {frames} != expected {expectedFrames}"); return false; }
-            for (var k = 0; k < times.Count; k++)
-            {
-                if (Math.Abs(times[k] - (k * step)) > 1e-12) { Console.WriteLine($"[selftest] FAIL packet={packetSamples} k={k}: {times[k]:R} != {(k * step):R}"); return false; }
-                if (k > 0 && times[k] <= times[k - 1]) { Console.WriteLine($"[selftest] FAIL packet={packetSamples} k={k}: not increasing"); return false; }
-            }
-        }
-        Console.WriteLine("[selftest] OK");
-        return true;
-    }
-
-    /// <summary>
     /// Blocks until ffmpeg has opened its input. Safe here because an f32le input probes without
     /// data (the log shows "frames:0"), so ffmpeg reaches the ready marker on its own.
     /// </summary>

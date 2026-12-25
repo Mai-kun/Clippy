@@ -81,8 +81,8 @@ if (args.Contains("--test-ring"))
 if (args.Contains("--test-mp4"))
     return Clippy.Mp4WriterSelfTest.Run();
 
-if (args.FirstOrDefault() == "--test-audio-timeline")
-    return Clippy.FfmpegAudioEncoder.SelfTest() ? 0 : 1;
+if (args.Contains("--test-audio-timeline"))
+    return Clippy.AudioTimelineSelfTest.Run();
 
 if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
     return PrintUsage();
@@ -350,11 +350,6 @@ if (args.FirstOrDefault() == "--record")
         Updated: isUpdated));
 }
 
-if (args.FirstOrDefault() == "--test-audio-timeline")
-{
-    return Clippy.FfmpegAudioEncoder.SelfTest() ? 0 : 1;
-}
-
 if (args is ["--capture"])
 {
     return platform.RunCaptureOnly(null);
@@ -425,6 +420,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-parsers             H.264 / AAC parser self-test");
     Console.WriteLine("  --test-ring                ring buffer self-test");
     Console.WriteLine("  --test-mp4                 MP4 writer self-test");
+    Console.WriteLine("  --test-audio-timeline      audio time stamps: gaps, losses, clock drift");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");
