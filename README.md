@@ -175,7 +175,7 @@ Day to day you just click the shortcut. For automation and diagnostics:
 |---|---|
 | `--console`, `--debug` | launch with a console window for the live log |
 | `--help`, `-h`, `--usage` | print help |
-| `--record [seconds]` | record video to a file for a fixed duration |
+| `--record [seconds]` | record video to a file for a fixed duration, 30 minutes at most |
 | `--audio` | enable system audio for `--record` |
 | `--hotkeys` | enable hotkey handling for `--record` |
 | `--tray`, `--minimized` | show the tray icon during `--record`; a normal start always has it |

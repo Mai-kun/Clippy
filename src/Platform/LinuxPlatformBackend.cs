@@ -197,7 +197,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             Console.WriteLine("--encoder has no effect on Linux; set VideoEncoder in config.json.");
 
         Console.WriteLine($"Recording [{config.VideoEncoder}] into a hybrid ring: " +
-            $"{LinuxVideoPipeline.RamHeadSeconds:F0}s RAM head + disk spool to {DiskSpooler.ReplayHistorySeconds(config):F0}s total.");
+            $"{LinuxVideoPipeline.RamHeadSeconds:F0}s RAM head + disk spool to {DiskSpooler.ReplayHistorySeconds(config, options.Duration):F0}s total.");
         Console.WriteLine("Nothing is written until an export happens (--save-short saves " +
             $"{config.ShortClipSeconds:F0} s, --save-long saves {config.LongClipSeconds:F0} s).");
 
@@ -205,12 +205,13 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
         // Tier 2 first: the rings need their eviction sink at construction time, because the very
         // first trim can happen on the very first push. Identical wiring to ScreenCapture.
-        Func<double> diskHistory = () => DiskSpooler.ReplayHistorySeconds(config) - LinuxVideoPipeline.RamHeadSeconds;
+        Func<double> diskHistory = () => DiskSpooler.ReplayHistorySeconds(config, options.Duration) - LinuxVideoPipeline.RamHeadSeconds;
         videoSpool = new DiskSpooler("video", diskHistory);
         audioSpool = new DiskSpooler("audio", diskHistory);
         videoRing = new RingBuffer(LinuxVideoPipeline.RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
         audioRing = new RingBuffer(LinuxVideoPipeline.RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
         videoHistory = new LinuxVideoHistory(videoRing, videoSpool);
+        var exitCode = 0;
 
         try
         {
@@ -267,7 +268,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // explicit trigger.
             if (options.Duration is { } requested)
             {
-                ExportClip(requested.TotalSeconds);
+                if (ExportClip(requested.TotalSeconds) is null)
+                    exitCode = 1;
             }
             else
             {
@@ -282,7 +284,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
         if (restartExecutable is not null)
             RestartNow(restartExecutable);
-        return 0;
+        return exitCode;
     }
 
     private enum VideoStart

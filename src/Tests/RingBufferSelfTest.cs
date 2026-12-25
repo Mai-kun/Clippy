@@ -516,6 +516,8 @@ internal static class RingBufferSelfTest
         var config = new ClippyConfig { ShortClipSeconds = 30, LongClipSeconds = 180 };
         if (DiskSpooler.ReplayHistorySeconds(config) != 190)
             return $"the default history is {DiskSpooler.ReplayHistorySeconds(config)} s, expected 190";
+        if (DiskSpooler.ReplayHistorySeconds(config, TimeSpan.FromMinutes(10)) != 610)
+            return "a recording of ten minutes does not keep ten minutes";
 
         var dir = TestSpoolDirectory();
         try

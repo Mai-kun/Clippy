@@ -283,6 +283,12 @@ if (args.FirstOrDefault() == "--record")
     var videoSeconds = args.Length > 1 && double.TryParse(args[1], CultureInfo.InvariantCulture, out var parsed) && parsed > 0
         ? parsed
         : 60;
+    // The clip is cut when the recording is over, and it has to fit into memory for that.
+    if (videoSeconds > 30 * 60)
+    {
+        Console.Error.WriteLine("--record saves one clip at the end, and that can be 30 minutes long at most.");
+        return 1;
+    }
     var videoPath = PlatformClipPath.ClipPath(
         Path.Combine(Environment.CurrentDirectory, config.OutputFolder), DateTime.Now);
     // The config file is the default; an explicit --encoder= on the command line overrides it for
@@ -363,7 +369,7 @@ static int PrintUsage()
     Console.WriteLine("  --console, --debug        allocate a console for this run (the Windows build is windowed)");
     Console.WriteLine();
     Console.WriteLine("Modes:");
-    Console.WriteLine("  --record [seconds]         record to a file for a fixed time (default 60s)");
+    Console.WriteLine("  --record [seconds]         record to a file for a fixed time (default 60s, at most 1800s)");
     Console.WriteLine("  --capture [seconds]        capture without encoding, for diagnosing capture");
     Console.WriteLine();
     Console.WriteLine("Modifiers for --record:");

@@ -88,7 +88,8 @@ internal sealed partial class ScreenCapture : IDisposable
     /// Writes the last <paramref name="durationSeconds"/> still held in the rings to an MP4 file.
     /// Called from the phase 6 hotkey worker thread, so it must not assume it owns the rings.
     /// </summary>
-    public string? ExportClip(double durationSeconds)
+    /// <param name="endSeconds">Where on the capture clock the clip ends; now, unless given.</param>
+    public string? ExportClip(double durationSeconds, double? endSeconds = null)
     {
         lock (exportGate)
         {
@@ -105,7 +106,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         // Snapshot the clock first, then both slices. Slice copies, so the packets stay valid even
         // though the drain threads keep pushing while this runs.
-        var to = stopwatch.Elapsed.TotalSeconds;
+        var to = endSeconds ?? stopwatch.Elapsed.TotalSeconds;
         var from = to - durationSeconds;
 
         // STALENESS. If the pipeline died -- ffmpeg exited, NVENC reset, the frame pool stalled --
@@ -820,10 +821,11 @@ internal sealed partial class ScreenCapture : IDisposable
         };
         Console.CancelKeyPress += cancelHandler;
 
+        double History() => DiskSpooler.ReplayHistorySeconds(config, duration);
         if (videoPath is not null)
         {
             Console.WriteLine($"Recording [{videoEncoder}] into a hybrid ring: {RamHeadSeconds:F0}s RAM head + " +
-                              $"disk spool up to {DiskSpooler.ReplayHistorySeconds(config):F0}s total.");
+                              $"disk spool up to {History():F0}s total.");
             Console.WriteLine("Nothing is written until an export happens (F8 saves 30 s, F9 saves 3 min).");
         }
 
@@ -848,8 +850,8 @@ internal sealed partial class ScreenCapture : IDisposable
             // packet time, which already sits RamHeadSeconds behind the wall clock (the RAM head
             // holds everything newer). 145 s of disk + 45 s of RAM = the same 190 s total replay
             // depth the old all-RAM ring had, give or take one 45 s segment of granularity.
-            videoSpool = new DiskSpooler("video", () => DiskSpooler.ReplayHistorySeconds(config) - RamHeadSeconds);
-            audioSpool = new DiskSpooler("audio", () => DiskSpooler.ReplayHistorySeconds(config) - RamHeadSeconds);
+            videoSpool = new DiskSpooler("video", () => History() - RamHeadSeconds);
+            audioSpool = new DiskSpooler("audio", () => History() - RamHeadSeconds);
             videoRing = new RingBuffer(RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
             audioRing = new RingBuffer(RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
 
@@ -863,7 +865,7 @@ internal sealed partial class ScreenCapture : IDisposable
             encoder.StartDrain(videoRing);
 
             Console.WriteLine($"Encoding {videoWidth}x{videoHeight} into ring, " +
-                (withAudio ? "with audio" : "no audio") + $" (RAM {RamHeadSeconds:F0}s, disk to {DiskSpooler.ReplayHistorySeconds(config):F0}s), " +
+                (withAudio ? "with audio" : "no audio") + $" (RAM {RamHeadSeconds:F0}s, disk to {History():F0}s), " +
                 $"codec {(config.UseHevc ? "HEVC" : "H.264")}");
         }
 
@@ -899,6 +901,7 @@ internal sealed partial class ScreenCapture : IDisposable
             }
 
             stopped.Wait();
+            var stoppedAt = stopwatch.Elapsed.TotalSeconds; // frames keep coming while the encoders drain
             Console.WriteLine($"Capture stopped after {frameCount} frames.");
 
             // Phase 4: the file is produced by slicing the rings, not by the encoders. Let the drains
@@ -916,14 +919,13 @@ internal sealed partial class ScreenCapture : IDisposable
             // Everything else is a hotkey or an --export-at, both of which are deliberate.
             if (duration is { } requested)
             {
-                ExportClip(requested.TotalSeconds);
+                if (ExportClip(requested.TotalSeconds, stoppedAt) is null && videoPath is not null)
+                    exitCode = 1;
             }
             else
             {
                 Console.WriteLine("Exiting without saving a clip. Press your hotkey to save one.");
             }
-
-            exitCode = 0;
         }
         finally
         {

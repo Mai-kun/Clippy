@@ -76,10 +76,11 @@ internal sealed class DiskSpooler : IDisposable
     /// <summary>
     /// How far back an export can reach, RAM and disk together: the longest clip the settings ask
     /// for, plus a margin for the keyframe the clip has to start on. A fixed depth made the 5-minute
-    /// clip in the tray menu come out at a little over three.
+    /// clip in the tray menu come out at a little over three. A recording of fixed length is one clip too,
+    /// cut when it is over.
     /// </summary>
-    public static double ReplayHistorySeconds(ClippyConfig config) =>
-        Math.Max(190, Math.Max(config.ShortClipSeconds, config.LongClipSeconds) + 10);
+    public static double ReplayHistorySeconds(ClippyConfig config, TimeSpan? recording = null) =>
+        Math.Max(190, Math.Max(recording?.TotalSeconds ?? 0, Math.Max(config.ShortClipSeconds, config.LongClipSeconds)) + 10);
 
     public DiskSpooler(
         string streamName,
