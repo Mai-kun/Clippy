@@ -179,6 +179,9 @@ internal sealed partial class ScreenCapture : IDisposable
         clip.Writer.BuildToFile(path);
         Console.WriteLine($"Export: wrote {path} ({clip.Writer.SampleCount} samples)");
 
+        // Read before the collection below: a clip that is still used after it stays in memory whole.
+        var clipSeconds = clip.Seconds;
+
         // The clip bytes are on disk and nothing points at them any more, but the GC does not hand the
         // pages back to Windows on its own: the heap stays reserved and the task manager keeps showing
         // every earlier export still resident. Collecting and trimming here is what stops the working
@@ -200,7 +203,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // text is the same on Linux. A notification is never worth failing an export that already
         // wrote its bytes, and ClipSaved already never throws.
         // At the end of a --record run every encoder is closed, which says nothing about the sound.
-        NotificationCenter.ClipSaved(clip.Seconds, FileMegabytes(path),
+        NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path),
             soundIsDown: withAudio && !disposed && audioEncoder is not { Failed: false });
 
         // After the file exists, not before: a quota check that ran first could delete the clip this
