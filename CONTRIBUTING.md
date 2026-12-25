@@ -50,6 +50,26 @@ Run these from the publish (or build) output directory; every one must exit with
 - Match the existing code style and comment where the *why* is non-obvious.
 - Describe what you tested in the pull request (which self-tests, with what result).
 
+## What must stay compatible
+
+Installed copies update themselves with the updater they already have, so a release has to suit
+every version still in use. Nothing in the build checks these:
+
+- Never rename `Clippy-Setup.exe`, `Clippy-win-x64.zip`, `Clippy-linux-x64.tar.gz`, or the
+  `Clippy.exe` / `Clippy` at the top level of the archives. Tags stay `vN.N.N`.
+- `--updated` and `--restart-handoff` stay forever: old versions start the new one with them. A run
+  flag that is retired stays in `IsRunOption` as an ignored one, or an update of a copy started with
+  it prints the usage text instead of recording.
+- `--help` exits with 0 and leaves a running recorder alone: the Linux updater runs it to see whether
+  the new version starts at all.
+- Never change the parameters of a function `clippy_nvenc.dll` or `libclippy_linux.so` already
+  exports; add a new one. Portable copies updated by v1.7.0 or older keep their old DLL.
+- Never change the type or the meaning of a key in `config.json`, and never nest one. Versions up to
+  v1.8.1 drop every setting when a single value has an unexpected type.
+- Ship nothing whose path starts with `clips` or `logs`: updates skip those.
+- Keep `AppId` and the language name `russian` in `installer/clippy.iss`, or an update turns into a
+  second installation or loses the language of the first one.
+
 ## Reporting bugs
 
 Use the [bug report form](.github/ISSUE_TEMPLATE/bug_report.yml) and attach the files from
