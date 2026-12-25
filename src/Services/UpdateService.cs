@@ -209,20 +209,30 @@ internal static class UpdateService
     }
 
     /// <summary>
-    /// The one line of the release notes the completed card shows. Markdown scaffolding is
-    /// stripped, headers and bullets flattened, and the result capped -- the card is a report of
-    /// what changed, not the changelog itself.
+    /// The one line of the release notes the completed card shows: the first change GitHub lists under
+    /// "What's Changed", or the first line of text when there is no such list. The release workflow puts
+    /// the same installation instructions above that list every time, and they say nothing about what is
+    /// new. Markdown, the author and the link are stripped.
     /// </summary>
     internal static string ExtractChangeSummary(string body)
     {
-        foreach (var raw in body.Split('\n'))
+        var lines = body.Split('\n').Select(line => line.Trim()).ToArray();
+        var changes = Array.FindIndex(lines, line => line.StartsWith('#') && line.Contains("What's Changed"));
+        foreach (var raw in lines.Skip(changes + 1))
         {
-            var line = raw.Trim();
-            if (line.Length == 0 || line.StartsWith('#') || line.StartsWith('!') || line.StartsWith('<'))
+            if (raw.StartsWith('#') || raw.StartsWith('!') || raw.StartsWith('<') || raw.StartsWith("**Full Changelog"))
                 continue;
-            line = line.TrimStart('*', '-', '+', ' ').Trim();
+            var line = raw.TrimStart('*', '-', '+', ' ').Replace("**", "").Replace("`", "").Trim();
+            // "* fix(tray): the menu opens by @user in https://github.com/..."
+            var author = line.LastIndexOf(" by @", StringComparison.Ordinal);
+            if (author > 0)
+                line = line[..author];
+            var prefix = line.IndexOf(": ", StringComparison.Ordinal);
+            if (prefix > 0 && line[..prefix].All(c => char.IsAsciiLetterLower(c) || "()-/!".Contains(c)))
+                line = line[(prefix + 2)..];
             if (line.Length == 0)
                 continue;
+            line = char.ToUpperInvariant(line[0]) + line[1..];
             return line.Length <= 120 ? line : line[..117] + "...";
         }
         return "";
@@ -492,7 +502,6 @@ internal static class UpdateService
             if (!shipped.Any(f => Path.GetFileName(f).Equals("Clippy", StringComparison.Ordinal)))
                 throw new InvalidOperationException("no Clippy binary inside the downloaded archive");
             Log($"Applying {shipped.Count} file(s) from the archive into {installDir}.");
-            var carriedNativeBridge = shipped.Any(f => Path.GetFileName(f).Equals("libclippy_linux.so", StringComparison.Ordinal));
 
             var backups = new List<(string Destination, string Backup)>();
             try
@@ -547,10 +556,7 @@ internal static class UpdateService
 
             // The restart is about to replace this process: the one report of what changed travels
             // in a file, and the --updated startup turns it into the completed card.
-            WriteUpdateSummaryMarker(version, releaseNotes,
-                carriedNativeBridge
-                    ? "Updated Clippy + libclippy_linux.so (config & service kept)"
-                    : "Updated Clippy (config & service kept)");
+            WriteUpdateSummaryMarker(version, releaseNotes, "Your settings are kept.");
 
             NotificationCenter.UpdateInstalling(version, "Restarting into the new version...");
             var replayArguments = BuildRestartArguments();
@@ -615,7 +621,7 @@ internal static class UpdateService
             VerifyExecutableImage(setupPath);
             NotificationCenter.UpdateInstalling(version, "Running silent installer...");
             await HoldExportsAsync().ConfigureAwait(false);
-            WriteUpdateSummaryMarker(version, releaseNotes, "Updated via the silent installer (config & shortcuts kept)");
+            WriteUpdateSummaryMarker(version, releaseNotes, "Your settings and shortcuts are kept.");
 
             try
             {
@@ -677,7 +683,7 @@ internal static class UpdateService
                 throw new InvalidOperationException("no Clippy.exe inside the downloaded archive");
 
             await HoldExportsAsync().ConfigureAwait(false);
-            WriteUpdateSummaryMarker(version, releaseNotes, "Updated Clippy.exe + clippy_nvenc.dll (config & shortcuts kept)");
+            WriteUpdateSummaryMarker(version, releaseNotes, "Your settings and shortcuts are kept.");
 
             Log($"Launching detached apply script for: {extractDir}");
             StartPortableApply(extractDir, AppContext.BaseDirectory, zipPath);

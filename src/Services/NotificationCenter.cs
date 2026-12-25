@@ -31,12 +31,6 @@ internal static class NotificationCenter
     internal const byte AccentR = 34, AccentG = 197, AccentB = 94;          // #22C55E
     internal const byte TrackR = 61, TrackG = 61, TrackB = 61;              // #3D3D3D
 
-    /// <summary>The progress strip's design metrics: 6 px tall pill, its own 16 px zone.</summary>
-    internal const int BarZoneDesignPx = 16;
-    internal const int BarHeightDesignPx = 6;
-    internal const int BarGapDesignPx = 5;      // below the subtitle line
-    internal const int BarBottomInsetDesignPx = 5;
-
     // --- The announcements, in the words both platforms share ---
 
     /// <summary>
@@ -167,20 +161,20 @@ internal static class NotificationCenter
     });
 
     /// <summary>
-    /// The --updated announcement, from the one-shot marker the apply wrote before restarting: WHAT
-    /// changed in the system plus the release's own summary line. The marker is deleted on read, so
-    /// a later plain restart does not re-announce an old update; with no marker (an update from a
-    /// build older than the marker's introduction, or a wiped logs dir) the card still shows the
+    /// The --updated announcement, from the one-shot marker the apply wrote before restarting: the
+    /// release's own summary line, or, when it has none, what the apply did. The marker is deleted on
+    /// read, so a later plain restart does not re-announce an old update; with no marker (an update from
+    /// a build older than the marker's introduction, or a wiped logs dir) the card still shows the
     /// version, just with the generic text.
     /// </summary>
     public static void UpdateCompletedFromMarker(string fallbackVersion)
     {
         if (UpdateService.ReadUpdateSummaryMarker() is { } marker)
         {
-            var subtitle = marker.WhatChanged;
-            if (marker.ReleaseNotes.Length > 0)
-                subtitle = subtitle.Length > 0 ? $"{subtitle} — {marker.ReleaseNotes}" : marker.ReleaseNotes;
-            UpdateCompleted(marker.Version, subtitle);
+            // Builds up to 1.9.0 wrote the first line of the release notes as it was, which is a list of
+            // downloads in raw Markdown. A summary made by this build has no Markdown left in it.
+            var hasSummary = marker.ReleaseNotes.Length > 0 && !marker.ReleaseNotes.Contains("**");
+            UpdateCompleted(marker.Version, hasSummary ? marker.ReleaseNotes : marker.WhatChanged);
         }
         else
         {

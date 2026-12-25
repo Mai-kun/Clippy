@@ -72,6 +72,9 @@ if (args.Contains("--test-overlay-lifecycle"))
 #endif
 }
 
+if (args.Contains("--test-card"))
+    return Clippy.NotificationCardSelfTest.Run();
+
 if (args.Contains("--test-ring"))
     return Clippy.RingBufferSelfTest.Run();
 
@@ -283,6 +286,9 @@ if (args.Contains("--test-parsers"))
 {
     return Clippy.ParserSelfTest.Run();
 }
+
+if (args.Contains("--test-card"))
+    return Clippy.NotificationCardSelfTest.Run();
 
 if (args.Contains("--test-ring"))
 {

@@ -132,7 +132,7 @@ jobs:
 
           # The binary is WinExe (GUI subsystem), so PowerShell does not wait for it or set
           # $LASTEXITCODE unless piped. Pipelining to Out-Host forces synchronous execution and captures exit code.
-          foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline') {
+          foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card') {
             & $exe $t | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "$t failed with exit $LASTEXITCODE" }
             "ok  $t"
@@ -278,7 +278,7 @@ jobs:
           test -x publish-linux/Clippy || { echo "publish-linux/Clippy is missing"; exit 1; }
           # The same four selftests the Windows binary passes: they run against the published
           # native binary, so AOT trimming shows up here too.
-          for t in --test-parsers --test-ring --test-mp4 --test-audio-timeline; do
+          for t in --test-parsers --test-ring --test-mp4 --test-audio-timeline --test-card; do
             ./publish-linux/Clippy "$t"
             if [ $? -ne 0 ]; then echo "$t failed"; exit 1; fi
             echo "ok  $t"

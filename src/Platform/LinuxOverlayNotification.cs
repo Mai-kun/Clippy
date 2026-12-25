@@ -12,9 +12,9 @@ namespace Clippy;
 /// It is a raw X11 window for the same reason the Windows card is raw Win32
 /// (UI/OverlayNotification.cs, the DESIGN REFERENCE this file mirrors 1-to-1): dragging a UI
 /// toolkit into a NativeAOT recorder is not an option, and an ARGB window is a few dozen lines of
-/// interop. The card is the Windows card's geometry -- 320x65 design px, a plain rectangle with
-/// 12 px rounded corners on all four sides, a 1 px #3D3D3D hairline around a #1E1E1E body, a 16 px
-/// bold near-white title over a 14 px grey subtitle, no icon -- rendered in software into a
+/// interop. The card is the Windows card's geometry (CardLayout serves both), a plain rectangle with
+/// rounded corners on all four sides, a 1 px #3D3D3D hairline around a #1E1E1E body, a bold
+/// near-white title over a grey subtitle, no icon -- rendered in software into a
 /// premultiplied BGRA buffer, the text drawn through Xft (the same library Plasma itself links).
 /// The fade is the Windows trick: every pixel of the buffer is scaled by the current alpha each
 /// frame, so the rounded corners stay transparent while the whole card fades.
@@ -22,8 +22,7 @@ namespace Clippy;
 /// ShowOrUpdate is the in-place contract shared with the Windows card: a payload arriving while a
 /// card is already on screen swaps its content at the current alpha -- no fade restart, no
 /// flicker -- and a sticky payload (a download in flight) parks the card at full opacity until a
-/// non-sticky one replaces it. The progress bar rides in a zone below the text block: the card
-/// grows by that zone's height, and the fill (or the indeterminate sweep) moves per frame.
+/// non-sticky one replaces it. When and how opaque is CardFade's business, on both platforms.
 ///
 /// The window is created with override_redirect = True: the window manager (KWin, or Niri's
 /// XWayland handling) never decorates, tiles or focuses it. Its event mask is zero AND its X11
@@ -36,32 +35,6 @@ namespace Clippy;
 /// </summary>
 internal sealed partial class LinuxOverlayNotification : IDisposable
 {
-    // Design units, identical to the Windows card's (UI/OverlayNotification.cs) so the two cards
-    // are the same card: 320x68, 12 px radius on ALL four corners, 1 px hairline, 16 px margin,
-    // 16 px text insets on both sides, 14/12 px fonts with a 5 px line gap -- the sizes that leave
-    // 18 px of air above and below the text block instead of ink touching the border. Every use
-    // goes through Scaled.
-    private const int BaseWidth = 320;
-    private const int BaseHeight = 68;
-    private const int BaseCornerRadius = 12;
-    private const int BaseBorder = 1;
-    private const int BaseMargin = 16;
-
-    private const int BaseTextX = 16;
-    private const int BaseTextRightInset = 16;
-    private const int BaseLineGap = 5;
-
-    private const int TitleFontPx = 14;
-    private const int MessageFontPx = 12;
-
-    // The progress strip's design metrics, shared with the Windows card through NotificationCenter.
-    private const int BarZone = NotificationCenter.BarZoneDesignPx;
-    private const int BarHeight = NotificationCenter.BarHeightDesignPx;
-
-    // Animation timings, identical to the Windows overlay.
-    private const int FadeInMs = 120;
-    private const int HoldMs = 2600;
-    private const int FadeOutMs = 220;
     private const int StepMs = 15;
 
     // The Windows card's palette, byte for byte (COLORREF 0x00BBGGRR there, channels here).
@@ -69,8 +42,6 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
     private const byte BorderR = 61, BorderG = 61, BorderB = 61;   // #3D3D3D
     private const byte TitleR = 240, TitleG = 240, TitleB = 240;   // #F0F0F0
     private const byte MessageR = 170, MessageG = 170, MessageB = 170; // #AAAAAA
-
-    private enum Phase { Idle, FadeIn, Hold, StickyHold, FadeOut }
 
     private readonly ManualResetEventSlim ready = new(false);
     private Thread? thread;
@@ -98,16 +69,16 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
     private XftColor messageColor;
     private int screen;
 
-    // Pre-rendered card at full opacity (premultiplied BGRA); each frame scales it by the phase
+    // Pre-rendered card at full opacity (premultiplied BGRA); each frame scales it by the fade's
     // alpha, so the hold frames do not re-render the shape at all. An indeterminate sweep is
     // composited onto the scaled copy per frame -- the base never changes per tick.
     private byte[]? cardBase;
 
-    // The card's CURRENT pixel size: 320x65 design, grown per show when a status line is longer
-    // than the card or a payload carries a progress bar (see EnsureSize). The window, both
-    // XImages and the scratch pixmap are all sized to this and rebuilt on change.
-    private int cardWidth = BaseWidth;
-    private int cardHeight = BaseHeight;
+    // The size the window, both XImages and the scratch pixmap were made at; EnsureSize rebuilds them
+    // when the next card's layout asks for another one.
+    private int cardWidth;
+    private int cardHeight;
+    private CardLayout layout = CardLayout.Compute(new NotificationPayload(), 1f, _ => 0, _ => 0);
 
     // The bar's pixel geometry, recorded by the last render so the per-frame sweep knows where to
     // draw without re-measuring.
@@ -178,7 +149,7 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
                 return;
 
             // One cadence drives everything: payloads are consumed and rendered in place the
-            // moment they arrive, the phase machine advances the fades, and the indeterminate
+            // moment they arrive, the fade advances, and the indeterminate
             // sweep redraws its pill -- all at the same 15 ms tick the fade animation uses.
             while (!disposed)
             {
@@ -216,35 +187,19 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
     }
 
     /// <summary>
-    /// Consumes the newest payload. A visible card is re-rendered IN PLACE at its current alpha --
-    /// the same window, new content, no fade restart, no flicker -- and re-timed per the payload:
-    /// sticky parks in hold for as long as the operation runs, non-sticky restarts the hold that
-    /// leads to the fade-out. A hidden card starts a fresh fade-in.
+    /// Consumes the newest payload: the same window, new content, no flicker. How the opacity goes on
+    /// from here is the fade's business.
     /// </summary>
     private void ProcessPending()
     {
         if (!TryDequeueLatest(out var payload))
             return;
 
-        currentPayload = payload;
-        shownAtTicks = Environment.TickCount64;
         RenderCardBase(payload);
-
-        if (CurrentAlpha > 0)
-        {
-            phase = payload.Sticky ? Phase.StickyHold : Phase.Hold;
-            phaseStartTicks = Environment.TickCount64;
-            holdMs = payload.HoldMs;
-        }
-        else
-        {
-            // The window may have been UNMAPPED at the end of the last fade-out: nothing the
-            // DrawFrame below writes is visible until it is mapped again.
-            ShowWindowMapped();
-            phase = Phase.FadeIn;
-            phaseStartTicks = Environment.TickCount64;
-            holdMs = payload.HoldMs;
-        }
+        // The window is unmapped at the end of a fade-out: nothing DrawFrame writes is visible until it
+        // is mapped again.
+        ShowWindowMapped();
+        fade.Show(payload, Environment.TickCount64);
     }
 
     /// <summary>Mapping is state, not a per-frame concern: the fade-out unmaps once, the next
@@ -273,107 +228,19 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         mapped = false;
     }
 
-    /// <summary>The payload the card is currently showing; its stickiness is what the fade-in
-    /// completion consults. A volatile field: ProcessPending and Tick share the overlay thread,
-    /// but keeping the payload named beats re-deriving it from the phase.</summary>
-    private volatile NotificationPayload currentPayload = new() { Title = "", Subtitle = "" };
-    private long shownAtTicks;
-
-    /// <summary>The phase machine, one step per tick; mirrors the Windows card's StepAnimation.</summary>
-    private Phase phase = Phase.FadeIn;
-    private long phaseStartTicks;
-    private int holdMs = HoldMs;
-
-    /// <summary>Alpha of the card on screen, read and written only on the overlay thread.</summary>
-    private int CurrentAlpha;
-
-    /// <summary>
-    /// The safety nets of the lifecycle. A non-sticky card must be gone HoldMs + FadeIn + FadeOut
-    /// + 500 ms after it was shown, whatever the phase machine believes; a sticky one must not
-    /// hold the screen for more than 30 s without a payload refresh (a hung network step would
-    /// otherwise park Checking on the desktop forever). Neither fires in the normal flow -- they
-    /// exist because the normal flow is exactly what a bug bends.
-    /// </summary>
-    private const int StickyRefreshTimeoutMs = 30_000;
+    private readonly CardFade fade = new();
 
     private void Tick()
     {
-        if (phase == Phase.Idle)
-            return;
-
         var now = Environment.TickCount64;
-        var elapsed = now - phaseStartTicks;
-
-        // The watchdogs first: they inspect the WALL CLOCK since the card appeared, not the
-        // phase-local timer, so a wedged transition cannot outlive them.
-        if (!currentPayload.Sticky)
+        if (fade.IsOver(now))
         {
-            if (now - shownAtTicks > holdMs + FadeInMs + FadeOutMs + 500)
-            {
-                CurrentAlpha = 0;
-                HideWindowMapped();
-                phase = Phase.Idle;
-                return;
-            }
-        }
-        else if (phase == Phase.StickyHold && now - shownAtTicks > StickyRefreshTimeoutMs)
-        {
-            // A sticky operation that stopped updating: fade it out like a finished one, so a
-            // hung download does not hold the screen hostage for hours.
-            phase = Phase.FadeOut;
-            phaseStartTicks = now;
+            // Gone means GONE: alpha zero still leaves a mapped window on the screen.
+            HideWindowMapped();
+            return;
         }
 
-        switch (phase)
-        {
-            case Phase.FadeIn:
-                if (elapsed >= FadeInMs)
-                {
-                    CurrentAlpha = 255;
-                    // THE stuck-card bug, fixed: the fade-in must land in the phase the PAYLOAD
-                    // asks for. Unconditionally entering StickyHold here parked every non-sticky
-                    // card on the screen until the next payload arrived to re-time it.
-                    phase = currentPayload.Sticky ? Phase.StickyHold : Phase.Hold;
-                    phaseStartTicks = now;
-                    if (phase == Phase.Hold)
-                        shownAtTicks = now; // the hold's clock and the watchdog's share the anchor
-                }
-                else
-                    CurrentAlpha = (int)(elapsed * 255 / FadeInMs);
-                break;
-
-            case Phase.Hold:
-                CurrentAlpha = 255;
-                if (elapsed >= holdMs)
-                {
-                    phase = Phase.FadeOut;
-                    phaseStartTicks = now;
-                }
-                break;
-
-            case Phase.StickyHold:
-                // Full opacity, no close timer: the card lives until a non-sticky payload replaces
-                // it. The indeterminate sweep still animates, inside DrawFrame.
-                CurrentAlpha = 255;
-                break;
-
-            case Phase.FadeOut:
-                var remaining = FadeOutMs - elapsed;
-                if (remaining <= 0)
-                {
-                    // Gone means GONE: alpha zero still leaves a mapped window on the screen, so
-                    // the card is unmapped (with the flush that puts the unmap on the wire now)
-                    // and the machine idles until the next payload.
-                    CurrentAlpha = 0;
-                    HideWindowMapped();
-                    phase = Phase.Idle;
-                    return;
-                }
-                CurrentAlpha = (int)(remaining * 255 / FadeOutMs);
-                break;
-        }
-
-        DrawFrame(CurrentAlpha);
+        DrawFrame(fade.Alpha(now));
     }
 
     /// <summary>
@@ -483,8 +350,8 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         // by the display's DPI -- at 96 DPI the title rendered ~18 px and ate every padding the
         // layout reserved. pixelsize is the exact pixel height the Windows card's CreateFont
         // -height gives, already carrying the same scale factor.
-        titleFont = XftFontOpenName(display, screen, $"{SansFamily}:pixelsize={ScaledFont(TitleFontPx)}:bold");
-        messageFont = XftFontOpenName(display, screen, $"{SansFamily}:pixelsize={ScaledFont(MessageFontPx)}");
+        titleFont = XftFontOpenName(display, screen, $"{SansFamily}:pixelsize={ScaledFont(CardLayout.TitleFontPx)}:bold");
+        messageFont = XftFontOpenName(display, screen, $"{SansFamily}:pixelsize={ScaledFont(CardLayout.MessageFontPx)}");
         if (titleFont == 0 || messageFont == 0)
         {
             Console.WriteLine("Overlay: Xft could not open a font; overlay disabled.");
@@ -507,9 +374,10 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
 
         // Top-right of the monitor the cursor is on -- not of the union root, which on a
         // dual-head setup is always the rightmost screen.
-        var (originX, originY) = ComputeOrigin(Scaled(BaseWidth));
+        layout = CardLayout.Compute(new NotificationPayload(), scale, _ => 0, _ => 0);
+        var (originX, originY) = ComputeOrigin(layout.Width);
         window = XCreateWindow(display, root, originX, originY,
-            Scaled(BaseWidth), Scaled(BaseHeight), 0, 32, InputOutputClass, visual,
+            layout.Width, layout.Height, 0, 32, InputOutputClass, visual,
             valueMask, ref attributes);
         if (window == 0)
         {
@@ -545,9 +413,9 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
 
         // The frame buffer backs an XImage the server reads straight from our memory: XPutImage
         // copies it into the window, the image owns nothing we need to free by hand.
-        frameBuffer = Marshal.AllocHGlobal(Scaled(BaseWidth) * Scaled(BaseHeight) * 4);
+        frameBuffer = Marshal.AllocHGlobal(layout.Width * layout.Height * 4);
         image = XCreateImage(display, visual, 32, ZPixmap, 0, frameBuffer,
-            (uint)Scaled(BaseWidth), (uint)Scaled(BaseHeight), 32, 0);
+            (uint)layout.Width, (uint)layout.Height, 32, 0);
         if (image == 0)
         {
             Console.WriteLine("Overlay: XCreateImage failed; overlay disabled.");
@@ -556,18 +424,18 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         }
         // The card's tracked size is in PIXELS, matching the buffers just allocated -- EnsureSize
         // compares against these, so the design numbers would desynchronise it on a HiDPI screen.
-        cardWidth = Scaled(BaseWidth);
-        cardHeight = Scaled(BaseHeight);
+        cardWidth = layout.Width;
+        cardHeight = layout.Height;
 
         // The scratch pixmap is where text gets baked into the card ONCE per payload (Xft draws
         // via XRender, which only targets drawables, not our byte buffer). Drawing the text
         // directly onto the window every animation frame would need two X operations per frame --
         // the compositor catches the state between them and the card visibly re-paints, text
         // popping in and out. With the composite pre-baked, every frame is ONE XPutImage: atomic.
-        scratchBuffer = Marshal.AllocHGlobal(Scaled(BaseWidth) * Scaled(BaseHeight) * 4);
+        scratchBuffer = Marshal.AllocHGlobal(layout.Width * layout.Height * 4);
         scratchImage = XCreateImage(display, visual, 32, ZPixmap, 0, scratchBuffer,
-            (uint)Scaled(BaseWidth), (uint)Scaled(BaseHeight), 32, 0);
-        scratchPixmap = XCreatePixmap(display, window, (uint)Scaled(BaseWidth), (uint)Scaled(BaseHeight), 32);
+            (uint)layout.Width, (uint)layout.Height, 32, 0);
+        scratchPixmap = XCreatePixmap(display, window, (uint)layout.Width, (uint)layout.Height, 32);
 
         draw = XftDrawCreate(display, scratchPixmap, visual, colormap);
         // Colours must be allocated against the window's own visual and colormap (the 32-bit ARGB
@@ -630,25 +498,20 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
     /// </summary>
     private void RenderCardBase(NotificationPayload payload)
     {
-        // Layout first: it measures the lines and grows the card when a status message is wider
-        // than the 320 px design width or a bar payload adds its zone -- every width below then
-        // reads the new card size.
-        textLayout = ComputeTextLayout(payload);
+        // The layout first: every size below is the new card's.
+        layout = CardLayout.Compute(payload, scale, text => TextWidth(titleFont, text), text => TextWidth(messageFont, text));
+        EnsureSize(layout.Width, layout.Height);
         MoveToActiveMonitor();
-        var width = cardWidth;
-        var height = cardHeight;
-        var radius = Scaled(BaseCornerRadius);
-        var border = Scaled(BaseBorder);
+        var width = layout.Width;
+        var height = layout.Height;
+        var radius = layout.CornerRadius;
+        var border = layout.Border;
         var buffer = new byte[width * height * 4];
 
-        var hasBar = payload.Progress is not null || payload.Indeterminate;
+        var hasBar = layout.Bar is not null;
         sweepActive = payload.Indeterminate;
-        var trackX0 = Scaled(BaseTextX);
-        var trackX1 = width - Scaled(BaseTextX);
-        var barHeightPx = Scaled(BarHeight);
-        var zone = Scaled(BarZone);
-        var barY0 = height - zone + (zone - barHeightPx) / 2;
-        var barY1 = barY0 + barHeightPx;
+        var (trackX0, barY0, trackX1, barY1) = layout.Bar ?? default;
+        var barHeightPx = barY1 - barY0;
         this.trackX0 = trackX0;
         this.trackX1 = trackX1;
         this.barY0 = barY0;
@@ -721,11 +584,9 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         }
         XPutImage(display, scratchPixmap, graphicsContext, scratchImage, 0, 0, 0, 0,
             (uint)width, (uint)height);
-        if (textLayout is { } layout)
-        {
-            XftDrawStringUtf8(draw, ref titleColor, titleFont, layout.TitleX, layout.TitleBaseline, layout.Title, layout.Title.Length);
-            XftDrawStringUtf8(draw, ref messageColor, messageFont, layout.MessageX, layout.MessageBaseline, layout.Message, layout.Message.Length);
-        }
+        DrawLine(layout.Title, titleFont, ref titleColor);
+        foreach (var line in layout.Message)
+            DrawLine(line, messageFont, ref messageColor);
         XFlush(display);
 
         // Read the composite back. The returned image owns its own data buffer, which
@@ -766,61 +627,20 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         return SdRoundBox(px, py, (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 2, halfHeight, halfHeight);
     }
 
-    // --- Text: Xft layout and per-frame drawing ---
+    // --- Text ---
 
-    /// <summary>Everything needed to draw the two lines, measured once per card.</summary>
-    private (byte[] Title, byte[] Message, int TitleX, int TitleBaseline, int MessageX, int MessageBaseline)? textLayout;
-
-    private (byte[] Title, byte[] Message, int TitleX, int TitleBaseline, int MessageX, int MessageBaseline)
-        ComputeTextLayout(NotificationPayload payload)
+    /// <summary>How far the text moves the pen, which is what the next letter and the padding start from.</summary>
+    private int TextWidth(nint font, string text)
     {
-        var hasBar = payload.Progress is not null || payload.Indeterminate;
-        var height = Scaled(hasBar ? BaseHeight + BarZone : BaseHeight);
-        var textX = Scaled(BaseTextX);
-        var inset = Scaled(BaseTextRightInset);
+        var bytes = Encoding.UTF8.GetBytes(text);
+        XftTextExtentsUtf8(display, font, bytes, bytes.Length, out var extents);
+        return extents.xOff;
+    }
 
-        var titleBytes = Utf8(payload.Title);
-        var messageBytes = Utf8(payload.Subtitle);
-        XftTextExtentsUtf8(display, titleFont, titleBytes, titleBytes.Length, out var titleExtents);
-        XftTextExtentsUtf8(display, messageFont, messageBytes, messageBytes.Length, out var messageExtents);
-
-        // GROW, don't truncate: an update summary is longer than the 320 px design card, and
-        // clipping it would defeat the announcement. The card widens to the longest line plus the
-        // two insets; the screen width (margin on both sides) is the only hard ceiling, and past
-        // it the lines ellipsize as before.
-        var textWidth = Math.Max(titleExtents.width, messageExtents.width);
-        var screenRoom = XDisplayWidth(display, screen) - 2 * Scaled(BaseMargin) - textX - inset;
-        var wanted = Math.Clamp(textX + textWidth + inset,
-            Scaled(BaseWidth), Math.Max(Scaled(BaseWidth), textX + Math.Max(0, screenRoom) + inset));
-        EnsureSize(wanted, height);
-
-        var maxWidth = cardWidth - textX - inset;
-        while (titleExtents.width > maxWidth && titleBytes.Length > 1)
-        {
-            titleBytes = TruncateWithEllipsis(titleBytes);
-            XftTextExtentsUtf8(display, titleFont, titleBytes, titleBytes.Length, out titleExtents);
-        }
-        while (messageExtents.width > maxWidth && messageBytes.Length > 1)
-        {
-            messageBytes = TruncateWithEllipsis(messageBytes);
-            XftTextExtentsUtf8(display, messageFont, messageBytes, messageBytes.Length, out messageExtents);
-        }
-
-        // One centred block, left-aligned at the text inset -- the Windows card's exact rhythm:
-        // both lines start at TextX, the pair is centred vertically on the card (or, with a bar,
-        // on the space above the bar zone, so the growth happens BELOW the text). A single-line
-        // payload (empty subtitle) centres the title alone, with the same air above and below.
-        var gap = Scaled(BaseLineGap);
-        var singleLine = messageBytes.Length == 0;
-        var blockHeight = singleLine ? TitleFontPx : TitleFontPx + gap + MessageFontPx;
-        var zoneHeight = hasBar ? cardHeight - Scaled(BarZone) : cardHeight;
-        var top = Math.Max(0, (zoneHeight - blockHeight) / 2);
-        // XGlyphInfo.y is the ink's rise ABOVE the baseline, so the baseline that puts the ink top
-        // at `top` is top + y.
-        var titleBaseline = top + titleExtents.y;
-        var messageBaseline = top + TitleFontPx + gap + messageExtents.y;
-
-        return (titleBytes, messageBytes, textX, titleBaseline, textX, messageBaseline);
+    private void DrawLine(CardLine line, nint font, ref XftColor color)
+    {
+        var bytes = Encoding.UTF8.GetBytes(line.Text);
+        XftDrawStringUtf8(draw, ref color, font, layout.TextX, line.Baseline, bytes, bytes.Length);
     }
 
     /// <summary>
@@ -899,19 +719,6 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         }
     }
 
-    private static byte[] Utf8(string text) => Encoding.UTF8.GetBytes(text);
-
-    /// <summary>Cuts a UTF-8 buffer down and hangs an ellipsis on the last glyph that survives.</summary>
-    private static byte[] TruncateWithEllipsis(byte[] bytes)
-    {
-        // One code point at a time, from the end; UTF-8 continuation bytes are 10xxxxxx.
-        var cut = bytes.Length - 1;
-        while (cut > 0 && (bytes[cut] & 0xC0) == 0x80)
-            cut--;
-        var kept = bytes[..Math.Max(1, cut)];
-        return [.. kept, .. Utf8("\u2026")];
-    }
-
     private int Scaled(int design) => Math.Max(1, (int)MathF.Round(design * scale));
 
     /// <summary>Swallows X protocol errors (BadMatch on a raced XPutImage, etc.) with a log line.</summary>
@@ -987,7 +794,7 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
                 cursorY >= m.Y && cursorY < m.Y + m.Height) ?? chosen;
         }
 
-        return (chosen.X + chosen.Width - width - Scaled(BaseMargin), chosen.Y + Scaled(BaseMargin));
+        return (chosen.X + chosen.Width - width - Scaled(CardLayout.DesignMargin), chosen.Y + Scaled(CardLayout.DesignMargin));
     }
 
     // Kept in a field: the GC must never collect the delegate while Xlib holds its pointer.
