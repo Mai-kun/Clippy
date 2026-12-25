@@ -116,7 +116,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     private readonly byte[] carry = new byte[FrameBytes];
     private int carryLength;
     private byte[] conversionBuffer = new byte[65536];
-    private bool accepting = true;
+    private volatile bool broken;
 
     // Identical in method to FfmpegAudioEncoder: anchored to the shared-clock time of the first sample,
     // after which every frame's time comes from its ordinal. Never from when bytes came back out of an
@@ -164,6 +164,8 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     /// </summary>
     private int SourceBytesPerSample => sourceBytesPerSample;
 
+    public bool Failed => disposed || broken;
+
     /// <summary>The ring is where encoded frames go; nothing is encoded before this is set.</summary>
     public void StartDrain(RingBuffer target)
     {
@@ -172,12 +174,6 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             ring = target;
         }
     }
-
-    /// <summary>
-    /// In-process and already configured, so "ready" is true immediately. The ffmpeg path needed a
-    /// real wait because a process had to boot; waiting anyway would only add dead time to startup.
-    /// </summary>
-    public bool WaitForReady(TimeSpan timeout) => true;
 
     /// <summary>Queues one buffer. Never blocks: the WASAPI callback must not stall on a codec.</summary>
     public void Write(ReadOnlySpan<byte> samples, long qpcPosition)
@@ -234,8 +230,6 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         if (bufferPool.Count < 32 && buffer.Length <= MaxPooledBytes)
             bufferPool.Push(buffer);
     }
-
-    public void Write(byte[] samples, long qpcPosition) => Write(samples.AsSpan(), qpcPosition);
 
     /// <summary>
     /// Whether this encoder can be fed the format as it is. The rate has to be one the system encoder
@@ -363,7 +357,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         {
             try
             {
-                if (accepting && !EncodePacket(item.Pcm.AsSpan(0, item.Length), item.Seconds, item.AfterLoss))
+                if (!broken && !EncodePacket(item.Pcm.AsSpan(0, item.Length), item.Seconds, item.AfterLoss))
                     StopAccepting("it stopped accepting input");
             }
             catch (SharpGenException ex)
@@ -374,7 +368,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             Recycle(item.Pcm);
         }
 
-        if (!accepting)
+        if (broken)
             return;
 
         // Drain the encoder's own look-ahead so its last frames are not stranded inside it.
@@ -385,7 +379,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
     private void StopAccepting(string reason)
     {
-        accepting = false;
+        broken = true;
         UpdateService.LogDiagnostic($"Audio: the AAC encoder failed ({reason}); no sound is recorded until restart.");
     }
 
@@ -764,7 +758,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         }
     }
 
-    public void PrintSampleAccounting()
+    private void PrintSampleAccounting()
     {
         var expectedFrames = (double)fedSamples / SamplesPerFrame;
         Console.WriteLine($"[audioacct] buffers={buffersWritten} queued={queuedSamples} fed={fedSamples} " +
@@ -774,9 +768,6 @@ internal sealed class MfAudioEncoder : IAudioEncoder
                           $"(one AAC frame is {SamplesPerFrame} samples)");
     }
 
-    /// <summary>Blocks until the worker has finished encoding everything queued.</summary>
-    public void WaitForDrain(TimeSpan timeout) => worker?.Join(timeout);
-
     public void Dispose()
     {
         if (disposed)
@@ -785,7 +776,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
         queue.CompleteAdding();
         worker?.Join(TimeSpan.FromSeconds(10));
-
+        PrintSampleAccounting();
 
         // The worker has already drained the look-ahead; this is the documented shutdown handshake.
         // MFShutdown while an MFT is still live is undefined, so the order here is not negotiable.

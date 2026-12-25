@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 
 namespace Clippy;
 
@@ -12,125 +11,26 @@ namespace Clippy;
 /// other. Time stamps do not come from ffmpeg at all: <see cref="AudioTimeline"/> derives them from the
 /// capture clock the video uses.
 ///
-/// ponytail: WASAPI delivers 10 ms packets, so a bounded queue (default 512, ~5 s) absorbs bursts
-/// without unbounded growth. Overflow is counted, never silent.
+/// ponytail: WASAPI delivers 10 ms packets, so a bounded queue (~5 s) absorbs bursts without unbounded
+/// growth. Overflow is counted, never silent.
 /// </summary>
 internal sealed class FfmpegAudioEncoder : IAudioEncoder
 {
-    private readonly Process process;
-    private readonly Stream stdin;
-    private readonly Stopwatch stopwatch;
-    private readonly StreamWriter timingLog;
-    private readonly StreamWriter debugLog;
-    private readonly string debugLogPath;
-    private readonly FfmpegStartupGate gate;
+    private const int QueueLimit = 512;
+
+    // WASAPI reports qpcPosition in 100 ns units whatever the performance counter's own frequency is.
+    private const double QpcPositionsPerSecond = 10_000_000.0;
+
+    private const int MaxPooledBytes = 256 * 1024;
+
+    // Silence is written in pieces of this one buffer: zero is silence in every PCM format.
+    private static readonly byte[] Silence = new byte[32 * 1024];
+
+    private readonly FfmpegProcess ffmpeg;
     private readonly ConcurrentQueue<(byte[] Data, int Length, double Seconds, bool AfterLoss)> queue = new();
     private readonly ConcurrentStack<byte[]> bufferPool = new();
     private readonly AutoResetEvent signal = new(false);
-    private readonly int queueLimit;
-    private Thread? pump;
-    private volatile bool pumpRunning;
-    private int bufferCount;
-    private int droppedBuffers;
-    private bool disposed;
-
-    private FfmpegAudioEncoder(
-        Process process,
-        Stream stdin,
-        Stopwatch stopwatch,
-        StreamWriter timingLog,
-        StreamWriter debugLog,
-        string debugLogPath,
-        FfmpegStartupGate gate,
-        int queueLimit)
-    {
-        this.process = process;
-        this.stdin = stdin;
-        this.stopwatch = stopwatch;
-        this.timingLog = timingLog;
-        this.debugLog = debugLog;
-        this.debugLogPath = debugLogPath;
-        this.gate = gate;
-        this.queueLimit = queueLimit;
-    }
-
-    /// <param name="clipPath">Only names the logs; the encoded stream leaves through stdout.</param>
-    public static FfmpegAudioEncoder Start(string clipPath, AudioCapture format, Stopwatch stopwatch, double masterZeroSeconds, int queueLimit = 512, string? logDirectory = null)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = FfmpegLocator.Executable,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-        };
-        var arguments = new List<string>
-        {
-            "-hide_banner", "-loglevel", "debug", "-y",
-            // Demuxer option, so it precedes -i. The stamps it makes are not used: ADTS carries none.
-            "-use_wallclock_as_timestamps", "1",
-            "-thread_queue_size", "1024",
-        };
-        arguments.AddRange(format.FormatArguments);
-        arguments.AddRange(
-        [
-            "-i", "-",
-            "-vn",
-            "-c:a", "aac", "-b:a", "192k",
-            // Raw ADTS elementary stream, not an m4a container. Phase 4: no container timestamps at
-            // all, so there is nothing to disagree with the video stream about where time starts.
-            // Raw ADTS to STDOUT, like the video path: the ring buffer slices these frames in memory
-            "-f", "adts", "pipe:1",
-        ]);
-
-        foreach (var argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to start ffmpeg. Is it installed and on PATH?");
-
-        // Distinct names on purpose. Both encoders are handed the same clip path, so the video and
-        // audio logs used to be the same file: the second StreamWriter opened with append:false
-        // truncated what the first had just written, and the audio ffmpeg log was lost every run.
-        var debugLogPath = LogPaths.Resolve(logDirectory, clipPath, ".audio-ffmpeg-debug.log");
-        var debugLog = LogPaths.CreateCapped(debugLogPath);
-        var gate = new FfmpegStartupGate();
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data is null)
-                return;
-            gate.OnLine(e.Data);
-            lock (debugLog)
-                debugLog.WriteLine(e.Data);
-        };
-        process.BeginErrorReadLine();
-
-        var timingLog = LogPaths.CreateCapped(LogPaths.Resolve(logDirectory, clipPath, ".audio-timing.csv"));
-        var encoder = new FfmpegAudioEncoder(
-            process,
-            process.StandardInput.BaseStream,
-            stopwatch,
-            timingLog,
-            debugLog,
-            debugLogPath,
-            gate,
-            queueLimit);
-        encoder.sampleRate = format.SampleRate;
-        encoder.timeline = new AudioTimeline(format.SampleRate);
-        encoder.masterZeroSeconds = masterZeroSeconds;
-        encoder.bytesPerSampleFrame = format.BlockAlign;
-        timingLog.WriteLine("buffer,swCaptureMs,bytes,totalBytes,qpcPosition");
-        encoder.pumpRunning = true;
-        encoder.pump = new Thread(encoder.Drain) { IsBackground = true, Name = "clippy-audio-encoder" };
-        encoder.pump.Start();
-        return encoder;
-    }
-
-    private Thread? drain;
-    private RingBuffer? ring;
+    private readonly Thread pump;
 
     // The timeline is anchored to the shared-clock time of the FIRST audio sample. Every ADTS frame then
     // gets an exact time from its ordinal, because AAC-LC frames are always 1024 samples:
@@ -141,90 +41,57 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
     // audio offset. It also does NOT need a per-packet FIFO: at 48 kHz a 10 ms WASAPI packet is
     // 480 samples, so packets and AAC frames are not 1:1 (~2.13 packets per frame). One Dequeue per
     // frame would be wrong; the sample counter is exact regardless of packet sizes.
-    private AudioTimeline timeline = null!;
-    private int sampleRate;
-    private int frameOrdinal;
-    private bool anchorLogged;
-    private bool lostPacket;
+    private readonly AudioTimeline timeline;
 
-    // WASAPI reports qpcPosition in 100 ns units whatever the performance counter's own frequency is.
-    private const double QpcPositionsPerSecond = 10_000_000.0;
-
-    private const int MaxPooledBytes = 256 * 1024;
-
-    // Silence is written in pieces of this one buffer: zero is silence in every PCM format.
-    private static readonly byte[] Silence = new byte[32 * 1024];
-
-    /// <summary>The single hardware zero shared with the video track. Set once, at Start.</summary>
-    private double masterZeroSeconds;
-
-    // Sample accounting: queued in, written to ffmpeg's stdin, dropped before it was ready, and
-    // ADTS frames that came back out. queued - dropped should equal written, and written/1024
-    // should equal the frame count to within one AAC frame.
-    private long queuedSamples;
-    private long writtenSamples;
-    private long droppedSamples;
+    /// <summary>The single hardware zero shared with the video track.</summary>
+    private readonly double masterZeroSeconds;
 
     /// <summary>Bytes per PCM sample frame (channels * bytes/sample), taken from the real endpoint format.</summary>
-    private int bytesPerSampleFrame = 8;
+    private readonly int bytesPerSampleFrame;
 
-    /// <summary>Prints the sample/frame reconciliation. Called once the drains are joined.</summary>
-    public void PrintSampleAccounting()
+    private int frameOrdinal;
+    private bool lostPacket;
+    private int bufferCount;
+    private int droppedBuffers;
+    private volatile bool disposed;
+
+    /// <param name="clipPath">Only names the log; the encoded stream leaves through stdout.</param>
+    public FfmpegAudioEncoder(string clipPath, AudioCapture format, double masterZeroSeconds, string? logDirectory)
     {
-        var expectedFrames = (double)writtenSamples / 1024.0;
-        Console.WriteLine($"[audioacct] queued={queuedSamples} written={writtenSamples} dropped={droppedSamples} " +
-            $"queued-written={queuedSamples - writtenSamples} adtsFramesOut={frameOrdinal} " +
-            $"written/1024={expectedFrames:F2} diff={frameOrdinal - expectedFrames:F2} " +
-            $"(one AAC frame is {1024} samples)");
+        this.masterZeroSeconds = masterZeroSeconds;
+        timeline = new AudioTimeline(format.SampleRate);
+        bytesPerSampleFrame = format.BlockAlign;
+        ffmpeg = new FfmpegProcess("Audio",
+        [
+            "-hide_banner", "-loglevel", "info", "-nostats",
+            // Demuxer option, so it precedes -i. The stamps it makes are not used: ADTS carries none.
+            "-use_wallclock_as_timestamps", "1",
+            "-thread_queue_size", "1024",
+            .. format.FormatArguments,
+            "-i", "-",
+            "-vn",
+            "-c:a", "aac", "-b:a", "192k",
+            // Raw ADTS on stdout, not an m4a container: the history holds single frames, and there are
+            // no time stamps in it to disagree with the video about where time starts.
+            "-f", "adts", "pipe:1",
+        ], LogPaths.Resolve(logDirectory, clipPath, ".audio-ffmpeg-debug.log"));
+
+        pump = new Thread(Pump) { IsBackground = true, Name = "clippy-audio-encoder" };
+        pump.Start();
     }
 
+    public bool Failed => disposed || ffmpeg.HasExited;
+
     /// <summary>
-    /// Reads ffmpeg's stdout on a background thread, splits it into ADTS frames and pushes each into
-    /// the ring buffer stamped with the capture clock at the moment the bytes ARRIVED, mirroring the
-    /// video path. The elementary stream carries no timestamps, so this is where the audio timeline
-    /// is established.
+    /// Splits what ffmpeg writes into ADTS frames and pushes each into the ring. A frame's time comes from
+    /// its ordinal on the audio timeline, never from when its bytes happened to be read.
     /// </summary>
     public void StartDrain(RingBuffer target)
     {
-        ring = target;
-        var stdout = process.StandardOutput.BaseStream;
         var parser = new AdtsFrameParser();
-        var buffer = new byte[32 * 1024];
-        var clock = stopwatch;
-
-        drain = new Thread(() =>
-        {
-            try
-            {
-                int read;
-                while ((read = stdout.Read(buffer, 0, buffer.Length)) > 0)
-                {
-                    // The timestamp argument is ignored: the frame's real time comes from its ordinal
-                    // on the audio timeline, never from when the bytes happened to be read.
-                    parser.Append(buffer.AsSpan(0, read), 0, (frame, t) =>
-                    {
-                        ring!.Push(frame, timeline.FrameTime(frameOrdinal++), isKeyframe: true);
-                    });
-                }
-            }
-            catch (IOException)
-            {
-                // ffmpeg closed stdout on shutdown; packets already pushed stay in the ring.
-            }
-        })
-        { IsBackground = true, Name = "clippy-adts-drain" };
-        drain.Start();
-        Console.WriteLine($"[sync] audio drain thread start at {stopwatch.Elapsed.TotalSeconds:F3}s");
+        ffmpeg.StartReading(data => parser.Append(data, 0, (frame, _) =>
+            target.Push(frame, timeline.FrameTime(frameOrdinal++), isKeyframe: true)));
     }
-
-    /// <summary>Blocks until the stdout drain thread has finished, or the timeout expires.</summary>
-    public void WaitForDrain(TimeSpan timeout) => drain?.Join(timeout);
-
-    /// <summary>
-    /// Blocks until ffmpeg has opened its input. Safe here because an f32le input probes without
-    /// data (the log shows "frames:0"), so ffmpeg reaches the ready marker on its own.
-    /// </summary>
-    public bool WaitForReady(TimeSpan timeout) => gate.WaitForReady(timeout);
 
     /// <summary>Queues one buffer. Never blocks: a dedicated thread owns ffmpeg's stdin.</summary>
     public void Write(ReadOnlySpan<byte> samples, long qpcPosition)
@@ -232,52 +99,33 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         if (disposed)
             return;
 
+        // The loss travels with the next packet that does get through, so the timeline can put silence
+        // where the lost one was instead of moving everything after it.
+        if (queue.Count >= QueueLimit)
+        {
+            droppedBuffers++;
+            lostPacket = true;
+            return;
+        }
+
+        if (!bufferPool.TryPop(out var buf) || buf.Length < samples.Length)
+            buf = new byte[Math.Max(samples.Length, 16384)];
+        samples.CopyTo(buf);
+
         // Both tracks subtract the SAME hardware zero, taken once before WGC and WASAPI existed. Deriving
         // the zero here instead -- from Stopwatch.GetTimestamp() minus elapsed -- put "zero" hundreds of
         // milliseconds late, after the audio device had been created, and that entire delay landed in
         // every audio timestamp.
         var seconds = (qpcPosition / QpcPositionsPerSecond) - masterZeroSeconds;
-        if (!anchorLogged)
-        {
-            anchorLogged = true;
-            Console.WriteLine($"[sync] audio anchored at {seconds:F3}s from the first packet's " +
-                $"qpcPosition minus masterZero={masterZeroSeconds:F3}, {sampleRate} Hz");
-        }
-
-        // The loss travels with the next packet that does get through, so the timeline can put silence
-        // where the lost one was instead of moving everything after it.
-        if (queue.Count >= queueLimit)
-        {
-            droppedBuffers++;
-            Interlocked.Add(ref droppedSamples, samples.Length / bytesPerSampleFrame);
-            lostPacket = true;
-            return;
-        }
-
-        Interlocked.Add(ref queuedSamples, samples.Length / bytesPerSampleFrame);
-
-        if (!bufferPool.TryPop(out var buf) || buf.Length < samples.Length)
-            buf = new byte[Math.Max(samples.Length, 16384)];
-
-        samples.CopyTo(buf);
-        var now = stopwatch.Elapsed.TotalMilliseconds;
         queue.Enqueue((buf, samples.Length, seconds, lostPacket));
         lostPacket = false;
+        bufferCount++;
         signal.Set();
-
-        lock (timingLog)
-        {
-            timingLog.WriteLine(string.Create(
-                System.Globalization.CultureInfo.InvariantCulture,
-                $"{++bufferCount},{now:F3},{samples.Length},{0},{qpcPosition}"));
-        }
     }
 
-    public void Write(byte[] samples, long qpcPosition) => Write(samples.AsSpan(), qpcPosition);
-
-    private void Drain()
+    private void Pump()
     {
-        while (pumpRunning || !queue.IsEmpty)
+        while (!disposed || !queue.IsEmpty)
         {
             signal.WaitOne(200);
             while (queue.TryDequeue(out var item))
@@ -291,16 +139,16 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
                     for (var left = placement.SilenceFrames; left > 0;)
                     {
                         var frames = Math.Min(left, Silence.Length / bytesPerSampleFrame);
-                        WritePcm(Silence.AsSpan(0, frames * bytesPerSampleFrame));
+                        ffmpeg.Input.Write(Silence.AsSpan(0, frames * bytesPerSampleFrame));
                         left -= frames;
                     }
 
                     var skipped = placement.SkipFrames * bytesPerSampleFrame;
-                    WritePcm(item.Data.AsSpan(skipped, item.Length - skipped));
+                    ffmpeg.Input.Write(item.Data.AsSpan(skipped, item.Length - skipped));
                 }
-                catch (IOException)
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
                 {
-                    // ffmpeg closed stdin; stop rather than spin on a broken pipe.
+                    // ffmpeg is gone, or did not take the rest in time; stop rather than spin on a broken pipe.
                     return;
                 }
                 finally
@@ -313,65 +161,20 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         }
     }
 
-    private void WritePcm(ReadOnlySpan<byte> pcm)
-    {
-        stdin.Write(pcm);
-        Interlocked.Add(ref writtenSamples, pcm.Length / bytesPerSampleFrame);
-    }
-
     public void Dispose()
     {
         if (disposed)
             return;
-        disposed = true;
 
-        // Drain what is queued first: those buffers are real audio, and closing stdin early would
+        // What is queued goes in first: those buffers are real audio, and closing the input early would
         // silently cut the tail of the recording.
-        pumpRunning = false;
+        disposed = true;
         signal.Set();
-        pump?.Join(TimeSpan.FromSeconds(10));
-
-        try
-        {
-            stdin.Close();
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-        {
-            // ffmpeg already gone; the exit code below reports it.
-        }
-
-        if (!process.WaitForExit(30_000))
-        {
-            process.Kill(entireProcessTree: true);
-            throw new InvalidOperationException("Audio ffmpeg did not exit within 30s and was killed.");
-        }
-
-        // Same as in FfmpegVideoEncoder: the stderr reader thread writes debugLog and has to be done with it.
-        process.WaitForExit();
-        lock (debugLog)
-        {
-            timingLog.Dispose();
-            debugLog.Dispose();
-        }
-
-        if (process.ExitCode != 0)
-        {
-            var errors = LogPaths.ReadBack(debugLogPath)
-                .Where(line => line.Contains("Error", StringComparison.OrdinalIgnoreCase))
-                .Take(3);
-            throw new InvalidOperationException(
-                $"Audio ffmpeg exited with {process.ExitCode}: {string.Join(" | ", errors)}");
-        }
+        pump.Join(TimeSpan.FromSeconds(10));
+        ffmpeg.Dispose();
 
         Console.WriteLine(droppedBuffers > 0
             ? $"Audio: {bufferCount} buffers, {droppedBuffers} dropped (encoder could not keep up)."
             : $"Audio: {bufferCount} buffers encoded, none dropped.");
     }
 }
-
-
-
-
-
-
-

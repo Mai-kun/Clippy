@@ -1,5 +1,3 @@
-using System.ComponentModel;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Clippy;
@@ -13,35 +11,35 @@ namespace Clippy;
 /// </summary>
 internal sealed class FfmpegVideoEncoder : IVideoEncoder
 {
-    private readonly Process process;
-    private readonly Stream stdin;
-    private readonly Stopwatch stopwatch;
-    private readonly StreamWriter timingLog;
-    private readonly StreamWriter debugLog;
-    private readonly string debugLogPath;
-    private readonly FfmpegStartupGate gate;
-    private int frameCount;
-    private int startedWrites;
+    private readonly FfmpegProcess ffmpeg;
+    private readonly int width;
+    private readonly int height;
+    private readonly AnnexBParser parser = new();
+
+    // Real capture times, in the order the pictures were handed to ffmpeg. The elementary stream carries
+    // no timestamps at all, and the moment its bytes are read is far too coarse: one read covers several
+    // pictures. So the times wait here, and each picture on the way out takes the next one.
+    private readonly Queue<double> captureTimes = new();
+
+    // Reader thread only.
+    private byte[]? sps;
+    private byte[]? pps;
+    private double captureSeconds;
+
+    private volatile StreamFormat? format;
+    private RingBuffer? ring;
     private bool disposed;
 
+    /// <param name="clipPath">Only names the log; the encoded stream leaves through stdout.</param>
     private FfmpegVideoEncoder(
-        Process process,
-        Stream stdin,
-        Stopwatch stopwatch,
-        StreamWriter timingLog,
-        StreamWriter debugLog,
-        string debugLogPath,
-        FfmpegStartupGate gate)
+        string clipPath, int width, int height, int fps, string encoder, int bitrateMbps, string? logDirectory)
     {
-        this.process = process;
-        this.stdin = stdin;
-        this.stopwatch = stopwatch;
-        this.timingLog = timingLog;
-        this.debugLog = debugLog;
-        this.debugLogPath = debugLogPath;
-        // The SAME instance the stderr handler feeds, otherwise WaitForReady would wait on a gate
-        // that never receives anything.
-        this.gate = gate;
+        // What the crop in EncodingArguments leaves of the picture.
+        this.width = width & ~1;
+        this.height = height & ~1;
+        ffmpeg = new FfmpegProcess(
+            "Video", Arguments(width, height, fps, encoder, bitrateMbps),
+            LogPaths.Resolve(logDirectory, clipPath, ".video-ffmpeg-debug.log"));
     }
 
     /// <summary>
@@ -116,105 +114,25 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     private static bool IsSoftware(string encoder) =>
         encoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>A bare Win32Exception names neither ffmpeg nor what to do about it.</summary>
-    private static Process Launch(ProcessStartInfo startInfo)
-    {
-        try
-        {
-            return Process.Start(startInfo) ?? throw new InvalidOperationException("ffmpeg did not start.");
-        }
-        catch (Win32Exception ex)
-        {
-            throw new InvalidOperationException(
-                $"ffmpeg could not be started ({ex.Message}). Put ffmpeg.exe next to Clippy.exe or on PATH.", ex);
-        }
-    }
-
-    /// <param name="clipPath">Only names the logs; the encoded stream leaves through stdout.</param>
-    private static FfmpegVideoEncoder Start(
-        string clipPath,
-        int width,
-        int height,
-        int fps,
-        string encoder,
-        int bitrateMbps,
-        Stopwatch stopwatch,
-        string? logDirectory = null)
-    {
-        // Per-frame ground truth for PTS verification: swCaptureMs is the Stopwatch reading when the
-        // frame arrived, swWriteDoneMs is when the last byte hit ffmpeg's stdin, systemTimeMs is the
-        // WGC SystemRelativeTime (Windows' own capture clock), so pipeline delay is measurable.
-        var timingLog = LogPaths.CreateCapped(LogPaths.Resolve(logDirectory, clipPath, ".video-timing.csv"));
-        timingLog.WriteLine("frame,swCaptureMs,swWriteDoneMs,systemTimeMs,payloadBytes");
-
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = FfmpegLocator.Executable,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-            CreateNoWindow = true,
-        };
-
-        foreach (var argument in new[]
-        {
-            // debug level is the only level that prints per-packet timing ("*** dropping frame N at ts M"),
-            // which is how the frame loss of vfr was diagnosed. It is written to <clip>.video-ffmpeg-debug.log.
-            "-hide_banner", "-loglevel", "debug", "-y",
-            "-f", "rawvideo", "-pix_fmt", "bgra",
-            "-s", $"{width}x{height}",
-            // Confirmed over three 40-60 s runs: 0 dropped frames, PTS drift -0.71 us/frame, and a
-            // constant ~9 ms pipeline delay (GPU copy + 8 MB write) against the capture instant.
-            // That offset is constant, so it shifts the whole timeline without accumulating.
-            // They are demuxer options, so they must precede the -i they apply to.
-            // Per-frame wallclock PTS, unchanged from parts A-C: confirmed 0 dropped frames, no PTS
-            // drift (-0.71 us/frame) and a constant ~9 ms pipeline delay. Phase 4.2 briefly removed it
-            // to test whether absolute timestamps broke -force_key_frames; it did not, so it stays.
-            "-use_wallclock_as_timestamps", "1",
-            // The rate control plans its bits per picture from this. Raw video claims 25 when nobody
-            // says otherwise, and a recording at 60 then runs at twice the bitrate that was asked for.
-            "-framerate", $"{fps}",
-            "-thread_queue_size", "1024",
-            "-i", "-",
-        }
-        .Concat(EncodingArguments(encoder, bitrateMbps))
-        .Concat(new[]
-        {
-            // Raw Annex B elementary stream, not an MP4 container. Phase 4: an elementary stream has
-            // no container timestamps at all, which is exactly the problem mp4 caused in B/C (it
-            // rebased start_time to 0 while m4a kept epoch, destroying the A/V relationship).
-            // Raw Annex B to STDOUT, not to a file: the ring buffer slices these NAL units in memory.
-            // An elementary stream carries no timestamps at all, which is exactly why every packet
-            // gets its CaptureClockSeconds stamped here, on arrival, outside ffmpeg.
-            "-f", "h264", "pipe:1",
-        }))
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        var process = Launch(startInfo);
-
-        // ffmpeg's debug log is the evidence for where frames go; it goes to the log directory under
-        // the name this run was given, and Dispose reads it back to say why ffmpeg stopped.
-        // The handler must be attached before BeginErrorReadLine, and the async reader owns stderr
-        // from then on, so Dispose must not call ReadToEnd.
-        var debugLogPath = LogPaths.Resolve(logDirectory, clipPath, ".video-ffmpeg-debug.log");
-        var debugLog = LogPaths.CreateCapped(debugLogPath);
-        var gate = new FfmpegStartupGate();
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data is null)
-                return;
-            gate.OnLine(e.Data);
-            lock (debugLog)
-                debugLog.WriteLine(e.Data);
-        };
-        process.BeginErrorReadLine();
-
-        var stdin = process.StandardInput.BaseStream;
-        return new FfmpegVideoEncoder(process, stdin, stopwatch, timingLog, debugLog, debugLogPath, gate);
-    }
+    private static IEnumerable<string> Arguments(int width, int height, int fps, string encoder, int bitrateMbps) =>
+    [
+        // The stats would be a line twice a second for as long as the recorder runs.
+        "-hide_banner", "-loglevel", "info", "-nostats",
+        "-f", "rawvideo", "-pix_fmt", "bgra",
+        "-s", $"{width}x{height}",
+        // Demuxer options, so they precede the -i they apply to. The time a picture arrives is as good a
+        // clock as any for -force_key_frames; no time stamp of ffmpeg ever reaches a clip.
+        "-use_wallclock_as_timestamps", "1",
+        // The rate control plans its bits per picture from this. Raw video claims 25 when nobody
+        // says otherwise, and a recording at 60 then runs at twice the bitrate that was asked for.
+        "-framerate", $"{fps}",
+        "-thread_queue_size", "1024",
+        "-i", "-",
+        .. EncodingArguments(encoder, bitrateMbps),
+        // Raw Annex B on stdout, not a file or an MP4: the history holds single NAL units, and a
+        // container would bring time stamps of its own.
+        "-f", "h264", "pipe:1",
+    ];
 
     /// <summary>
     /// Starts ffmpeg, falling back to a software encoder if the requested one cannot be used here.
@@ -233,7 +151,6 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         int fps,
         string encoder,
         int bitrateMbps,
-        Stopwatch stopwatch,
         string? logDirectory = null)
     {
         const string software = "libx264";
@@ -256,30 +173,15 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             }
         }
 
-        return Start(clipPath, width, height, fps, encoder, bitrateMbps, stopwatch, logDirectory);
+        return new FfmpegVideoEncoder(clipPath, width, height, fps, encoder, bitrateMbps, logDirectory);
     }
 
+    public StreamFormat? Format => format;
+
     /// <summary>
-    /// True once ffmpeg has exited without being asked to: the encoder rejected the stream, the disk
-    /// filled up, the driver reset. The recorder polls this and stops, instead of writing into a dead
-    /// pipe frame after frame and only finding out during teardown.
+    /// ffmpeg ends without being asked to when the encoder rejects the stream or the driver resets.
     /// </summary>
-    public bool Failed
-    {
-        get
-        {
-            if (disposed)
-                return false;
-            try
-            {
-                return process.HasExited;
-            }
-            catch (InvalidOperationException)
-            {
-                return true;
-            }
-        }
-    }
+    public bool Failed => disposed || ffmpeg.HasExited;
 
     /// <summary>
     /// True if the NVIDIA driver is importable at all.
@@ -289,7 +191,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     /// before giving up. That ran on the frame thread and ate an entire 6-second recording. A failed
     /// LoadLibrary is the same answer in microseconds: no driver, no nvenc, no reason to start ffmpeg.
     /// </summary>
-    private static bool NvidiaDriverPresent()
+    public static bool NvidiaDriverPresent()
     {
         foreach (var library in new[] { "nvEncodeAPI64.dll", "nvcuda.dll" })
         {
@@ -312,28 +214,14 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     /// </summary>
     private static string? EncoderOpens(string encoder, int width, int height, int fps, int bitrateMbps)
     {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = FfmpegLocator.Executable,
-            UseShellExecute = false,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-            CreateNoWindow = true,
-        };
-
-        foreach (var argument in new[]
-        {
+        using var probe = FfmpegProcess.Launch(
+        [
             "-hide_banner", "-loglevel", "error", "-nostdin",
             "-f", "lavfi", "-i", $"color=black:s={width}x{height}:r={fps},format=bgra",
             "-frames:v", "1",
-        }
-        .Concat(EncodingArguments(encoder, bitrateMbps))
-        .Concat(["-f", "null", "-"]))
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        using var probe = Launch(startInfo);
+            .. EncodingArguments(encoder, bitrateMbps),
+            "-f", "null", "-",
+        ], redirectInput: false);
 
         // Reading starts before the wait: a probe that fills the pipe buffer would otherwise block
         // forever against a caller that is not reading yet.
@@ -359,166 +247,52 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         return reason.Length == 0 ? "no reason given" : reason.Split('\n')[0].Trim();
     }
 
-    private Thread? drain;
-    private byte[]? sps;
-    private byte[]? pps;
-    private RingBuffer? ring;
-
-    // Real capture times, taken in OnFrameArrived before any processing, in the order the frames were
-    // handed to ffmpeg. The elementary stream on stdout carries no timestamps at all, and timestamping
-    // at Read() time is far too coarse: one 64K read covers several frames, so they all collapse onto
-    // the same clock value and the muxer sees duplicate DTS. So the time is carried across here, in
-    // order, and each VCL NAL on the way out consumes the next one.
-    private readonly Queue<double> captureTimes = new();
-    private int captureTimeCount;
-    private int accessUnitCount;
-
     /// <summary>
-    /// Records the capture time of a frame that is about to be written to ffmpeg. Must be called
-    /// immediately before <see cref="Write"/> so the queue order matches the byte order.
-    /// </summary>
-    public void EnqueueCaptureTime(double captureClockSeconds)
-    {
-        lock (captureTimes)
-        {
-            var n = captureTimeCount++;
-            if (n < 10)
-            {
-                Console.WriteLine($"[vq] in  #{n} ts={captureClockSeconds:F4} depth={captureTimes.Count}");
-            }
-
-            captureTimes.Enqueue(captureClockSeconds);
-        }
-    }
-
-    /// <summary>Frames written in, versus access units seen out. Equal means no drops or reordering.</summary>
-    public (int Captured, int AccessUnits) TimingCounts => (captureTimeCount, accessUnitCount);
-
-    /// <summary>
-    /// Reads ffmpeg's stdout on a background thread, splits it into NAL units and pushes each into the
-    /// ring buffer stamped with the capture clock at the moment the bytes ARRIVED. The elementary stream
-    /// carries no timestamps at all, so this is the only place the timeline is established.
+    /// Splits what ffmpeg writes into NAL units and pushes each into the ring. This is the only place
+    /// where they get a time.
     /// </summary>
     public void StartDrain(RingBuffer target)
     {
         ring = target;
-        var stdout = process.StandardOutput.BaseStream;
-        var parser = new AnnexBParser();
-        var buffer = new byte[64 * 1024];
-        var clock = stopwatch;
-
-        drain = new Thread(() =>
-        {
-            try
-            {
-                int read;
-                while ((read = stdout.Read(buffer, 0, buffer.Length)) > 0)
-                {
-                    parser.Append(buffer.AsSpan(0, read), clock.Elapsed.TotalSeconds, Push);
-                }
-
-                parser.Flush(clock.Elapsed.TotalSeconds, Push);
-            }
-            catch (IOException)
-            {
-                // ffmpeg closed stdout on shutdown; packets already pushed stay in the ring.
-            }
-        })
-        { IsBackground = true, Name = "clippy-h264-drain" };
-        drain.Start();
-        Console.WriteLine($"[sync] video drain thread start at {clock.Elapsed.TotalSeconds:F3}s");
+        ffmpeg.StartReading(data => parser.Append(data, 0, Push));
     }
 
-    private void Push(ReadOnlySpan<byte> data, bool isIdr, double readClockSeconds)
+    private void Push(ReadOnlySpan<byte> unit, bool isIdr, double _)
     {
-        var type = data[0] & 0x1F;
-        if (type == 7)
-        {
-            if (sps is null)
-            {
-                sps = data.ToArray();
-                Console.WriteLine($"[params] first SPS seen at {readClockSeconds:R} ({data.Length} bytes)");
-            }
-        }
-        else if (type == 8)
-        {
-            if (pps is null)
-            {
-                pps = data.ToArray();
-                Console.WriteLine($"[params] first PPS seen at {readClockSeconds:R} ({data.Length} bytes)");
-            }
-        }
+        if (format is null)
+            ReadParameterSet(unit);
 
         // Only a picture consumes a capture time. Parameter sets and SEI travel with whatever picture
-        // follows them and must not shift the timeline.
-        var isVcl = AnnexBParser.IsPicture(data, hevc: false);
-        var captureSeconds = readClockSeconds;
-        if (isVcl)
+        // follows them, and share its time.
+        lock (captureTimes)
         {
-            lock (captureTimes)
-            {
-                if (captureTimes.Count > 0)
-                {
-                    captureSeconds = captureTimes.Dequeue();
-                }
-
-                var m = accessUnitCount++;
-                if (m < 10)
-                {
-                    // remaining AFTER this dequeue: how many timestamps were still waiting when the
-                    // encoder produced this access unit. A large value means the encoder is lagging
-                    // behind the capture; a small one means they are in step.
-                    Console.WriteLine($"[vq] out #{m} ts={captureSeconds:F4} remaining={captureTimes.Count}");
-                }
-            }
+            if (captureTimes.TryPeek(out var next))
+                captureSeconds = next;
+            if (AnnexBParser.IsPicture(unit, hevc: false))
+                captureTimes.TryDequeue(out var _);
         }
 
-        ring!.Push(data, captureSeconds, isIdr);
+        ring!.Push(unit, captureSeconds, isIdr);
     }
 
-    /// <summary>Parameter sets captured from the live stream, needed for the muxer avcC box.</summary>
-    public byte[]? Sps => sps;
-
-    public byte[]? Pps => pps;
-
-    /// <summary>Blocks until the stdout drain thread has finished, or the timeout expires.</summary>
-    public void WaitForDrain(TimeSpan timeout) => drain?.Join(timeout);
-
-
-
-    /// <summary>
-    /// Blocks until ffmpeg opened its input. MUST be called only after the first Write: a rawvideo
-    /// input is probed by actually reading a frame, so ffmpeg cannot reach the ready marker until
-    /// data arrives. Waiting before writing would deadlock against the write that unblocks it.
-    /// </summary>
-    public bool WaitForReady(TimeSpan timeout)
+    private void ReadParameterSet(ReadOnlySpan<byte> unit)
     {
-        var ready = gate.WaitForReady(timeout);
-        if (!ready)
-            Console.WriteLine("Video: ffmpeg did not report input-ready within the timeout; continuing anyway.");
-        return ready;
+        var type = unit[0] & 0x1F;
+        if (type == 7)
+            sps = unit.ToArray();
+        else if (type == 8)
+            pps = unit.ToArray();
+        if (sps is not null && pps is not null)
+            format = new StreamFormat(sps, pps, null, width, height);
     }
 
-    public void Write(byte[] bgraPixels, double systemTimeMs)
+    /// <summary>One BGRA picture, top-down, without padding between the rows.</summary>
+    public void Write(byte[] pixels, double captureClockSeconds)
     {
-        if (disposed)
-            throw new ObjectDisposedException(nameof(FfmpegVideoEncoder));
-
-        var index = ++startedWrites;
-        var captureMs = stopwatch.Elapsed.TotalMilliseconds;
-
-        // Log BEFORE the pipe write: the row is proof the write was attempted. A row with no
-        // matching DONE is a write that is still blocked inside stdin.Write.
-        timingLog!.WriteLine(string.Create(
-            System.Globalization.CultureInfo.InvariantCulture,
-            $"{index},{captureMs:F3},0,{systemTimeMs:F3},{bgraPixels.Length}"));
-
-        stdin.Write(bgraPixels);
-
-        frameCount++;
-        timingLog.WriteLine(string.Create(
-            System.Globalization.CultureInfo.InvariantCulture,
-            $"{index},{captureMs:F3},{stopwatch.Elapsed.TotalMilliseconds:F3},{systemTimeMs:F3},{bgraPixels.Length}"));
+        // Before the pixels, so that the time is there when the picture comes out.
+        lock (captureTimes)
+            captureTimes.Enqueue(captureClockSeconds);
+        ffmpeg.Input.Write(pixels);
     }
 
     public void Dispose()
@@ -527,44 +301,12 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             return;
         disposed = true;
 
-        // Closing stdin is ffmpeg's end-of-stream signal; it then hands over the last pictures and exits.
-        try
-        {
-            stdin.Close();
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-        {
-            // ffmpeg died first; the exit code below reports it.
-        }
+        ffmpeg.Dispose();
 
-        if (!process.WaitForExit(30_000))
-        {
-            process.Kill(entireProcessTree: true);
-            throw new InvalidOperationException("ffmpeg did not exit within 30s and was killed.");
-        }
-
-        // stderr is consumed by the async reader above; wait for it to drain so the log is complete.
-        process.WaitForExit();
-
-        // Release the file handles before reading: a live StreamWriter locks its file exclusively.
-        // The stderr reader thread writes debugLog under lock(debugLog); Dispose must take the same
-        // lock or it can dispose the writer mid-write.
-        lock (debugLog)
-        {
-            timingLog.Dispose();
-            debugLog.Dispose();
-        }
-
-        // The last lines are where ffmpeg says why it stopped; all of them are thousands.
-        if (process.ExitCode != 0)
-            throw new InvalidOperationException(
-                $"ffmpeg exited with {process.ExitCode}: {string.Join(Environment.NewLine, LogPaths.ReadBack(debugLogPath).TakeLast(20))}");
-
-        Console.WriteLine($"ffmpeg log: {debugLogPath}");
-        process.Dispose();
+        // The parser holds the last unit back until something follows it.
+        if (ring is not null)
+            parser.Flush(0, Push);
+        if (captureTimes.Count > 0)
+            Console.WriteLine($"Video: {captureTimes.Count} pictures went into ffmpeg and never came out.");
     }
 }
-
-
-
-

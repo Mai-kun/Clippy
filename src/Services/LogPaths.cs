@@ -98,19 +98,6 @@ internal static class LogPaths
         }
     }
 
-    /// <summary>A log read back to quote from it. Empty when it cannot be, which must not hide the error it belongs to.</summary>
-    public static string[] ReadBack(string path)
-    {
-        try
-        {
-            return File.ReadAllLines(path);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return [];
-        }
-    }
-
     /// <summary>
     /// The absolute log directory for a config: beside the exe, never the working directory.
     ///

@@ -478,8 +478,7 @@ internal static class ConfigSelfTest
         }
 
         if (OperatingSystem.IsWindows())
-            Expect(string.Join('|', LogPaths.ReadBack(path)), "kept", "lines in the log");
-        Expect(LogPaths.ReadBack(Path.Combine(folder, "no such file")).Length, 0, "lines of a missing log");
+            Expect(string.Join('|', File.ReadAllLines(path)), "kept", "lines in the log");
     });
 
     private static void LogTogether() => InFolder(folder =>
