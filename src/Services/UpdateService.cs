@@ -802,7 +802,7 @@ internal static class UpdateService
     /// that gave up may have replaced one of the exe and the DLL and not the other, and that pair does
     /// not work together, so both are put back first.
     /// </summary>
-    private const string ApplyScript = """
+    internal const string ApplyScript = """
         @echo off
         setlocal EnableExtensions DisableDelayedExpansion
         set "SYS=%SystemRoot%\System32"
@@ -848,14 +848,14 @@ internal static class UpdateService
         " & if exist \"%CLIPPY_EXE%\" start \"\" \"%CLIPPY_EXE%\" --restart-handoff))" +
         " & del /q \"%CLIPPY_PACKAGE%\"";
 
-    internal static Process StartPortableApply(string extractDir, string appDir, string zipPath)
+    internal static Process StartPortableApply(string extractDir, string appDir, string zipPath, string script = ApplyScript)
     {
         var backupDir = Path.TrimEndingDirectorySeparator(extractDir) + "_previous";
         // What an interrupted update left there must not be put back as if it were the current version.
         if (Directory.Exists(backupDir))
             Directory.Delete(backupDir, recursive: true);
 
-        File.WriteAllText(Path.Combine(extractDir, "apply_update.cmd"), ApplyScript.ReplaceLineEndings("\r\n"));
+        File.WriteAllText(Path.Combine(extractDir, "apply_update.cmd"), script.ReplaceLineEndings("\r\n"));
         return StartDetached("\"%CLIPPY_FROM%\\apply_update.cmd\"", appDir, zipPath,
             ("CLIPPY_FROM", extractDir),
             ("CLIPPY_BACKUP", backupDir));
@@ -901,46 +901,25 @@ internal static class UpdateService
     }
 
     /// <summary>
-    /// Self-check verifying update check, asset enumeration, zip extraction with overwrite,
-    /// and HTTP download connectivity.
+    /// Checks that this machine reaches the release server: the update check and one download. What is
+    /// done with the files is covered by --test-config, which needs no network.
     /// </summary>
     public static async Task<int> RunSelfTest()
     {
         var failures = 0;
         Log("Running update self-test...");
 
-        // 1. Check update check and asset resolution
         var info = await CheckForUpdateAsync();
-        Console.WriteLine($"[ OK ] CheckForUpdateAsync completed successfully (Available: {info.Available}, Tag: '{info.Tag}').");
-
-        // 2. Test directory cleanup and zip extraction logic
-        try
+        if (info.Problem is { } problem)
         {
-            var testTemp = Path.Combine(Path.GetTempPath(), $"clippy_test_{Guid.NewGuid():N}");
-            var testZip = Path.Combine(Path.GetTempPath(), $"clippy_test_{Guid.NewGuid():N}.zip");
-            Directory.CreateDirectory(testTemp);
-            File.WriteAllText(Path.Combine(testTemp, "dummy.txt"), "hello");
-            ZipFile.CreateFromDirectory(testTemp, testZip);
-
-            // Re-extracting to existing directory with cleanup
-            if (Directory.Exists(testTemp))
-                Directory.Delete(testTemp, true);
-            ZipFile.ExtractToDirectory(testZip, testTemp, overwriteFiles: true);
-
-            if (!File.Exists(Path.Combine(testTemp, "dummy.txt")))
-                throw new InvalidOperationException("Zip extraction failed to restore dummy.txt");
-
-            Directory.Delete(testTemp, true);
-            File.Delete(testZip);
-            Console.WriteLine("[ OK ] Zip extraction with cleanup and overwriteFiles succeeded.");
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] Zip extraction self-test: {ex.Message}");
+            Console.WriteLine($"[FAIL] Update check: {problem}");
             failures++;
         }
+        else
+        {
+            Console.WriteLine($"[ OK ] Update check answered (Available: {info.Available}, Tag: '{info.Tag}').");
+        }
 
-        // 3. Test HTTP download stream with configured timeout and User-Agent
         try
         {
             using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
@@ -957,38 +936,6 @@ internal static class UpdateService
         {
             Console.WriteLine($"[FAIL] Download test: {ex.Message}");
             failures++;
-        }
-
-        // 4. Test installer command line syntax with cmd.exe /c start.
-        // Windows-only: the installer this exercises is an Inno Setup exe driven by cmd, and a
-        // Linux box has no cmd.exe to launch -- skipping there is the honest result, not a pass.
-        if (OperatingSystem.IsWindows())
-        {
-            try
-            {
-                var dummyExe = "cmd.exe";
-                var dummyArgs = "/c exit 0";
-                var cmdLine = $"/c \"%SystemRoot%\\System32\\ping.exe -n 1 127.0.0.1 >nul & start \"\" \"{dummyExe}\" {dummyArgs}\"";
-                using var proc = Process.Start(new ProcessStartInfo("cmd.exe", cmdLine)
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                });
-                proc?.WaitForExit(5000);
-                if (proc is null || proc.ExitCode != 0)
-                    throw new InvalidOperationException($"cmd start test exited with code {proc?.ExitCode}");
-
-                Console.WriteLine("[ OK ] Installer cmd.exe /c start command syntax succeeded.");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[FAIL] Installer cmd syntax test: {ex.Message}");
-                failures++;
-            }
-        }
-        else
-        {
-            Console.WriteLine("[SKIP] Installer cmd syntax test is Windows-only.");
         }
 
         Console.WriteLine(failures == 0 ? "UPDATE SELFTEST: OK" : $"UPDATE SELFTEST: FAILED ({failures})");

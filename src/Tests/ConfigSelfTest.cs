@@ -26,6 +26,10 @@ internal static class ConfigSelfTest
         failures += Check("Update: only a newer release with the file for this copy is offered", ReleaseAnswers);
         failures += Check("Update: a file that differs from its checksum is refused", DownloadChecksum);
         failures += Check("Update: a stalled download fails, a slow one does not", DownloadStall);
+#if WINDOWS
+        failures += Check("Update: the portable script replaces the program and only the program", PortableApply);
+        failures += Check("Update: the portable script puts the old version back when a file is in use", PortableRollback);
+#endif
 #if LINUX
         failures += Check("Update: a new version that does not run here is noticed", NewVersionMustStart);
         failures += Check("Instance lock: neither kept by a child process nor inherited from the old updater", InstanceLock);
@@ -613,6 +617,87 @@ internal static class ConfigSelfTest
             File.Delete(target);
         }
     }
+
+#if WINDOWS
+    private static void PortableApply() => WithPortableCopy((app, run) =>
+    {
+        run();
+        Expect(File.ReadAllText(Path.Combine(app, "Clippy.exe")), "new program", "Clippy.exe");
+        Expect(File.ReadAllText(Path.Combine(app, "clippy_nvenc.dll")), "new library", "clippy_nvenc.dll");
+        Expect(File.ReadAllText(Path.Combine(app, "Assets", "sound.wav")), "new sound", "a file in a subfolder");
+        Expect(File.ReadAllText(Path.Combine(app, "started.txt")).Trim(), "--updated", "restarted with");
+        Expect(File.Exists(Path.Combine(app, "marker.txt")), true, "the summary for the restarted copy is there");
+    });
+
+    private static void PortableRollback() => WithPortableCopy((app, run) =>
+    {
+        var library = Path.Combine(app, "clippy_nvenc.dll");
+        // What a recorder that does not exit does to its own files: they can be read, not replaced.
+        using (File.Open(library, FileMode.Open, FileAccess.Read, FileShare.Read))
+            run();
+        Expect(File.ReadAllText(Path.Combine(app, "Clippy.exe")), "old", "Clippy.exe");
+        Expect(File.ReadAllText(library), "old", "clippy_nvenc.dll");
+        Expect(File.ReadAllText(Path.Combine(app, "started.txt")).Trim(), "--restart-handoff", "restarted with");
+        Expect(File.Exists(Path.Combine(app, "marker.txt")), false, "the summary of a failed update is left");
+        Expect(File.ReadAllText(Path.Combine(app, "update.log")).Contains("could not be replaced"), true, "the reason is logged");
+    });
+
+    /// <summary>
+    /// An old copy and an unpacked release in folders whose names have broken the script before. The
+    /// script that runs is the real one, except that it writes down what it would start, keeps its log
+    /// and marker in the test folder and gives up after two attempts instead of twenty.
+    /// </summary>
+    private static void WithPortableCopy(Action<string, Action> check) => InFolder(folder =>
+    {
+        var app = Path.Combine(folder, "Клиппи 100% & co!", "app");
+        var release = Path.Combine(folder, "Клиппи 100% & co!", "release");
+        var package = Path.Combine(folder, "release.zip");
+        void Add(string root, string name, string content)
+        {
+            var path = Path.Combine(root, name);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, content);
+        }
+
+        string[] own = ["config.json", "clips\\clip.mp4", "logs\\update.log"];
+        foreach (var name in own)
+        {
+            Add(app, name, "mine");
+            Add(release, name, "from the archive");
+        }
+        Add(app, "Clippy.exe", "old");
+        Add(app, "clippy_nvenc.dll", "old");
+        Add(app, "marker.txt", "summary");
+        Add(release, "Clippy.exe", "new program");
+        Add(release, "clippy_nvenc.dll", "new library");
+        Add(release, "Assets\\sound.wav", "new sound");
+        Add(folder, "release.zip", "archive");
+
+        var script = UpdateService.ApplyScript;
+        foreach (var (real, test) in new[]
+        {
+            ("start \"\" \"%CLIPPY_EXE%\"", ">>\"%CLIPPY_APP%\\started.txt\" echo"),
+            ("%CLIPPY_LOG%", "%CLIPPY_APP%\\update.log"),
+            ("%CLIPPY_MARKER%", "%CLIPPY_APP%\\marker.txt"),
+            ("lss 20 ", "lss 2 "),
+        })
+        {
+            Expect(script.Contains(real), true, $"the script still says {real}");
+            script = script.Replace(real, test);
+        }
+
+        check(app, () =>
+        {
+            using var process = UpdateService.StartPortableApply(release, app, package, script);
+            Expect(process.WaitForExit(60_000), true, "the script ends");
+        });
+
+        foreach (var name in own)
+            Expect(File.ReadAllText(Path.Combine(app, name)), "mine", name);
+        Expect(File.Exists(package), false, "the downloaded archive is left");
+        Expect(string.Join(' ', Directory.GetDirectories(Path.GetDirectoryName(app)!).Select(Path.GetFileName)), "app", "folders left");
+    });
+#endif
 
 #if LINUX
     private static void NewVersionMustStart() => InFolder(folder =>

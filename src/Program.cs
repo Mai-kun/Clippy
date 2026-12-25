@@ -423,7 +423,7 @@ static int PrintUsage()
     Console.WriteLine("Diagnostics:");
     Console.WriteLine("  --smoke                    end-to-end smoke test (Windows only)");
     Console.WriteLine("  --audio-probe              list audio devices and capture from one (Windows only)");
-    Console.WriteLine("  --test-update              update self-test (checks, zip extraction, download)");
+    Console.WriteLine("  --test-update              reach the release server: update check and download");
     Console.WriteLine("  --test-update-apply <url>  apply a local archive (file://) or URL through the real");
     Console.WriteLine("                             update path and restart into it; without a URL it only");
     Console.WriteLine("                             verifies the restarted process");
