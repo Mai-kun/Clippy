@@ -295,7 +295,8 @@ internal sealed class LinuxTrayIcon : IDisposable
                     case "IconName": w.Variant("s", x => x.String("")); break;
                     case "IconPixmap": w.Variant("a(iiay)", x => WritePixmap(x, 32)); break;
                     case "Menu": w.Variant("o", x => x.ObjectPath(MenuPath)); break;
-                    case "ItemIsMenu": w.Variant("b", x => x.Bool(true)); break;
+                    // True would have the panel open the menu on a left click and never call Activate.
+                    case "ItemIsMenu": w.Variant("b", x => x.Bool(false)); break;
                     case "ToolTip": w.Variant("(sa(iiay)ss)", x => WriteToolTip(x)); break;
                     default: w.Variant("s", e => e.String("")); break;
                 }
@@ -384,7 +385,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         // See the Get handler: an empty name keeps Plasma on the pixmap path.
         Prop("IconName", "s", x => x.String(""));
         Prop("IconPixmap", "a(iiay)", x => WritePixmap(x, 32));
-        Prop("ItemIsMenu", "b", x => x.Bool(true));
+        Prop("ItemIsMenu", "b", x => x.Bool(false));
         Prop("Menu", "o", x => x.ObjectPath(MenuPath));
         Prop("ToolTip", "(sa(iiay)ss)", x => WriteToolTip(x));
     }
