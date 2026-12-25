@@ -370,7 +370,7 @@ static int PrintUsage()
     Console.WriteLine("  --audio                    include system audio");
     Console.WriteLine("  --hotkeys                  enable the clip hotkeys (F8 / F9 by default)");
     Console.WriteLine("  --tray                     show the tray icon (also --minimized)");
-    Console.WriteLine("  --encoder=NAME             h264_nvenc | h264_qsv | h264_amf; falls back to libx264");
+    Console.WriteLine("  --encoder=NAME             h264_nvenc | h264_qsv | h264_amf; falls back to libx264 (Windows only)");
     Console.WriteLine("  --export-at=SECONDS        export a clip while still recording");
     Console.WriteLine("  --export-dur=SECONDS       its length in seconds");
     Console.WriteLine();

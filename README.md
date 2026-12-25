@@ -178,7 +178,7 @@ Day to day you just click the shortcut. For automation and diagnostics:
 | `--audio` | enable system audio for `--record` |
 | `--hotkeys` | enable hotkey handling for `--record` |
 | `--tray`, `--minimized` | show the tray icon during `--record`; a normal start always has it |
-| `--encoder=NAME` | override the video encoder for this run |
+| `--encoder=NAME` | override the video encoder for this run (Windows) |
 | `--export-at=S` `--export-dur=S` | automatically cut a clip during a test recording |
 | `--smoke` | checks devices, tray, config, updates and sound one by one, without recording (Windows) |
 | `--test-parsers`, `--test-ring`, `--test-mp4`, `--test-audio-timeline`, `--test-card` | built-in self-tests for containers, the buffer, audio time stamps and the notification card |
