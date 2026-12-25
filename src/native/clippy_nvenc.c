@@ -8,9 +8,9 @@
 // Exported surface is three flat functions plus a last-error string, so the C# side is a P/Invoke and
 // nothing more. The context is an opaque pointer; the C# side never sees any of these structures.
 //
-// Written against NVENCAPI_MAJOR_VERSION 8. In that generation the interface moved several things:
-// codecs and presets are GUIDs rather than enums, the encoder config carries the H.264 settings inline
-// in a union instead of through a pointer, and EncodePicture takes the picture parameters directly.
+// Written against API 12.2. Since version 8 codecs and presets are GUIDs rather than enums, the encoder
+// config carries the H.264 settings inline in a union instead of through a pointer, and EncodePicture
+// takes the picture parameters directly.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -22,6 +22,13 @@
 #include <string.h>
 
 #include "nvEncodeAPI.h"
+
+// A newer API version makes the driver refuse to open a session on every GPU whose last driver is
+// older than that version: anything above 13.0 locks out the GTX 900 and 10xx cards. A new header
+// has to keep 12.2, or raise the driver version in the system requirements on purpose.
+#if NVENCAPI_MAJOR_VERSION != 12 || NVENCAPI_MINOR_VERSION != 2
+#error "nvEncodeAPI.h must declare NVENC API 12.2, see the comment at NVENCAPI_MAJOR_VERSION"
+#endif
 
 typedef struct NvencContext
 {
@@ -181,6 +188,7 @@ int Nvenc_Open(void* pD3DDevice, int width, int height, int fps, int bitrateBps,
     sp.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
     sp.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
     sp.device = pD3DDevice;
+    sp.apiVersion = NVENCAPI_VERSION;
     st = c->api.nvEncOpenEncodeSessionEx(&sp, &c->encoder);
     if (st != NV_ENC_SUCCESS) { SetApiError(c, "nvEncOpenEncodeSessionEx", st); Nvenc_Close(c); return -5; }
 

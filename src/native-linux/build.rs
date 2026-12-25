@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=c_src/pipewire_audio.c");
     println!("cargo:rerun-if-changed=c_src/fdk_aac_encoder.h");
     println!("cargo:rerun-if-changed=c_src/fdk_aac_encoder.c");
+    println!("cargo:rerun-if-changed=../native/nvEncodeAPI.h");
 
     let mut build = cc::Build::new();
     build

@@ -7,6 +7,11 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+// Checked in both bridges, because each is built on its own. The reason is in src/native/clippy_nvenc.c.
+#if NVENCAPI_MAJOR_VERSION != 12 || NVENCAPI_MINOR_VERSION != 2
+#error "nvEncodeAPI.h must declare NVENC API 12.2, see the comment at NVENCAPI_MAJOR_VERSION"
+#endif
+
 typedef int CUresult;
 typedef int CUdevice;
 typedef void* CUcontext;
