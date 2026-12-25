@@ -99,7 +99,8 @@ internal sealed partial class ScreenCapture : IDisposable
         if (videoRing is null || audioRing is null || source?.Format is not { } format)
         {
             Console.WriteLine("Export: nothing to export yet (recorder not started or no picture encoded).");
-            NotificationCenter.ClipNotSaved(captureLost ? "The screen capture is restarting" : "Recording has not started yet");
+            NotificationCenter.ClipNotSaved(noEncoder ??
+                (captureLost ? "The screen capture is restarting" : "Recording has not started yet"));
             return null;
         }
 
@@ -119,9 +120,9 @@ internal sealed partial class ScreenCapture : IDisposable
                 Console.WriteLine($"Export: capture pipeline FROZEN -- the newest frame is " +
                     $"{staleFor:F1}s old (limit {MaxCaptureStalenessSeconds:F0}s). " +
                     "Refusing to export stale frames; the encoder or the capture source has stopped.");
-                NotificationCenter.ClipNotSaved(captureLost
+                NotificationCenter.ClipNotSaved(noEncoder ?? (captureLost
                     ? "The screen capture is restarting"
-                    : $"No new picture for {staleFor:F0} seconds");
+                    : $"No new picture for {staleFor:F0} seconds"));
                 return null;
             }
         }
@@ -1100,6 +1101,7 @@ internal sealed partial class ScreenCapture : IDisposable
             encoder?.Dispose();
             var replacement = StartVideoEncoder(
                 videoPath, newWidth, newHeight, videoEncoder ?? config.VideoEncoder, logsDirectory);
+            noEncoder = null;
 
             // A track has one size and one set of parameters for its whole life, so the history goes unless
             // the new pictures are of the same kind. That is certain only for the direct encoder: ffmpeg
@@ -1159,7 +1161,7 @@ internal sealed partial class ScreenCapture : IDisposable
                 if (!config.UseHevc && !codecSwapShown)
                 {
                     codecSwapShown = true;
-                    NotificationCenter.Info("Recording in HEVC", $"H.264 is not possible at {width}x{height}");
+                    Tell("Recording in HEVC", $"H.264 is not possible at {width}x{height}");
                 }
 
                 return other;
@@ -1189,14 +1191,12 @@ internal sealed partial class ScreenCapture : IDisposable
         catch (InvalidOperationException ex)
         {
             recovery.NoEncoder(stopwatch.Elapsed.TotalSeconds);
-            if (!noEncoderShown)
-            {
-                noEncoderShown = true;
-                NotificationCenter.Info("Not Recording",
-                    refusal.Length == 0 ? "The chosen encoder needs ffmpeg.exe next to Clippy.exe"
-                    : FfmpegVideoEncoder.NvidiaDriverPresent() ? refusal
-                    : "It takes an NVIDIA card, or ffmpeg.exe next to Clippy.exe");
-            }
+            var alreadyShown = noEncoder is not null;
+            noEncoder = refusal.Length == 0 ? "The chosen encoder needs a working ffmpeg.exe next to Clippy.exe"
+                : FfmpegVideoEncoder.NvidiaDriverPresent() ? refusal
+                : "It takes an NVIDIA card, or a working ffmpeg.exe next to Clippy.exe";
+            if (!alreadyShown)
+                Tell("Not Recording", noEncoder, notRecording: true);
 
             if (refusal.Length == 0)
                 throw;
@@ -1213,11 +1213,18 @@ internal sealed partial class ScreenCapture : IDisposable
             // A reason such as an outdated driver is one the player can do something about. The lack of an
             // NVIDIA card is not.
             if (FfmpegVideoEncoder.NvidiaDriverPresent())
-                NotificationCenter.Info("Recording Without NVENC", refusal);
+                Tell("Recording Without NVENC", refusal);
         }
 
         return fallback;
     }
+
+    /// <summary>
+    /// Shows a card from another thread. The caller can hold sync, which every picture waits for, and the
+    /// first card, or an Explorer that does not answer, takes seconds.
+    /// </summary>
+    private static void Tell(string title, string reason, bool notRecording = false) =>
+        Task.Run(() => NotificationCenter.RecorderNotice(title, reason, notRecording));
 
     /// <summary>
     /// Opens the direct NVENC session on the capture's own D3D11 device, or returns null.
@@ -1239,7 +1246,9 @@ internal sealed partial class ScreenCapture : IDisposable
 
     private bool codecSwapShown;
     private string reportedRefusal = "";
-    private bool noEncoderShown;
+
+    /// <summary>Why nothing here can encode, for the player. Null as soon as something does.</summary>
+    private volatile string? noEncoder;
 
     // What CopyTextureToCpu copies through and into.
     private ID3D11Texture2D? stagingTexture;

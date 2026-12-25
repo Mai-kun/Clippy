@@ -54,6 +54,18 @@ internal static class NotificationCenter
     }
 
     /// <summary>
+    /// The recorder does something else than the settings ask for, or nothing at all. In that case no key
+    /// will save a clip, and it is shown in Sound Only mode as well.
+    /// </summary>
+    public static void RecorderNotice(string title, string reason, bool notRecording) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = title,
+        Subtitle = reason,
+        ForceVisual = notRecording,
+    });
+
+    /// <summary>
     /// A hotkey that saved nothing. Shown even in Sound Only mode: there the missing sound is the only
     /// other clue, and the player finds out hours later that the moment is gone.
     /// </summary>
