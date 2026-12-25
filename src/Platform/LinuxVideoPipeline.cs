@@ -48,7 +48,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private IntPtr nativeStream = IntPtr.Zero;
     private LinuxNativeBridge.VideoPacketCallback? nativeVideoCallback;
     private AnnexBParser? nativeParser;
-    private double nativeLastStamp = -1;
+    private double lastStamp = -1;
     private int nativeSource;
 
     /// <summary>
@@ -409,7 +409,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     {
         try
         {
-            nativeLastStamp = -1;
+            lastStamp = -1;
             nativeSource = supervisor.NextSource();
             nativeParser = new AnnexBParser(IsHevc);
             nativeVideoCallback = OnNativeVideoPacket;
@@ -492,12 +492,21 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // flush the picture would wait for the next packet's start code and take that packet's
             // time -- on a still screen, a second late.
             var span = new ReadOnlySpan<byte>((void*)data, (int)len);
-            nativeParser?.Append(span, arrival, PushNativeNal);
-            nativeParser?.Flush(arrival, PushNativeNal);
+            nativeParser?.Append(span, arrival, PushNal);
+            nativeParser?.Flush(arrival, PushNal);
         }
     }
 
-    private void PushNativeNal(ReadOnlySpan<byte> nal, bool isIdr, double captureSeconds)
+    /// <summary>
+    /// Parameter sets are kept for the muxer (Sps/Pps/Vps) and NOT pushed: the muxer reads them from the
+    /// avcC/hvcC box, so spending ring slots on them would be pure overhead. Every other NAL -- pictures
+    /// and the SEIs that precede them -- is pushed and lets ExportClip's picture-NAL filter do its job.
+    ///
+    /// One read can carry several pictures with one arrival time, and a muxer fed two identical PTS
+    /// reports non-monotonic DTS. Each pushed packet therefore advances at least 1 ms past the previous
+    /// one -- far below the latency the arrival time already carries.
+    /// </summary>
+    private void PushNal(ReadOnlySpan<byte> nal, bool isIdr, double captureSeconds)
     {
         if (IsParameterSet(nal, IsHevc))
         {
@@ -505,8 +514,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             return;
         }
 
-        var time = Math.Max(captureSeconds, nativeLastStamp + 0.001);
-        nativeLastStamp = time;
+        var time = Math.Max(captureSeconds, lastStamp + 0.001);
+        lastStamp = time;
 
         history.Enter(format);
         history.Ring.Push(nal, time, isIdr);
@@ -875,11 +884,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     }
 
     /// <summary>
-    /// Reads ffmpeg's stdout on a background thread, splits it into NAL units and pushes each into
-    /// the ring stamped with the arrival clock. Parameter sets are kept for the muxer (Sps/Pps/Vps)
-    /// and NOT pushed: the muxer reads them from the avcC/hvcC box, so spending ring slots on them
-    /// would be pure overhead. Every other NAL -- pictures and the SEIs that precede them -- is
-    /// pushed and lets ExportClip's picture-NAL filter do its usual job.
+    /// Reads the stdout of ffmpeg or gst on a background thread, splits it into NAL units and pushes each
+    /// into the ring stamped with the arrival clock.
     /// </summary>
     private void StartDrain(Stream stdout, string encoderName)
     {
@@ -887,13 +893,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         var parser = new AnnexBParser(IsHevc);
         var buffer = new byte[8 * 1024]; // small reads: 8 KB is ~10 ms of stream at 6 Mbit/s
         var source = supervisor.NextSource();
+        lastStamp = -1;
         drainThread = new Thread(() =>
         {
-            // Arrival timestamps within one read chunk are identical, and a read can carry several
-            // pictures; a muxer fed two identical PTS reports non-monotonic DTS. Each pushed packet
-            // therefore advances at least 1 ms past the previous one -- far below the pipe latency
-            // the arrival time already carries, and enough to keep every PTS strictly increasing.
-            double lastStamp = -1;
             var endReason = "stdout closed";
             try
             {
@@ -902,20 +904,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 {
                     supervisor.DataArrived();
                     var arrival = stopwatch.Elapsed.TotalSeconds;
-                    parser.Append(buffer.AsSpan(0, read), arrival, (nal, isIdr, captureSeconds) =>
-                    {
-                        if (IsParameterSet(nal, IsHevc))
-                        {
-                            StoreParameterSet(nal);
-                            return;
-                        }
-
-                        var time = Math.Max(captureSeconds, lastStamp + 0.001);
-                        lastStamp = time;
-
-                        history.Enter(format);
-                        history.Ring.Push(nal, time, isIdr);
-                    });
+                    parser.Append(buffer.AsSpan(0, read), arrival, PushNal);
                 }
                 if (read == 0)
                     endReason = "stdout reached EOF";

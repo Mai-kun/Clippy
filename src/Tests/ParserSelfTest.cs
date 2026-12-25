@@ -15,6 +15,7 @@ internal static class ParserSelfTest
         failures += Check("H264: escaped start code inside payload", H264EscapedStartCode);
         failures += Check("H264: split across chunk boundary", H264ChunkBoundary);
         failures += Check("H264: split inside a 4-byte start code", H264SplitInsideStartCode);
+        failures += Check("H264: a picture has the time of its own arrival", PictureTimes);
         failures += Check("HEVC: NAL type from the 2-byte header, IRAP = keyframe", HevcNalTypes);
         failures += Check("HEVC: parameter sets are not pictures", HevcParameterSets);
         failures += Check("HEVC: split across chunk boundary", HevcChunkBoundary);
@@ -168,6 +169,16 @@ internal static class ParserSelfTest
             return $"payload lengths wrong: {packets[0].Data.Length}, {packets[1].Data.Length}";
 
         return null;
+    }
+
+    private static string? PictureTimes()
+    {
+        var times = new List<double>();
+        var parser = new AnnexBParser();
+        for (var second = 1; second <= 3; second++)
+            parser.Append([.. Sc4, .. Nal(5, 0xAB, 0xCD)], second, (_, _, _, t) => times.Add(t));
+        parser.Flush(9, (_, _, _, t) => times.Add(t));
+        return times is [1, 2, 3] ? null : $"pictures of the seconds 1, 2 and 3 came out at {string.Join(", ", times)}";
     }
 
     /// <summary>Builds a valid ADTS header for a frame of the given total length.</summary>
