@@ -1,8 +1,8 @@
 #ifndef FRAME_PACING_H
 #define FRAME_PACING_H
 
-// When a picture has to be a keyframe and when a still screen needs one more copy of its last
-// picture. Pure arithmetic on CLOCK_MONOTONIC seconds, with no PipeWire or NVENC in it.
+// Which pictures are taken, when one has to be a keyframe and when a still screen needs one more copy
+// of its last picture. Pure arithmetic on CLOCK_MONOTONIC seconds, with no PipeWire or NVENC in it.
 
 // The encoder's own keyframe period counts pictures, so on a screen that delivers a few of them per
 // second keyframes end up minutes apart, and a clip can only start on one. Above 30 fps that period
@@ -16,7 +16,18 @@
 typedef struct {
     double last_idr;     // 0 until the first keyframe
     double last_picture; // 0 until the first picture
+    double next_due;     // when the next picture of the compositor may be taken
 } FramePacing;
+
+// Lets through as many pictures as arrive, but on average no more than one per period. Measured from
+// the last admitted picture instead, a 144 Hz screen came out at 48 fps, because every wait was rounded
+// up to a whole number of its refreshes. A picture that comes late leaves the next one up to one period
+// of credit and never more, so a pause is not followed by a burst.
+static inline int frame_pacing_admit(FramePacing* p, double now, double period) {
+    if (now < p->next_due) return 0;
+    p->next_due = p->next_due + period > now ? p->next_due + period : now;
+    return 1;
+}
 
 static inline int frame_pacing_idr_due(const FramePacing* p, double now) {
     return now - p->last_idr >= MAX_IDR_INTERVAL_SEC;

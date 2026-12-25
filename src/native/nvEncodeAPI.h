@@ -115,8 +115,12 @@ typedef void* NV_ENC_OUTPUT_PTR;            /**< NVENCODE API output buffer*/
 typedef void* NV_ENC_REGISTERED_PTR;        /**< A Resource that has been registered with NVENCODE API*/
 typedef void* NV_ENC_CUSTREAM_PTR;          /**< Pointer to CUstream*/
 
-#define NVENCAPI_MAJOR_VERSION 13
-#define NVENCAPI_MINOR_VERSION 1
+/* Clippy: this is the 13.1 header, set to speak API 12.2. The driver refuses any client newer than
+ * itself, and 13.1 needs driver 610, while GTX 900 and 10xx cards end at the 580 branch. 12.2 works
+ * from 551.76 (Windows) and 550.54.14 (Linux) on. Every structure revision and layout Clippy uses is
+ * the same in 12.2, 13.0 and 13.1. Fields and enum values added after 12.2 must stay unused. */
+#define NVENCAPI_MAJOR_VERSION 12
+#define NVENCAPI_MINOR_VERSION 2
 
 #define NVENCAPI_VERSION (NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24))
 

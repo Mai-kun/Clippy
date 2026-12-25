@@ -7,6 +7,12 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+// Checked in both bridges, because each is built on its own. The reason is in src/native/clippy_nvenc.c.
+#if NVENCAPI_MAJOR_VERSION != 12 || NVENCAPI_MINOR_VERSION != 2
+#error "nvEncodeAPI.h must declare NVENC API 12.2, see the comment at NVENCAPI_MAJOR_VERSION"
+#endif
+#define MIN_DRIVER "550.54.14" // the first one that speaks 12.2
+
 typedef int CUresult;
 typedef int CUdevice;
 typedef void* CUcontext;
@@ -89,6 +95,7 @@ typedef struct {
     NV_ENC_REGISTERED_PTR reg_resource;
     NV_ENC_OUTPUT_PTR bitstream_buf;
     int has_picture; // d_input holds a complete picture
+    int status;      // what the driver answered to the last call made for a picture
 
     uint8_t seq_params[1024];
     uint32_t seq_params_size;
@@ -159,7 +166,12 @@ int nvenc_cuda_is_supported(int is_hevc) {
         sp.apiVersion = NVENCAPI_VERSION;
 
         void* enc = NULL;
-        if (api.nvEncOpenEncodeSessionEx(&sp, &enc) == NV_ENC_SUCCESS) {
+        NVENCSTATUS opened = api.nvEncOpenEncodeSessionEx(&sp, &enc);
+        if (opened == NV_ENC_ERR_INVALID_VERSION) {
+            fprintf(stderr, "[libclippy_linux] the NVIDIA driver is too old for native encoding, "
+                            "version " MIN_DRIVER " or newer is needed\n");
+        }
+        if (opened == NV_ENC_SUCCESS) {
             uint32_t count = 0;
             const GUID* guid = is_hevc ? &NV_ENC_CODEC_HEVC_GUID : &NV_ENC_CODEC_H264_GUID;
             if (api.nvEncGetEncodePresetCount(enc, *guid, &count) == NV_ENC_SUCCESS && count > 0) {
@@ -213,7 +225,8 @@ int nvenc_cuda_create(int width, int height, int fps, int bitrate_bps, int is_he
     s->cuStreamDestroy = (PFN_cuStreamDestroy)resolve_sym(s->libcuda, "cuStreamDestroy_v2", "cuStreamDestroy");
     s->cuStreamSynchronize = (PFN_cuStreamSynchronize)dlsym(s->libcuda, "cuStreamSynchronize");
 
-    if (!s->cuInit || !s->cuDeviceGet || !s->cuCtxCreate || !s->cuMemAllocPitch || !s->cuMemcpy2DAsync) {
+    if (!s->cuInit || !s->cuDeviceGet || !s->cuCtxCreate || !s->cuCtxPushCurrent || !s->cuCtxPopCurrent ||
+        !s->cuMemAllocPitch || !s->cuMemcpy2DAsync) {
         nvenc_cuda_destroy(s);
         return -5;
     }
@@ -278,6 +291,9 @@ int nvenc_cuda_create(int width, int height, int fps, int bitrate_bps, int is_he
     initParams.frameRateNum = s->fps;
     initParams.frameRateDen = 1;
     initParams.enablePTD = 1;
+    // Left on automatic, a GPU with several engines shares each 4K HEVC picture between them, a slice
+    // for each, and the export would write every slice as a picture. H.264 has no such mode.
+    if (is_hevc) initParams.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
 
     NV_ENC_PRESET_CONFIG presetCfg;
     memset(&presetCfg, 0, sizeof(presetCfg));
@@ -315,6 +331,19 @@ int nvenc_cuda_create(int width, int height, int fps, int bitrate_bps, int is_he
         config.encodeCodecConfig.h264Config.idrPeriod = s->fps;
         config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
     }
+
+    // Tells the player which colours these are, so that it does not have to guess. NVENC converts the
+    // RGB picture itself. Unlabelled, an RTX 5080 made it BT.601 at 640x384 and BT.709 from 1024x576
+    // up; naming the matrix here made it BT.709 at every size.
+    NV_ENC_CONFIG_H264_VUI_PARAMETERS* vui = is_hevc ? &config.encodeCodecConfig.hevcConfig.hevcVUIParameters
+                                                     : &config.encodeCodecConfig.h264Config.h264VUIParameters;
+    vui->videoSignalTypePresentFlag = 1;
+    vui->videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+    vui->videoFullRangeFlag = 0;
+    vui->colourDescriptionPresentFlag = 1;
+    vui->colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    vui->transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+    vui->colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
 
     initParams.encodeConfig = &config;
 
@@ -367,6 +396,10 @@ int nvenc_cuda_create(int width, int height, int fps, int bitrate_bps, int is_he
         s->seq_params_size = out_payload_size;
     }
 
+    // Creating the context made it current on this thread, which has no further use for it.
+    CUcontext popped;
+    s->cuCtxPopCurrent(&popped);
+
     *out_ctx = s;
     return 0;
 }
@@ -379,12 +412,8 @@ int nvenc_cuda_get_sequence_params(void* ctx, const uint8_t** out_params, uint32
     return 0;
 }
 
-int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int force_keyframe,
-                      const uint8_t** out_bitstream, uint32_t* out_size, int* out_is_keyframe) {
-    if (!ctx || !out_bitstream || !out_size || !out_is_keyframe) return -1;
-    NvencCudaState* s = (NvencCudaState*)ctx;
-    if (!frame_data && !s->has_picture) return -1;
-
+static int encode_with_context(NvencCudaState* s, const uint8_t* frame_data, uint32_t stride, int force_keyframe,
+                               const uint8_t** out_bitstream, uint32_t* out_size, int* out_is_keyframe) {
     // 1. Copy host pixels to pitched CUDA VRAM asynchronously
     if (frame_data) {
         CUDA_MEMCPY2D cpy;
@@ -399,8 +428,8 @@ int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int
         cpy.Height = s->height;
 
         s->has_picture = 0;
-        if (s->cuMemcpy2DAsync(&cpy, s->cu_stream) != 0) return -2;
-        if (s->cuStreamSynchronize(s->cu_stream) != 0) return -3;
+        if ((s->status = s->cuMemcpy2DAsync(&cpy, s->cu_stream)) != 0) return -2;
+        if ((s->status = s->cuStreamSynchronize(s->cu_stream)) != 0) return -3;
         s->has_picture = 1;
     }
 
@@ -410,7 +439,7 @@ int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int
     map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
     map.registeredResource = s->reg_resource;
 
-    if (s->nvenc.nvEncMapInputResource(s->encoder, &map) != NV_ENC_SUCCESS) return -4;
+    if ((s->status = s->nvenc.nvEncMapInputResource(s->encoder, &map)) != NV_ENC_SUCCESS) return -4;
 
     // 3. Submit encode picture
     NV_ENC_PIC_PARAMS pic;
@@ -428,10 +457,10 @@ int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int
         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
     }
 
-    NVENCSTATUS encStatus = s->nvenc.nvEncEncodePicture(s->encoder, &pic);
-    s->nvenc.nvEncUnmapInputResource(s->encoder, map.mappedResource);
-
-    if (encStatus != NV_ENC_SUCCESS) return -5;
+    if ((s->status = s->nvenc.nvEncEncodePicture(s->encoder, &pic)) != NV_ENC_SUCCESS) {
+        s->nvenc.nvEncUnmapInputResource(s->encoder, map.mappedResource);
+        return -5;
+    }
 
     // 4. Lock bitstream buffer and extract data
     NV_ENC_LOCK_BITSTREAM lock;
@@ -440,7 +469,10 @@ int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int
     lock.outputBitstream = s->bitstream_buf;
     lock.doNotWait = 0;
 
-    if (s->nvenc.nvEncLockBitstream(s->encoder, &lock) != NV_ENC_SUCCESS) return -6;
+    // The lock waits for the encoder, which reads the input until then, so the input stays mapped.
+    s->status = s->nvenc.nvEncLockBitstream(s->encoder, &lock);
+    s->nvenc.nvEncUnmapInputResource(s->encoder, map.mappedResource);
+    if (s->status != NV_ENC_SUCCESS) return -6;
 
     *out_bitstream = (const uint8_t*)lock.bitstreamBufferPtr;
     *out_size = lock.bitstreamSizeInBytes;
@@ -449,12 +481,31 @@ int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int
     return 0;
 }
 
+int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int force_keyframe,
+                      const uint8_t** out_bitstream, uint32_t* out_size, int* out_is_keyframe) {
+    if (!ctx || !out_bitstream || !out_size || !out_is_keyframe) return -1;
+    NvencCudaState* s = (NvencCudaState*)ctx;
+    if (!frame_data && !s->has_picture) return -1;
+
+    // CUDA calls work on the context of the calling thread, and pictures arrive on PipeWire's loop
+    // thread, not on the one that created the session.
+    if ((s->status = s->cuCtxPushCurrent(s->cu_ctx)) != 0) return -7;
+    int res = encode_with_context(s, frame_data, stride, force_keyframe, out_bitstream, out_size, out_is_keyframe);
+    CUcontext popped;
+    s->cuCtxPopCurrent(&popped);
+    return res;
+}
+
 void nvenc_cuda_unlock_bitstream(void* ctx) {
     if (!ctx) return;
     NvencCudaState* s = (NvencCudaState*)ctx;
     if (s->encoder && s->bitstream_buf) {
         s->nvenc.nvEncUnlockBitstream(s->encoder, s->bitstream_buf);
     }
+}
+
+int nvenc_cuda_last_status(void* ctx) {
+    return ctx ? ((NvencCudaState*)ctx)->status : 0;
 }
 
 void nvenc_cuda_destroy(void* ctx) {

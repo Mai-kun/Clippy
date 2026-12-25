@@ -20,6 +20,11 @@ int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int
 
 void nvenc_cuda_unlock_bitstream(void* ctx);
 
+// What the driver answered when nvenc_cuda_encode failed: a CUresult for codes -2, -3 and -7, an
+// NVENCSTATUS for -4 to -6. There is no text to go with it: nvEncGetLastErrorString was seen to return
+// random bytes, and nothing at all after calls that did fail.
+int nvenc_cuda_last_status(void* ctx);
+
 void nvenc_cuda_destroy(void* ctx);
 
 #ifdef __cplusplus

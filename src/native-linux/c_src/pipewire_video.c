@@ -13,6 +13,13 @@
 #include <string.h>
 #include <stdio.h>
 
+// Pictures in a row that may fail to encode, a second of them in motion. After that the session is lost,
+// to a suspend for example, and only a new one helps.
+#define MAX_ENCODE_FAILURES 60
+
+// How long the start waits for a first picture. Only a stream that neither works nor fails takes it all.
+#define START_WAIT_SEC 3
+
 typedef struct {
     struct pw_thread_loop* loop;
     struct pw_context* context;
@@ -25,13 +32,13 @@ typedef struct {
     int width;
     int height;
     int fps;
-    double min_frame_interval;
-    double last_frame_time;
     FramePacing pacing;
 
     clippy_video_packet_cb callback;
     void* user_data;
 
+    int encode_failures; // in a row
+    int starting;        // clippy_pipewire_video_start is waiting to see how the stream turns out
     int active;
 } PipeWireVideoStream;
 
@@ -39,6 +46,25 @@ static double monotonic_seconds(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+}
+
+// This stream will deliver nothing more. During the start that is the answer the start is waiting for.
+// Later it is reported to the managed side, by the callback with no data. That runs on the loop thread,
+// so the managed side must only take a note: stopping the stream joins this very thread. Clearing active
+// makes it a one-time report and ends the repeats of the last picture, which would otherwise pass for a
+// live screen.
+static void stream_ended(PipeWireVideoStream* s) {
+    s->active = 0;
+    if (s->starting) pw_thread_loop_signal(s->loop, false);
+    else if (s->callback) s->callback(s->user_data, NULL, 0, 0, 0.0);
+}
+
+// Where the first picture fails there is no reason to expect anything of the second.
+static void picture_failed(PipeWireVideoStream* s, const char* what, int code) {
+    if (s->encode_failures++ == 0) {
+        fprintf(stderr, "[libclippy_linux] %s (code %d, driver status %d)\n", what, code, nvenc_cuda_last_status(s->nvenc));
+    }
+    if (s->pacing.last_picture == 0.0 || s->encode_failures >= MAX_ENCODE_FAILURES) stream_ended(s);
 }
 
 // Encodes one picture and hands it over. pixels NULL repeats the previous one.
@@ -49,18 +75,23 @@ static void encode_picture(PipeWireVideoStream* s, const uint8_t* pixels, uint32
 
     int res = nvenc_cuda_encode(s->nvenc, pixels, stride, frame_pacing_idr_due(&s->pacing, cur_time),
                                &bitstream, &bitstream_len, &is_keyframe);
-    if (res != 0) return;
+    if (res != 0) {
+        picture_failed(s, "a picture could not be encoded", res);
+        return;
+    }
 
+    s->encode_failures = 0;
     if (bitstream_len > 0) {
         frame_pacing_encoded(&s->pacing, cur_time, is_keyframe);
         if (s->callback) s->callback(s->user_data, bitstream, bitstream_len, is_keyframe, cur_time);
+        if (s->starting) pw_thread_loop_signal(s->loop, false);
     }
     nvenc_cuda_unlock_bitstream(s->nvenc);
 }
 
 // Runs on the loop thread, like on_video_process, so the two never encode at the same time and the
-// clock they read only goes forward. last_frame_time stays untouched: it throttles what the
-// compositor sends, and the first change after a pause must not be dropped for following a repeat.
+// clock they read only goes forward. The throttle does not count these repeats: the first change after
+// a pause must not be dropped for following one.
 static void on_keepalive(void* data, uint64_t expirations) {
     (void)expirations;
     PipeWireVideoStream* s = (PipeWireVideoStream*)data;
@@ -85,12 +116,10 @@ static void on_video_process(void* data) {
 
     double cur_time = monotonic_seconds();
 
-    // Throttle to target FPS
-    if (s->last_frame_time > 0.0 && (cur_time - s->last_frame_time) < s->min_frame_interval) {
+    if (!frame_pacing_admit(&s->pacing, cur_time, 1.0 / s->fps)) {
         pw_stream_queue_buffer(s->stream, b);
         return;
     }
-    s->last_frame_time = cur_time;
 
     uint8_t* data_ptr = (uint8_t*)buf->datas[0].data;
     int mapped = 0;
@@ -106,7 +135,7 @@ static void on_video_process(void* data) {
         }
     }
 
-    if (data_ptr && s->nvenc) {
+    if (data_ptr) {
         uint32_t stride = buf->datas[0].chunk->stride;
         if (stride == 0) stride = s->width * 4;
         uint32_t offset = buf->datas[0].chunk->offset;
@@ -116,16 +145,15 @@ static void on_video_process(void* data) {
         if (mapped) {
             munmap(data_ptr, map_size);
         }
+    } else {
+        picture_failed(s, "a picture came without readable pixels", 0);
     }
 
     pw_stream_queue_buffer(s->stream, b);
 }
 
-// The callback with no data tells the managed side that this stream will deliver nothing more. It
-// runs on the loop thread, so the managed side must only take a note: stopping the stream joins
-// this very thread. Clearing active makes it a one-time report and ends the repeats of the last
-// picture, which would otherwise pass for a live screen. A stream that is being stopped has active
-// cleared already: destroying it ends in UNCONNECTED too, and nobody needs to hear about that.
+// A stream that is being stopped has active cleared already: destroying it ends in UNCONNECTED too, and
+// nobody needs to hear about that.
 static void on_video_state_changed(void* data, enum pw_stream_state old, enum pw_stream_state state, const char* error) {
     (void)old;
     PipeWireVideoStream* s = (PipeWireVideoStream*)data;
@@ -135,8 +163,7 @@ static void on_video_state_changed(void* data, enum pw_stream_state old, enum pw
     } else if (s->active && (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)) {
         fprintf(stderr, "[libclippy_linux] Video Stream %s: %s\n",
                 state == PW_STREAM_STATE_ERROR ? "ERROR" : "UNCONNECTED", error ? error : "no reason given");
-        s->active = 0;
-        if (s->callback) s->callback(s->user_data, NULL, 0, 0, 0.0);
+        stream_ended(s);
     }
 }
 
@@ -158,7 +185,6 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
     s->width = width;
     s->height = height;
     s->fps = fps > 0 ? fps : 60;
-    s->min_frame_interval = 1.0 / (s->fps + 2.0); // Allow slight jitter
     s->callback = cb;
     s->user_data = user_data;
 
@@ -209,14 +235,12 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
         return -8;
     }
 
-    char target_str[32];
-    snprintf(target_str, sizeof(target_str), "%u", node_id);
-
+    // The portal names its stream by node id, which goes into pw_stream_connect. PW_KEY_TARGET_OBJECT
+    // would look the same number up among the object serials, find another node or none, and win.
     struct pw_properties* props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Video",
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Screen",
-        PW_KEY_TARGET_OBJECT, target_str,
         NULL
     );
 
@@ -229,36 +253,25 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
 
     pw_stream_add_listener(s->stream, &s->stream_listener, &video_stream_events, s);
 
-    // Build format parameters: BGRx and BGRA
-    uint8_t buffer1[512];
-    struct spa_pod_builder b1 = SPA_POD_BUILDER_INIT(buffer1, sizeof(buffer1));
-    struct spa_video_info_raw info1;
-    memset(&info1, 0, sizeof(info1));
-    info1.format = SPA_VIDEO_FORMAT_BGRx;
-    info1.size.width = width;
-    info1.size.height = height;
-    info1.framerate.num = s->fps;
-    info1.framerate.denom = 1;
-
-    uint8_t buffer2[512];
-    struct spa_pod_builder b2 = SPA_POD_BUILDER_INIT(buffer2, sizeof(buffer2));
-    struct spa_video_info_raw info2;
-    memset(&info2, 0, sizeof(info2));
-    info2.format = SPA_VIDEO_FORMAT_BGRA;
-    info2.size.width = width;
-    info2.size.height = height;
-    info2.framerate.num = s->fps;
-    info2.framerate.denom = 1;
-
-    const struct spa_pod* params[2];
-    params[0] = spa_format_video_raw_build(&b1, SPA_PARAM_EnumFormat, &info1);
-    params[1] = spa_format_video_raw_build(&b2, SPA_PARAM_EnumFormat, &info2);
+    // The rate has to be a range that includes 0/1. Compositors announce exactly that, for "whenever
+    // something changes", and two fixed values that differ are no match. Reaching the wanted rate is
+    // left to the throttle in on_video_process.
+    uint8_t buffer[1024];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    const struct spa_pod* params[1];
+    params[0] = spa_pod_builder_add_object(&b,
+        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
+        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&SPA_RECTANGLE(width, height)),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(s->fps, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(1000, 1)));
 
     int conn_res = pw_stream_connect(s->stream,
                                      PW_DIRECTION_INPUT,
                                      node_id,
                                      PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
-                                     params, 2);
+                                     params, 1);
 
     if (conn_res < 0) {
         pw_thread_loop_unlock(s->loop);
@@ -273,8 +286,23 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
         pw_loop_update_timer(pw_thread_loop_get_loop(s->loop), s->keepalive_timer, &period, &period, false);
     }
 
+    // Connecting only starts the negotiation, and nothing that goes wrong from here on is an error of
+    // the call above. So the outcome is awaited: the caller has other ways to capture and tries them
+    // only when this returns a failure. The wait releases the lock, and the loop thread goes on. A stream
+    // that runs without a picture is taken for a still screen whose compositor waits for a change.
     s->active = 1;
+    s->starting = 1;
+    while (s->active && s->pacing.last_picture == 0.0) {
+        if (pw_thread_loop_timed_wait(s->loop, START_WAIT_SEC) != 0) break;
+    }
+    s->starting = 0;
+    int alive = s->active && (s->pacing.last_picture > 0.0 ||
+                              pw_stream_get_state(s->stream, NULL) == PW_STREAM_STATE_STREAMING);
     pw_thread_loop_unlock(s->loop);
+    if (!alive) {
+        clippy_pipewire_video_stop(s);
+        return -10;
+    }
 
     *out_stream = s;
     return 0;
