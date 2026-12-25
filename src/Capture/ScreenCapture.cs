@@ -1069,7 +1069,7 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         if (deviceLost)
         {
-            var newDevice = CreateD3D11Device(out var newContext);
+            var newDevice = CreateD3D11Device(target.Size.Width, target.Size.Height, out var newContext);
             var (oldDevice, oldContext, oldDirect3D) = (d3d11Device, d3d11Context, direct3DDevice);
             ReleaseStagingTexture();
             d3d11Device = newDevice;
@@ -1176,18 +1176,11 @@ internal sealed partial class ScreenCapture : IDisposable
     /// <exception cref="NoEncoderException">Nothing here can encode.</exception>
     private IVideoEncoder StartVideoEncoder(string clipPath, int width, int height)
     {
-        var wanted = videoEncoder ?? config.VideoEncoder;
-
-        // The direct NVENC path, and the one that removes the ffmpeg process entirely. It is the
-        // default, and it is also what the media-foundation preference now resolves to, since both
-        // mean "no ffmpeg process".
-        var wantDirect = string.Equals(wanted, "nvenc_direct", StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(wanted, "media_foundation", StringComparison.OrdinalIgnoreCase);
-
+        var wanted = WantedEncoder;
         var refusal = "";
-        if (wantDirect || !FfmpegLocator.Present)
+        if (WantsDirect || !FfmpegLocator.Present)
         {
-            if (!wantDirect)
+            if (!WantsDirect)
                 ReportFallback($"Video: {wanted} needs an ffmpeg.exe, and there is none; trying NVENC directly.");
             if (TryCreateNvencDirect(width, height, config.UseHevc, out refusal) is { } direct)
                 return direct;
@@ -1253,6 +1246,16 @@ internal sealed partial class ScreenCapture : IDisposable
 
         return fallback;
     }
+
+    private string WantedEncoder => videoEncoder ?? config.VideoEncoder;
+
+    /// <summary>
+    /// The direct NVENC path, and the one that removes the ffmpeg process entirely. It is the default, and
+    /// it is also what the media-foundation preference now resolves to, since both mean "no ffmpeg process".
+    /// </summary>
+    private bool WantsDirect =>
+        string.Equals(WantedEncoder, "nvenc_direct", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(WantedEncoder, "media_foundation", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Nothing here can encode, which takes longer to change than a display that is asleep.</summary>
     private sealed class NoEncoderException(string reason, string message) : InvalidOperationException(message)
@@ -1373,21 +1376,76 @@ internal sealed partial class ScreenCapture : IDisposable
         stopped.Dispose();
     }
 
-    private static ID3D11Device CreateD3D11Device(out ID3D11DeviceContext context)
-    {
-        var result = D3D11.D3D11CreateDevice(
-            IntPtr.Zero,
-            DriverType.Hardware,
-            DeviceCreationFlags.BgraSupport,
-            new[] { FeatureLevel.Level_11_1, FeatureLevel.Level_11_0 },
-            out var device,
-            out _,
-            out context);
+    private const uint NvidiaVendorId = 0x10DE;
 
+    /// <summary>
+    /// Opens the default graphics adapter: it drives the display, so the pictures are there already.
+    /// </summary>
+    /// <remarks>
+    /// On a laptop with two the default one is the integrated one, and NVENC is on the other. That one is
+    /// taken if NVENC opens there, because not every NVIDIA chip has it. Windows then copies the pictures
+    /// across.
+    /// </remarks>
+    private ID3D11Device CreateD3D11Device(int width, int height, out ID3D11DeviceContext context)
+    {
+        if (WantsDirect || !FfmpegLocator.Present)
+        {
+            using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+            for (uint i = 0; factory.EnumAdapters1(i, out var adapter).Success; i++)
+            {
+                using (adapter)
+                {
+                    var description = adapter.Description1;
+                    if (description.VendorId != NvidiaVendorId)
+                        continue;
+
+                    // The first adapter is the default one.
+                    if (i == 0)
+                        break;
+
+                    if (OpenAdapter(adapter, out var nvidia, out context).Failure)
+                        continue;
+                    if (HasNvenc(nvidia, width, height))
+                    {
+                        UpdateService.LogDiagnostic($"Capture: using {description.Description}, which is not the default adapter, for its NVENC.");
+                        return nvidia;
+                    }
+
+                    context.Dispose();
+                    nvidia.Dispose();
+                }
+            }
+        }
+
+        var result = OpenAdapter(null, out var device, out context);
         if (result.Failure)
             throw new InvalidOperationException($"D3D11CreateDevice failed: {result.Description}");
 
         return device;
+    }
+
+    private static SharpGen.Runtime.Result OpenAdapter(IDXGIAdapter1? adapter, out ID3D11Device device, out ID3D11DeviceContext context) =>
+        D3D11.D3D11CreateDevice(
+            adapter,
+            adapter is null ? DriverType.Hardware : DriverType.Unknown,
+            DeviceCreationFlags.BgraSupport,
+            new[] { FeatureLevel.Level_11_1, FeatureLevel.Level_11_0 },
+            out device,
+            out _,
+            out context);
+
+    /// <summary>Opens a session and closes it again. Either codec will do, as for the recording itself.</summary>
+    private bool HasNvenc(ID3D11Device device, int width, int height)
+    {
+        foreach (var hevc in new[] { config.UseHevc, !config.UseHevc })
+        {
+            using var session = NvencDirectVideoEncoder.TryCreate(
+                device, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, hevc, out _);
+            if (session is not null)
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>How often the sound is checked, and so how long it is missing after its encoder failed.</summary>
