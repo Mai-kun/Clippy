@@ -57,9 +57,11 @@ public sealed class ClippyConfig
     public static readonly string[] SupportedNotificationTypes = ["overlay", "windows_toast", "none"];
 
     /// <summary>True when the config asks for the Medal-style game overlay card.</summary>
+    [JsonIgnore]
     public bool UseOverlayNotification => string.Equals(NotificationType, "overlay", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>True when the config asks for the plain Windows toast balloon.</summary>
+    [JsonIgnore]
     public bool UseWindowsToastNotification => string.Equals(NotificationType, "windows_toast", StringComparison.OrdinalIgnoreCase);
 
 
@@ -100,6 +102,7 @@ public sealed class ClippyConfig
     public static readonly string[] SupportedVideoCodecs = ["hevc", "h264"];
 
     /// <summary>True when the config asks for HEVC, which is the only codec the NVENC bridge can switch.</summary>
+    [JsonIgnore]
     public bool UseHevc => string.Equals(VideoCodec, "hevc", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
@@ -585,11 +588,6 @@ public sealed class ClippyConfig
 
         if (found is { } range)
             return Encoding.UTF8.GetString(utf8[..range.Start]) + value + Encoding.UTF8.GetString(utf8[range.End..]);
-
-        // UseHevc and its kin are written out with the rest but never read back. Where they are present
-        // they are kept true to the setting they come from; there is no reason to add them.
-        if (ClippyConfigContext.Default.ClippyConfig.Properties.First(p => p.Name == key).Set is null)
-            return text;
 
         var newline = text.Contains("\r\n") ? "\r\n" : "\n";
         return Encoding.UTF8.GetString(utf8[..lastEnd])

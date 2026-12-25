@@ -628,6 +628,21 @@ private static void FolderPickerApartment()
             var text = File.ReadAllText(path);
             if (!text.Contains("\"VideoBitrateMbps\": 6") || text.Contains("Problem"))
                 throw new InvalidOperationException($"unexpected default file: {text}");
+            // A key that looks like a setting has to be one.
+            foreach (var key in System.Text.Json.JsonDocument.Parse(text).RootElement.EnumerateObject())
+                if (ClippyConfigContext.Default.ClippyConfig.Properties.First(p => p.Name == key.Name).Set is null)
+                    throw new InvalidOperationException($"the default file offers {key.Name}, which no load reads");
+        });
+
+        // UseHevc was written up to v1.9.0. It means nothing and stays as it is.
+        const string old = "{ \"VideoCodec\": \"hevc\", \"UseHevc\": true }";
+        WithConfigFile(old, path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect(config.Problem, null, "problem with a key of an older version");
+            config.VideoCodec = "h264";
+            config.Save();
+            Expect(File.ReadAllText(path), old.Replace("\"hevc\"", "\"h264\""), "older file after a codec change");
         });
 
         Console.WriteLine("       comments, unknown keys and edits made on disk survive a click");
