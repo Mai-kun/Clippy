@@ -21,4 +21,32 @@ internal static class PlatformClipPath
 
         return path;
     }
+
+    /// <summary>The newest clip in the folder, or null when there is none.</summary>
+    /// <remarks>
+    /// By write time, not creation time: a copy is created anew but keeps the time its clip was written,
+    /// and would otherwise come before the one the user just saved. Every .mp4 counts, whatever its
+    /// name, because a clip the user has renamed is still the last clip.
+    /// </remarks>
+    internal static string? Newest(string folder)
+    {
+        try
+        {
+            if (!Directory.Exists(folder))
+                return null;
+
+            return new DirectoryInfo(folder)
+                .GetFiles("*.mp4", SearchOption.TopDirectoryOnly)
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .Select(f => f.FullName)
+                .FirstOrDefault();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A folder we cannot list is a folder whose clips we cannot name. Log it and report
+            // "no clips": this is called from the click of a menu, where nobody catches an exception.
+            Console.WriteLine($"Last clip: could not list {folder} ({ex.Message}).");
+            return null;
+        }
+    }
 }

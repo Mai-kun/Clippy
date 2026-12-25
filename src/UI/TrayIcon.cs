@@ -979,7 +979,7 @@ public sealed partial class TrayIcon : IDisposable
     /// </summary>
     private void OpenLastClip()
     {
-        var clip = FindLastClip(outputFolder());
+        var clip = PlatformClipPath.Newest(outputFolder());
         if (clip is null)
         {
             Console.WriteLine("Last clip: no *.mp4 in the clips folder yet.");
@@ -996,36 +996,6 @@ public sealed partial class TrayIcon : IDisposable
         {
             Console.WriteLine($"Last clip: could not open {clip} ({ex.Message}).");
             ShowNotification("Clippy", $"Could not open {Path.GetFileName(clip)}.");
-        }
-    }
-
-    /// <summary>The newest clip in the folder, or null when there is none.</summary>
-    /// <remarks>
-    /// LastWriteTime rather than CreationTime, because a clip copied in from elsewhere keeps its
-    /// original creation date and would otherwise sort ahead of the one the user just recorded.
-    /// TopDirectoryOnly matches what ClipsQuota counts and deletes, so "last clip" can never name a
-    /// file the quota would have removed.
-    /// </remarks>
-    internal static string? FindLastClip(string folder)
-    {
-        try
-        {
-            if (!Directory.Exists(folder))
-                return null;
-
-            return new DirectoryInfo(folder)
-                .GetFiles("*.mp4", SearchOption.TopDirectoryOnly)
-                .OrderByDescending(f => f.LastWriteTimeUtc)
-                .Select(f => f.FullName)
-                .FirstOrDefault();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // A folder we cannot list is a folder whose clips we cannot name. Log it and report
-            // "no clips": letting the exception escape through the Win32 menu callback would have
-            // the OS swallow it and take the tray thread down with it.
-            Console.WriteLine($"Last clip: could not list {folder} ({ex.Message}).");
-            return null;
         }
     }
 

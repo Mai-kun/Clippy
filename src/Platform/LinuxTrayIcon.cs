@@ -1085,24 +1085,14 @@ internal sealed class LinuxTrayIcon : IDisposable
 
     private void OpenLastClip()
     {
-        try
+        if (PlatformClipPath.Newest(host.ClipsFolder) is { } clip)
         {
-            var newest = new DirectoryInfo(host.ClipsFolder)
-                .GetFiles("*.mp4", SearchOption.TopDirectoryOnly)
-                .OrderByDescending(f => f.CreationTimeUtc)
-                .FirstOrDefault();
-            if (newest is null)
-            {
-                Console.WriteLine("Tray: no clip has been saved yet.");
-                NotificationCenter.Reply($"No clips yet. Press {host.Config.ShortClipHotkey} to save one.");
-                return;
-            }
-            OpenPath(newest.FullName);
+            OpenPath(clip);
+            return;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Console.WriteLine($"Tray: could not list the clips folder ({ex.Message}).");
-        }
+
+        Console.WriteLine("Tray: no clip has been saved yet.");
+        NotificationCenter.Reply($"No clips yet. Press {host.Config.ShortClipHotkey} to save one.");
     }
 
     /// <summary>

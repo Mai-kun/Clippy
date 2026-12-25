@@ -20,6 +20,7 @@ internal static class TraySelfTest
         failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
         failures += Check("Tray: only encoders that can run are offered", Encoders);
         failures += Check("Tray: a clip can be saved from the menu", SaveRows);
+        failures += Check("Tray: the last clip is the newest one", LastClip);
         failures += Check("Tray: an update is announced once and stays in the menu", UpdateRow);
 #if LINUX
         failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
@@ -225,6 +226,31 @@ internal static class TraySelfTest
         Expect(TraySettings.SaveLabel(12.5, "F9"), "Save Last 12.5 Seconds (F9)", "row for a length set by hand");
     });
 
+    /// <summary>
+    /// "Open Last Clip" opens the newest file by write time, and every way of getting that wrong is
+    /// invisible until a user watches the wrong moment open.
+    /// </summary>
+    private static void LastClip() => InFolder(folder =>
+    {
+        string Write(string name, DateTime when)
+        {
+            var file = Path.Combine(folder, name);
+            File.WriteAllText(file, "");
+            File.SetLastWriteTimeUtc(file, when);
+            return file;
+        }
+
+        Expect(PlatformClipPath.Newest(folder), null, "last clip of an empty folder");
+        // The newest one is neither the first nor the last by name, and it is created first ON PURPOSE:
+        // any other order fails here instead of agreeing by accident.
+        var newest = Write("clip-2.mp4", DateTime.UtcNow);
+        Write("clip-1.mp4", DateTime.UtcNow.AddHours(-1));
+        Write("clip-3.mp4", DateTime.UtcNow.AddHours(-2));
+        Write("notes.txt", DateTime.UtcNow.AddMinutes(1));
+        Expect(PlatformClipPath.Newest(folder), newest, "last clip");
+        Expect(PlatformClipPath.Newest(Path.Combine(folder, "does-not-exist")), null, "last clip of a missing folder");
+    });
+
     private static void UpdateRow() => WithConfigFile("{}", path =>
     {
         using var menu = new Menu(path);
@@ -409,7 +435,6 @@ internal static class TraySelfTest
 
         Expect(Click(3000 + 8), "Clippy: F9 already saves the long clip. Choose another key.", "answer to a taken key");
         Expect(Click(4000 + 1), "Clippy: F2 already saves the short clip. Choose another key.", "answer to the other taken key");
-        Directory.CreateDirectory(host.ClipsFolder);
         Expect(Click(Row("Open Last Clip")), "Clippy: No clips yet. Press F2 to save one.", "answer without a clip");
 
         // The index of a click belongs to the menu the user saw, whatever is plugged in since.

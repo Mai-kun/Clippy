@@ -19,7 +19,6 @@ internal static class SmokeTest
         failures += Check("WASAPI: endpoints + loopback recorder", Wasapi);
         failures += Check("Media Foundation: startup/shutdown", MediaFoundation);
         failures += Check("Notification: supported styles and fallback", NotificationTypes);
-        failures += Check("Tray menu: last clip is the newest one", LastClip);
         failures += Check("Tray icon: comes back when the taskbar is recreated", TrayIconReturns);
         failures += Check("Export notification: custom sound path resolution", CustomSoundPath);
         failures += Check("Export notification: embedded default sound is whole and winmm takes it", EmbeddedSound);
@@ -84,41 +83,6 @@ internal static class SmokeTest
         var def = new ClippyConfig();
         if (!def.UseOverlayNotification || def.UseWindowsToastNotification)
             throw new InvalidOperationException($"default NotificationType must be 'overlay' (got '{def.NotificationType}')");
-    }
-
-    /// <summary>
-    /// "Open Last Clip" opens the newest file by write time, and every way of getting that wrong is
-    /// invisible until a user watches the wrong moment open. Built in a temp folder rather than the
-    /// real clips folder, so this never touches or reports someone's actual recordings.
-    /// </summary>
-    private static void LastClip()
-    {
-        var folder = Path.Combine(Path.GetTempPath(), $"clippy-smoke-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(folder);
-        try
-        {
-            if (TrayIcon.FindLastClip(folder) is not null)
-                throw new InvalidOperationException("an empty folder reported a clip");
-
-            // Names are the reverse of the timestamps ON PURPOSE: an older file sorts first by name, so
-            // sorting by name -- or taking the first file the directory hands back -- fails here
-            // instead of accidentally agreeing with the right answer.
-            var older = Write(folder, "clip-00000001.mp4", DateTime.UtcNow.AddHours(-2));
-            var newer = Write(folder, "clip-99999999.mp4", DateTime.UtcNow);
-            Write(folder, "notes.txt", DateTime.UtcNow.AddMinutes(1));
-
-            var found = TrayIcon.FindLastClip(folder);
-            if (found != newer)
-                throw new InvalidOperationException($"expected {Path.GetFileName(newer)}, got {found ?? "null"}");
-            Console.WriteLine($"       last clip = {Path.GetFileName(found)} (older: {Path.GetFileName(older)})");
-
-            if (TrayIcon.FindLastClip(Path.Combine(folder, "does-not-exist")) is not null)
-                throw new InvalidOperationException("a missing folder reported a clip");
-        }
-        finally
-        {
-            Directory.Delete(folder, recursive: true);
-        }
     }
 
     /// <summary>
@@ -404,13 +368,6 @@ private static void FolderPickerApartment()
                 $"{label}: expected {(expected is null ? "null" : $"'{expected}'")}, got {(actual is null ? "null" : $"'{actual}'")}");
     }
 
-    private static string Write(string folder, string name, DateTime lastWriteUtc)
-    {
-        var path = Path.Combine(folder, name);
-        File.WriteAllText(path, name);
-        File.SetLastWriteTimeUtc(path, lastWriteUtc);
-        return path;
-    }
 
     private static void Dxgi()
     {
