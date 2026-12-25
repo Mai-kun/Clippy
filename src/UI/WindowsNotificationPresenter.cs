@@ -16,6 +16,9 @@ internal sealed class WindowsNotificationPresenter : INotificationPresenter, IDi
 {
     private readonly Func<ClippyConfig> config;
     private readonly Action<string, string> toast;
+
+    /// <summary>A save and an update check announce things from threads of their own; one card serves both.</summary>
+    private readonly Lock gate = new();
     private OverlayNotification? overlay;
 
     public WindowsNotificationPresenter(Func<ClippyConfig> config, Action<string, string> toast)
@@ -50,19 +53,22 @@ internal sealed class WindowsNotificationPresenter : INotificationPresenter, IDi
 
     private OverlayNotification? AcquireOverlay()
     {
-        if (overlay is not null)
-            return overlay;
-
-        var candidate = new OverlayNotification();
-        candidate.Start();
-        if (!candidate.IsReady)
+        lock (gate)
         {
-            candidate.Dispose();
-            return null;
-        }
+            if (overlay is not null)
+                return overlay;
 
-        overlay = candidate;
-        return overlay;
+            var candidate = new OverlayNotification();
+            candidate.Start();
+            if (!candidate.IsReady)
+            {
+                candidate.Dispose();
+                return null;
+            }
+
+            overlay = candidate;
+            return overlay;
+        }
     }
 
     public void Dispose()
