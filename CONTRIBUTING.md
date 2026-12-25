@@ -31,7 +31,7 @@ Run these from the build output directory, for example
 `src/bin/Release/net10.0-windows10.0.26100.0/win-x64`; every one must exit with code 0:
 
 ```powershell
-foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--smoke') {
+foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--test-config', '--smoke') {
     .\Clippy.exe $t | Out-Host
     "$t exited with $LASTEXITCODE"
 }
@@ -50,6 +50,9 @@ its output nor its exit code. On Linux run `./Clippy --test-ring` and so on; `--
   `publish/`, copy `src/Tests/mp4-selftest-*` there first.
 - `--test-nvenc-native` requires an NVIDIA GPU; skip it only if you genuinely cannot run it.
 
+Every pull request is built on Windows and Linux, and all the flags above except `--smoke` and
+`--test-nvenc-native` run there. Those two need real hardware, so please run them yourself.
+
 ## Guidelines
 
 - Keep changes focused: one fix or feature per pull request.
@@ -57,6 +60,27 @@ its output nor its exit code. On Linux run `./Clippy --test-ring` and so on; `--
 - Video through Media Foundation was tried and dropped in favour of the direct NVENC bridge; what it
   can and cannot do is written down in `src/Tests/MfVideoPrototype.cs` as of v1.9.0.
 - Describe what you tested in the pull request (which self-tests, with what result).
+
+## What must stay compatible
+
+Installed copies update themselves with the updater they already have, so a release has to suit
+every version still in use. No test notices when one of these breaks:
+
+- Never rename `Clippy-Setup.exe`, `Clippy-win-x64.zip`, `Clippy-linux-x64.tar.gz`, or the
+  `Clippy.exe` / `Clippy` at the top level of the archives. Tags stay `vN.N.N`.
+- `--updated` and `--restart-handoff` stay forever: old versions start the new one with them. A run
+  flag that is retired stays in `IsRunOption` as an ignored one, or an update of a copy started with
+  it prints the usage text instead of recording.
+- `--help` exits with 0 and leaves a running recorder alone: the Linux updater runs it to see whether
+  the new version starts at all.
+- Never change the parameters of a function `clippy_nvenc.dll` or `libclippy_linux.so` already
+  exports; add a new one. Portable copies updated by v1.7.0 or older keep their old DLL.
+- Never change the type or the meaning of a key in `config.json`, and never nest one. Versions up to
+  v1.8.1 drop every setting when a single value has an unexpected type.
+- Ship nothing whose path starts with `clips` or `logs`: a portable or Linux copy never gets it, and
+  `Clippy-Setup.exe` puts it over the user's own files.
+- Keep `AppId` and the language name `russian` in `installer/clippy.iss`, or an update turns into a
+  second installation or loses the language of the first one.
 
 ## Reporting bugs
 

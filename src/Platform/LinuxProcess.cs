@@ -59,8 +59,8 @@ internal static partial class LinuxProcess
     }
 
     /// <summary>
-    /// The D-Bus sockets, the portal's PipeWire descriptor and the instance lock are opened without
-    /// close-on-exec, and an exec carries such descriptors along. A D-Bus connection that stays open
+    /// The D-Bus sockets and the portal's PipeWire descriptor are opened without close-on-exec, and an
+    /// exec carries such descriptors along. A D-Bus connection that stays open
     /// keeps its owner alive on the bus: the old tray icon would remain as a dead twin of the new
     /// one, and the old capture session would never end. Only stdin, stdout and stderr go across.
     /// </summary>

@@ -34,6 +34,9 @@ OutputDir=..\artifacts
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+; Follows the display language of Windows without asking. An update keeps the language of the first
+; installation, which it finds under the names given in [Languages].
+ShowLanguageDialog=no
 
 ; Per-user install into LocalAppData. An instant replay recorder has no business asking for admin,
 ; and a UAC prompt is the fastest way to make a user distrust an unsigned installer.
@@ -57,13 +60,23 @@ UninstallDisplayIcon={app}\{#AppExe}
 Uninstallable=yes
 
 [Languages]
-; The installer's own strings come from the Russian message file; the task and file descriptions in
-; this script are already written in Russian to match.
+; The first one is used when neither matches the system.
+Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
+[CustomMessages]
+english.Additional=Additional options:
+english.Autostart=Start {#AppName} when Windows starts
+english.DesktopIcon=Create a desktop icon
+english.RunNow=Start {#AppName} now
+russian.Additional=Дополнительно:
+russian.Autostart=Запускать {#AppName} при старте Windows
+russian.DesktopIcon=Создать значок на рабочем столе
+russian.RunNow=Запустить {#AppName} сейчас
+
 [Tasks]
-Name: "autostart"; Description: "Запускать {#AppName} при старте Windows"; GroupDescription: "Дополнительно:"
-Name: "desktopicon"; Description: "Создать значок на рабочем столе"; GroupDescription: "Дополнительно:"; Flags: unchecked
+Name: "autostart"; Description: "{cm:Autostart}"; GroupDescription: "{cm:Additional}"
+Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "{cm:Additional}"; Flags: unchecked
 
 [InstallDelete]
 ; Clean up legacy/test files from previous versions during upgrade. ffmpeg.exe is deliberately
@@ -91,11 +104,23 @@ Name: "{userstartup}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app
 [Run]
 ; postinstall is what puts the "Run now" checkbox on the Finish page. `nowait` because Clippy goes on
 ; to live in the tray; the installer must not sit there waiting for a tray application to exit.
-Filename: "{app}\{#AppExe}"; Description: "Запустить {#AppName} сейчас"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Description: "{cm:RunNow}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 // Comments here use // and not { }, because Inno's preprocessor treats a brace as the start of a
 // constant reference -- a braced comment inside a [Code] section is a compile error, not a comment.
+
+// Setup asks a running copy to close through Restart Manager. The uninstaller has nothing like it and
+// would leave a recorder running without its files. The window is that of the tray icon. A silent
+// uninstall has nobody to ask and goes on as before.
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while Result and not UninstallSilent and (FindWindowByClassName('ClippyTrayWindow') <> 0) do
+    Result := MsgBox(FmtMessage(SetupMessage(msgUninstallAppRunningError), ['{#AppName}']),
+      mbError, MB_OKCANCEL) = IDOK;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   StartupLink: String;

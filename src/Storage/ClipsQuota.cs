@@ -24,6 +24,10 @@ internal static class ClipsQuota
 {
     /// <summary>
     /// Enforces the ceiling. Returns how many files were deleted, for the log and the toast.
+    ///
+    /// Called after every save and when a recorder starts. Startup is the half that matters: nobody is
+    /// recording yet, so that is the time to work off last week's backlog. Only the process that records
+    /// may call it.
     /// </summary>
     public static int Enforce(string folder, int maxSizeGB) =>
         maxSizeGB <= 0 ? 0 : TrimTo(folder, (long)maxSizeGB * 1024 * 1024 * 1024);

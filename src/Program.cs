@@ -75,6 +75,9 @@ if (args.Contains("--test-overlay-lifecycle"))
 if (args.Contains("--test-card"))
     return Clippy.NotificationCardSelfTest.Run();
 
+if (args.Contains("--test-config"))
+    return Clippy.ConfigSelfTest.Run();
+
 if (args.Contains("--test-ring"))
     return Clippy.RingBufferSelfTest.Run();
 
@@ -168,6 +171,7 @@ var nonOptionArgs = args.Where(a => !IsRunOption(a)).ToArray();
 if (nonOptionArgs.Length == 0)
 {
     var defaults = ClippyConfig.Load();
+    ClipsQuota.Enforce(defaults.ResolveOutputFolder(), defaults.MaxClipsFolderSizeGB);
     return platform.RunVideo(new PlatformRecordingOptions(
         // No timeout: this mode runs until the user quits it from the tray, which is what an instant
         // replay is for. A duration would silently stop the recorder at an arbitrary moment.
@@ -280,6 +284,7 @@ if (args.FirstOrDefault() == "--record")
     // Loaded once here and passed down, so the output folder, the hotkey bindings and the sound
     // setting all come from the same file for the whole run.
     var config = ClippyConfig.Load();
+    ClipsQuota.Enforce(config.ResolveOutputFolder(), config.MaxClipsFolderSizeGB);
     var videoSeconds = args.Length > 1 && double.TryParse(args[1], CultureInfo.InvariantCulture, out var parsed) && parsed > 0
         ? parsed
         : 60;
@@ -377,7 +382,7 @@ static int PrintUsage()
     Console.WriteLine("Diagnostics:");
     Console.WriteLine("  --smoke                    checks devices, tray, config, updates and sound; records nothing (Windows only)");
     Console.WriteLine("  --audio-probe              list audio devices and capture from one (Windows only)");
-    Console.WriteLine("  --test-update              update self-test (checks, zip extraction, download)");
+    Console.WriteLine("  --test-update              reach the release server: update check and download");
     Console.WriteLine("  --test-update-apply <url>  apply a local archive (file://) or URL through the real");
     Console.WriteLine("                             update path and restart into it; without a URL it only");
     Console.WriteLine("                             verifies the restarted process");
@@ -386,6 +391,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-mp4                 MP4 writer self-test");
     Console.WriteLine("  --test-audio-timeline      audio time stamps: gaps, losses, clock drift");
     Console.WriteLine("  --test-card                notification card self-test");
+    Console.WriteLine("  --test-config              settings, clips quota, logs and updater self-test");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");

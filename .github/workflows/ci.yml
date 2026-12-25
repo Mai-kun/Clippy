@@ -1,0 +1,92 @@
+name: CI
+
+# Builds both systems and runs the self-tests that need no GPU, no sound device and no desktop. It has
+# no Native AOT compile, no packaging and no right to write anything: release.yml does those.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # Before the program: the project copies the DLL next to it when it exists.
+      - name: Build the native NVENC bridge
+        shell: cmd
+        run: call src\native\build.cmd
+
+      - name: Build
+        run: dotnet build src/Clippy.csproj -c Release
+
+      # This image has no ffprobe, so the mp4 checks that read a file back run only in the Linux job.
+      - name: Run the self-tests
+        shell: pwsh
+        run: |
+          $bin = 'src/bin/Release/net10.0-windows10.0.26100.0/win-x64'
+          if (-not (Test-Path "$bin/clippy_nvenc.dll")) { throw 'clippy_nvenc.dll is not in the build output' }
+          Copy-Item src/Tests/mp4-selftest-* $bin
+          # Without the pipe PowerShell does not wait for a windowed program and sees no exit code.
+          foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--test-config') {
+            & "$bin/Clippy.exe" $t | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "$t failed with exit $LASTEXITCODE" }
+            "ok  $t"
+          }
+
+  linux:
+    # The same system as in release.yml.
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install the libraries and ffprobe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev libfdk-aac-dev ffmpeg
+          ffprobe -version
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Before the program: the project copies the library next to it when it exists.
+      - name: Build the native Linux bridge
+        run: cargo build --release --locked --manifest-path src/native-linux/Cargo.toml
+
+      - name: Build
+        run: dotnet build src/Clippy.csproj -c Release -r linux-x64
+
+      - name: Run the self-tests
+        run: |
+          bin=src/bin/Release/net10.0/linux-x64
+          test -f "$bin/libclippy_linux.so" || { echo "libclippy_linux.so is not in the build output"; exit 1; }
+          cp src/Tests/mp4-selftest-* "$bin"
+          for t in --test-parsers --test-ring --test-mp4 --test-audio-timeline --test-card --test-config; do
+            "$bin/Clippy" "$t" || { echo "$t failed"; exit 1; }
+            echo "ok  $t"
+          done

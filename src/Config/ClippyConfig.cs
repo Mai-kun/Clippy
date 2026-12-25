@@ -239,25 +239,15 @@ public sealed class ClippyConfig
     internal string? Problem { get; private set; }
 
     /// <summary>
-    /// Loads the config, or returns the defaults when the file is absent. Never throws. Also applies
-    /// the clips quota, so it is for a recorder that is starting; <see cref="LoadFrom"/> only reads.
+    /// Loads the config, or returns the defaults when the file is absent. Never throws, and changes
+    /// nothing: processes that only show a notification read the config too.
     /// </summary>
     public static ClippyConfig Load()
     {
         var config = LoadFrom(Path);
+        // The console is hidden by default, so the log is where this can be found later.
         if (config.Problem is { } problem)
-        {
-            // The console is hidden by default, so the log is where this can be found later.
             UpdateService.LogDiagnostic($"Config: {problem}");
-            // Not with values that are partly a guess: the folder or the limit may be the broken one,
-            // and the quota deletes for good.
-            return config;
-        }
-
-        // At startup as well as after every save. Startup is the half that matters: it is the only
-        // moment the user is not actively recording, so it is the safe time to reclaim a few hundred
-        // megabytes rather than making a save slow down to pay for last week's backlog.
-        ClipsQuota.Enforce(config.ResolveOutputFolder(), config.MaxClipsFolderSizeGB);
         return config;
     }
 
@@ -281,10 +271,9 @@ public sealed class ClippyConfig
         try
         {
             config = Parse(File.ReadAllText(path), out problem);
-            if (config is null)
-                problem = $"config.json {problem}, so the default settings are in use. The file was not changed.";
-            else if (problem is not null)
-                problem = $"config.json: {problem} could not be used and has its default value.";
+            problem = config is null
+                ? $"config.json {problem}, so the default settings are in use. The file was not changed."
+                : config.Normalize(problem);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -297,7 +286,6 @@ public sealed class ClippyConfig
         config ??= new ClippyConfig();
         config.file = path;
         config.Problem = problem;
-        config.Normalize();
         // After the corrections: a value corrected in memory is not something the user changed, and
         // writing it back would be an edit nobody asked for.
         config.synced = Values(config);
@@ -361,37 +349,63 @@ public sealed class ClippyConfig
         }
     }
 
-    /// <summary>Replaces values that parse but cannot work.</summary>
-    private void Normalize()
+    /// <summary>
+    /// Replaces values that parse but cannot work. Returns a report for the user, or null when there is
+    /// nothing to tell; it includes <paramref name="wrongType"/>, the names of the values that did not
+    /// even parse.
+    /// </summary>
+    private string? Normalize(string? wrongType)
     {
+        List<string> unusable = wrongType is null ? [] : [.. wrongType.Split(", ")];
+        var report = "";
+
+        void Check(string name, bool usable, Action useDefault)
+        {
+            if (usable)
+                return;
+            useDefault();
+            unusable.Add(name);
+        }
+
         // A negative clip length would make ExportClip slice an empty window, and a hotkey that
         // is not a function key can never be pressed, so both are corrected here.
-        if (ShortClipSeconds <= 0)
-            ShortClipSeconds = 30;
-        if (LongClipSeconds <= 0)
-            LongClipSeconds = 180;
-        if (!TryParseHotkey(ShortClipHotkey, out _))
-            ShortClipHotkey = "F8";
-        if (!TryParseHotkey(LongClipHotkey, out _))
-            LongClipHotkey = "F9";
-        if (MaxClipsFolderSizeGB is not (0 or 10 or 20 or 30 or 50))
-            MaxClipsFolderSizeGB = 0;
-        if (string.IsNullOrWhiteSpace(OutputFolder))
-            OutputFolder = "clips";
-        if (string.IsNullOrWhiteSpace(LogsFolder))
-            LogsFolder = "logs";
-        if (string.IsNullOrWhiteSpace(MicrophoneDevice))
-            MicrophoneDevice = "default";
-        if (VideoBitrateMbps < MinVideoBitrateMbps || VideoBitrateMbps > MaxVideoBitrateMbps)
-            VideoBitrateMbps = 6;
+        Check(nameof(ShortClipSeconds), ShortClipSeconds > 0, () => ShortClipSeconds = 30);
+        Check(nameof(LongClipSeconds), LongClipSeconds > 0, () => LongClipSeconds = 180);
+        Check(nameof(ShortClipHotkey), TryParseHotkey(ShortClipHotkey, out _), () => ShortClipHotkey = "F8");
+        Check(nameof(LongClipHotkey), TryParseHotkey(LongClipHotkey, out _), () => LongClipHotkey = "F9");
+        Check(nameof(MaxClipsFolderSizeGB), MaxClipsFolderSizeGB is 0 or 10 or 20 or 30 or 50, () => MaxClipsFolderSizeGB = 0);
+        Check(nameof(OutputFolder), !string.IsNullOrWhiteSpace(OutputFolder), () => OutputFolder = "clips");
+        Check(nameof(LogsFolder), !string.IsNullOrWhiteSpace(LogsFolder), () => LogsFolder = "logs");
         // A codec this build cannot produce falls back to the default rather than reaching the
         // encoder: a typo in a config file must not stop the recorder, same as everywhere else.
-        if (!SupportedVideoCodecs.Contains(VideoCodec, StringComparer.OrdinalIgnoreCase))
-            VideoCodec = "hevc";
-        // An unknown notification style falls back to the overlay default, same rationale as the
-        // codec: a typo must not stop the recorder, it just picks the default look.
-        if (!SupportedNotificationTypes.Contains(NotificationType, StringComparer.OrdinalIgnoreCase))
-            NotificationType = "overlay";
+        Check(nameof(VideoCodec), SupportedVideoCodecs.Contains(VideoCodec, StringComparer.OrdinalIgnoreCase),
+            () => VideoCodec = "hevc");
+        Check(nameof(NotificationType), SupportedNotificationTypes.Contains(NotificationType, StringComparer.OrdinalIgnoreCase),
+            () => NotificationType = "overlay");
+        if (string.IsNullOrWhiteSpace(MicrophoneDevice))
+            MicrophoneDevice = "default";
+
+        if (unusable.Count > 0)
+            report += $" No usable value for {string.Join(", ", unusable)}, so the default is in use.";
+
+        // The limit was set for another folder than the one in use now, and the quota deletes for good.
+        if (unusable.Contains(nameof(OutputFolder)) && MaxClipsFolderSizeGB > 0)
+        {
+            MaxClipsFolderSizeGB = 0;
+            report += " The clips storage limit is off until the folder is right.";
+        }
+
+        var bitrate = Math.Clamp(VideoBitrateMbps, MinVideoBitrateMbps, MaxVideoBitrateMbps);
+        if (bitrate != VideoBitrateMbps)
+        {
+            VideoBitrateMbps = bitrate;
+            report += $" VideoBitrateMbps goes from {MinVideoBitrateMbps} to {MaxVideoBitrateMbps}, so {bitrate} is in use.";
+        }
+
+        if (TryParseHotkey(ShortClipHotkey, out var shortKey) && TryParseHotkey(LongClipHotkey, out var longKey) && shortKey == longKey)
+            report += $" {ShortClipHotkey} is the key of both clips, so it saves the short one and the long one has none.";
+
+        return report.Length == 0 ? null : $"config.json:{report}";
     }
 
     /// <summary>
@@ -641,7 +655,9 @@ public sealed class ClippyConfig
     // Setting them on a separate JsonSerializerOptions would look right and do nothing, and the
     // commented config.example.json would then fail to load with a confusing parse error.
     ReadCommentHandling = JsonCommentHandling.Skip,
-    AllowTrailingCommas = true
+    AllowTrailingCommas = true,
+    // A null is a value of the wrong type like any other: reported, and its default used instead.
+    RespectNullableAnnotations = true
 )]
 [JsonSerializable(typeof(ClippyConfig))]
 public sealed partial class ClippyConfigContext : JsonSerializerContext;

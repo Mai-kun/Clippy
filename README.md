@@ -38,8 +38,9 @@ Grab `Clippy-Setup.exe` from the [releases page](https://github.com/Mai-kun/Clip
 Unzip anywhere and run `Clippy.exe`.
 
 ### 3. Linux (`Clippy-linux-x64.tar.gz`)
-Unpack the archive and run `./install.sh`. No sudo needed: it installs to `~/.local/share/Clippy`, symlinks `~/.local/bin/clippy`, adds the icon to the application menu and sets up autostart via `systemd --user`.
+Unpack the archive and run `./install.sh`. No sudo needed: it installs to `~/.local/share/Clippy`, symlinks `~/.local/bin/clippy`, adds the icon to the application menu and sets up autostart via `systemd --user`. To remove it, run `~/.local/share/Clippy/uninstall.sh`; your clips and settings stay.
 
+- **System:** the release is built on Ubuntu 24.04 (glibc 2.39), and an older system may not run it. The built-in capture uses the PipeWire and FDK AAC libraries (`libpipewire-0.3`, `libfdk-aac`); without them Clippy falls back to `gst-launch-1.0` and `ffmpeg`.
 - **Wayland:** works on KDE Plasma, Niri, Hyprland and other compositors — capture goes through the XDG ScreenCast Portal + PipeWire.
 - **Hardware encoding:** NVIDIA NVENC (`nvh265enc` / `nvh264enc`) via CUDA DMA — 0% CPU on video conversion.
 - **Tray icon:** a `StatusNotifierItem` in the system tray (left click saves a short clip, right click opens the menu).
@@ -73,7 +74,7 @@ Next to `Clippy.exe` you'll find `config.example.json` — a commented sample of
 | Parameter | Default | Description |
 |---|---|---|
 | `OutputFolder` | `clips` | Folder for saved clips |
-| `LogsFolder` | `logs` | Folder for debug logs (last 10 sessions kept) |
+| `LogsFolder` | `logs` | Folder for debug logs. At startup only the 10 newest session logs are kept; no other file in the folder is touched |
 | `ShortClipSeconds` | `30` | Short clip length (F8) |
 | `LongClipSeconds` | `180` | Long clip length (F9) |
 | `ShortClipHotkey` | `F8` | Short clip hotkey (F1–F12, NumPad 0–9) |
@@ -152,7 +153,7 @@ Double-click the tray icon next to the clock to open the clips folder (Windows);
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
 
-Settings apply on the fly and are saved to `config.json` automatically. Only the value you changed is written: your comments and manual edits stay. If the file has a mistake that makes it unreadable, Clippy says so, runs on the defaults, and keeps your file as `config.json.bad` before writing a new one.
+Settings apply on the fly and are saved to `config.json` automatically. Only the value you changed is written: your comments and manual edits stay. If the file has a mistake that makes it unreadable, Clippy says so, runs on the defaults, and keeps your file as `config.json.bad` before writing a new one. A single value that cannot be used is reported at startup and its default is used until you correct it.
 
 ---
 
@@ -181,7 +182,7 @@ Day to day you just click the shortcut. For automation and diagnostics:
 | `--encoder=NAME` | override the video encoder for this run (Windows) |
 | `--export-at=S` `--export-dur=S` | automatically cut a clip during a test recording |
 | `--smoke` | checks devices, tray, config, updates and sound one by one, without recording (Windows) |
-| `--test-parsers`, `--test-ring`, `--test-mp4`, `--test-audio-timeline`, `--test-card` | built-in self-tests for containers, the buffer, audio time stamps and the notification card |
+| `--test-parsers`, `--test-ring`, `--test-mp4`, `--test-audio-timeline`, `--test-card`, `--test-config` | built-in self-tests for containers, the buffer, audio time stamps, the notification card, and settings with quota, logs and updates |
 | `--test-nvenc-native` | 30-frame hardware test through direct NVENC in VRAM |
 
 ---
