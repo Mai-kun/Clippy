@@ -13,6 +13,13 @@
 #include <string.h>
 #include <stdio.h>
 
+// Pictures in a row that may fail to encode, a second of them in motion. After that the session is lost,
+// to a suspend for example, and only a new one helps.
+#define MAX_ENCODE_FAILURES 60
+
+// How long the start waits for a first picture. Only a stream that neither works nor fails takes it all.
+#define START_WAIT_SEC 3
+
 typedef struct {
     struct pw_thread_loop* loop;
     struct pw_context* context;
@@ -30,6 +37,8 @@ typedef struct {
     clippy_video_packet_cb callback;
     void* user_data;
 
+    int encode_failures; // in a row
+    int starting;        // clippy_pipewire_video_start is waiting to see how the stream turns out
     int active;
 } PipeWireVideoStream;
 
@@ -37,6 +46,25 @@ static double monotonic_seconds(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+}
+
+// This stream will deliver nothing more. During the start that is the answer the start is waiting for.
+// Later it is reported to the managed side, by the callback with no data. That runs on the loop thread,
+// so the managed side must only take a note: stopping the stream joins this very thread. Clearing active
+// makes it a one-time report and ends the repeats of the last picture, which would otherwise pass for a
+// live screen.
+static void stream_ended(PipeWireVideoStream* s) {
+    s->active = 0;
+    if (s->starting) pw_thread_loop_signal(s->loop, false);
+    else if (s->callback) s->callback(s->user_data, NULL, 0, 0, 0.0);
+}
+
+// Where the first picture fails there is no reason to expect anything of the second.
+static void picture_failed(PipeWireVideoStream* s, const char* what, int code) {
+    if (s->encode_failures++ == 0) {
+        fprintf(stderr, "[libclippy_linux] %s (code %d): %s\n", what, code, nvenc_cuda_last_error(s->nvenc));
+    }
+    if (s->pacing.last_picture == 0.0 || s->encode_failures >= MAX_ENCODE_FAILURES) stream_ended(s);
 }
 
 // Encodes one picture and hands it over. pixels NULL repeats the previous one.
@@ -47,11 +75,16 @@ static void encode_picture(PipeWireVideoStream* s, const uint8_t* pixels, uint32
 
     int res = nvenc_cuda_encode(s->nvenc, pixels, stride, frame_pacing_idr_due(&s->pacing, cur_time),
                                &bitstream, &bitstream_len, &is_keyframe);
-    if (res != 0) return;
+    if (res != 0) {
+        picture_failed(s, "a picture could not be encoded", res);
+        return;
+    }
 
+    s->encode_failures = 0;
     if (bitstream_len > 0) {
         frame_pacing_encoded(&s->pacing, cur_time, is_keyframe);
         if (s->callback) s->callback(s->user_data, bitstream, bitstream_len, is_keyframe, cur_time);
+        if (s->starting) pw_thread_loop_signal(s->loop, false);
     }
     nvenc_cuda_unlock_bitstream(s->nvenc);
 }
@@ -102,7 +135,7 @@ static void on_video_process(void* data) {
         }
     }
 
-    if (data_ptr && s->nvenc) {
+    if (data_ptr) {
         uint32_t stride = buf->datas[0].chunk->stride;
         if (stride == 0) stride = s->width * 4;
         uint32_t offset = buf->datas[0].chunk->offset;
@@ -112,16 +145,15 @@ static void on_video_process(void* data) {
         if (mapped) {
             munmap(data_ptr, map_size);
         }
+    } else {
+        picture_failed(s, "a picture came without readable pixels", 0);
     }
 
     pw_stream_queue_buffer(s->stream, b);
 }
 
-// The callback with no data tells the managed side that this stream will deliver nothing more. It
-// runs on the loop thread, so the managed side must only take a note: stopping the stream joins
-// this very thread. Clearing active makes it a one-time report and ends the repeats of the last
-// picture, which would otherwise pass for a live screen. A stream that is being stopped has active
-// cleared already: destroying it ends in UNCONNECTED too, and nobody needs to hear about that.
+// A stream that is being stopped has active cleared already: destroying it ends in UNCONNECTED too, and
+// nobody needs to hear about that.
 static void on_video_state_changed(void* data, enum pw_stream_state old, enum pw_stream_state state, const char* error) {
     (void)old;
     PipeWireVideoStream* s = (PipeWireVideoStream*)data;
@@ -131,8 +163,7 @@ static void on_video_state_changed(void* data, enum pw_stream_state old, enum pw
     } else if (s->active && (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)) {
         fprintf(stderr, "[libclippy_linux] Video Stream %s: %s\n",
                 state == PW_STREAM_STATE_ERROR ? "ERROR" : "UNCONNECTED", error ? error : "no reason given");
-        s->active = 0;
-        if (s->callback) s->callback(s->user_data, NULL, 0, 0, 0.0);
+        stream_ended(s);
     }
 }
 
@@ -255,8 +286,23 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
         pw_loop_update_timer(pw_thread_loop_get_loop(s->loop), s->keepalive_timer, &period, &period, false);
     }
 
+    // Connecting only starts the negotiation, and nothing that goes wrong from here on is an error of
+    // the call above. So the outcome is awaited: the caller has other ways to capture and tries them
+    // only when this returns a failure. The wait releases the lock, and the loop thread goes on. A stream
+    // that runs without a picture is taken for a still screen whose compositor waits for a change.
     s->active = 1;
+    s->starting = 1;
+    while (s->active && s->pacing.last_picture == 0.0) {
+        if (pw_thread_loop_timed_wait(s->loop, START_WAIT_SEC) != 0) break;
+    }
+    s->starting = 0;
+    int alive = s->active && (s->pacing.last_picture > 0.0 ||
+                              pw_stream_get_state(s->stream, NULL) == PW_STREAM_STATE_STREAMING);
     pw_thread_loop_unlock(s->loop);
+    if (!alive) {
+        clippy_pipewire_video_stop(s);
+        return -10;
+    }
 
     *out_stream = s;
     return 0;

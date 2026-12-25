@@ -20,6 +20,9 @@ int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int
 
 void nvenc_cuda_unlock_bitstream(void* ctx);
 
+// What the driver has to say about the last call that failed. Never NULL.
+const char* nvenc_cuda_last_error(void* ctx);
+
 void nvenc_cuda_destroy(void* ctx);
 
 #ifdef __cplusplus

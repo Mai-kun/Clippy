@@ -503,6 +503,12 @@ void nvenc_cuda_unlock_bitstream(void* ctx) {
     }
 }
 
+const char* nvenc_cuda_last_error(void* ctx) {
+    NvencCudaState* s = (NvencCudaState*)ctx;
+    const char* text = s && s->encoder ? s->nvenc.nvEncGetLastErrorString(s->encoder) : NULL;
+    return text ? text : "";
+}
+
 void nvenc_cuda_destroy(void* ctx) {
     if (!ctx) return;
     NvencCudaState* s = (NvencCudaState*)ctx;
