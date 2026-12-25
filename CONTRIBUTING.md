@@ -27,7 +27,8 @@ For day-to-day development a plain `dotnet build` is enough and much faster than
 
 ## Self-tests
 
-Run these from the publish (or build) output directory; every one must exit with code 0:
+Run these from the build output directory, for example
+`src/bin/Release/net10.0-windows10.0.26100.0/win-x64`; every one must exit with code 0:
 
 ```powershell
 foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--smoke') {
@@ -45,7 +46,8 @@ its output nor its exit code. On Linux run `./Clippy --test-ring` and so on; `--
   clip names, storage limit, sound. It does **not** record. After a change in capture, encoding or
   export, also save a clip and play it.
 - `--test-mp4` shells out to `ffprobe` and skips its deepest checks without it, so make sure
-  `ffmpeg`/`ffprobe` are on your `PATH`.
+  `ffmpeg`/`ffprobe` are on your `PATH`. The recording it reads is not published: to run it from
+  `publish/`, copy `src/Tests/mp4-selftest-*` there first.
 - `--test-nvenc-native` requires an NVIDIA GPU; skip it only if you genuinely cannot run it.
 
 ## Guidelines
