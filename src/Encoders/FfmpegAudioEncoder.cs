@@ -346,7 +346,8 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
             throw new InvalidOperationException("Audio ffmpeg did not exit within 30s and was killed.");
         }
 
-        // Same lock discipline as FfmpegVideoEncoder: the stderr reader thread writes debugLog.
+        // Same as in FfmpegVideoEncoder: the stderr reader thread writes debugLog and has to be done with it.
+        process.WaitForExit();
         lock (debugLog)
         {
             timingLog.Dispose();
@@ -355,7 +356,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
 
         if (process.ExitCode != 0)
         {
-            var errors = File.ReadAllLines(debugLogPath)
+            var errors = LogPaths.ReadBack(debugLogPath)
                 .Where(line => line.Contains("Error", StringComparison.OrdinalIgnoreCase))
                 .Take(3);
             throw new InvalidOperationException(

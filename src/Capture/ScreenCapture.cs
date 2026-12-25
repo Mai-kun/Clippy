@@ -648,12 +648,26 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         this.config = config ?? ClippyConfig.Load();
         this.outputDirectory = outputDirectory;
-        Directory.CreateDirectory(outputDirectory);
 
         // Beside the clips, not inside them, and rotated before anything writes: a user who leaves
         // Clippy running for months should not have to know what a .timing.csv is.
         logsDirectory = LogPaths.ResolveDirectory(this.config);
-        Directory.CreateDirectory(logsDirectory);
+
+        // Neither folder is worth not recording for. A drive that is missing now may be back when a clip
+        // is saved, and the save creates the folder again, or says that it cannot.
+        foreach (var directory in new[] { outputDirectory, logsDirectory })
+        {
+            try
+            {
+                Directory.CreateDirectory(directory);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                var problem = $"Recording: could not create the folder {directory} ({ex.Message}).";
+                Console.WriteLine(problem);
+                UpdateService.LogDiagnostic(problem);
+            }
+        }
         LogPaths.Rotate(logsDirectory);
 
         if (!GraphicsCaptureSession.IsSupported())

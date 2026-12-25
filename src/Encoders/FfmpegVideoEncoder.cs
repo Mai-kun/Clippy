@@ -554,27 +554,13 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             timingLog.Dispose();
             debugLog.Dispose();
         }
-        // Reading it back must not be able to fail the teardown: a missing or unreadable log is a
-        // nuisance, whereas throwing here would mask the exit code that actually explains why ffmpeg
-        // stopped. The message below then simply has nothing to quote.
-        string stderr = "";
-        try
-        {
-            stderr = File.Exists(debugLogPath)
-                ? string.Join(Environment.NewLine, File.ReadAllLines(debugLogPath))
-                : "";
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Console.WriteLine($"ffmpeg log {debugLogPath} could not be read: {ex.GetType().Name}.");
-        }
 
+        // The last lines are where ffmpeg says why it stopped; all of them are thousands.
         if (process.ExitCode != 0)
-            throw new InvalidOperationException($"ffmpeg exited with {process.ExitCode}: {stderr}");
+            throw new InvalidOperationException(
+                $"ffmpeg exited with {process.ExitCode}: {string.Join(Environment.NewLine, LogPaths.ReadBack(debugLogPath).TakeLast(20))}");
 
-        if (stderr.Length > 0)
-            Console.WriteLine($"ffmpeg log: {debugLogPath}");
-
+        Console.WriteLine($"ffmpeg log: {debugLogPath}");
         process.Dispose();
     }
 }

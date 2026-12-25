@@ -33,6 +33,7 @@ internal static class ConfigSelfTest
         failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
         failures += Check("Clip naming: ISO stamp sorts chronologically and never collides", ClipNaming);
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
+        failures += Check("Logs: a session log that cannot be written is given up quietly", LogThatCannotBeWritten);
         failures += Check("Logs: threads that log at once lose no line", LogTogether);
         failures += Check("Logs: a crash is recorded although the disk or the console failed before", CrashLogKeepsTrying);
         failures += Check("Logs: rotation removes our own old logs and nothing else", LogRotation);
@@ -446,6 +447,40 @@ internal static class ConfigSelfTest
             Directory.Delete(folder, recursive: true);
         }
     }
+
+    /// <summary>
+    /// ffmpeg's lines arrive where an exception ends the process, so neither a folder that cannot be
+    /// created nor a disk that stops taking data in the middle may cause one.
+    /// </summary>
+    private static void LogThatCannotBeWritten() => InFolder(folder =>
+    {
+        // No folder can be created where a file is.
+        var file = Path.Combine(folder, "file");
+        File.WriteAllText(file, "");
+        using (var writer = LogPaths.CreateCapped(LogPaths.Resolve(Path.Combine(file, "logs"), "clip.mp4", ".log")))
+            writer.WriteLine("lost");
+
+        var path = OperatingSystem.IsWindows() ? Path.Combine(folder, "session.log") : "/dev/full";
+        using (var writer = LogPaths.CreateCapped(path))
+        {
+            // A lock held through another handle fails the write there, as a full disk would.
+            FileStream? reader = null;
+            if (OperatingSystem.IsWindows())
+            {
+                writer.WriteLine("kept");
+                reader = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                reader.Lock(0, long.MaxValue);
+            }
+
+            writer.WriteLine("lost");
+            reader?.Dispose();
+            writer.WriteLine("lost as well, so that the log has no hole in it");
+        }
+
+        if (OperatingSystem.IsWindows())
+            Expect(string.Join('|', LogPaths.ReadBack(path)), "kept", "lines in the log");
+        Expect(LogPaths.ReadBack(Path.Combine(folder, "no such file")).Length, 0, "lines of a missing log");
+    });
 
     private static void LogTogether() => InFolder(folder =>
     {
