@@ -75,6 +75,9 @@
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
     <Compile Remove="Capture\ScreenCapture.cs" />
     <Compile Remove="Capture\AudioCapture.cs" />
+    <Compile Remove="Capture\AudioLevels.cs" />
+    <Compile Remove="Capture\AudioTimeline.cs" />
+    <Compile Remove="Capture\PcmFormat.cs" />
     <Compile Remove="Encoders\EncoderInterfaces.cs" />
     <Compile Remove="Encoders\FfmpegAudioEncoder.cs" />
     <Compile Remove="Encoders\FfmpegStartupGate.cs" />
