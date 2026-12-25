@@ -956,20 +956,15 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
         try
         {
-            // Closing ffmpeg's stdin makes it finalise and flush the elementary stream, exactly as
-            // the Windows encoder's teardown does. The gst side dies with the pipe.
-            if (ffmpeg is { HasExited: false } process)
+            // Nothing is lost by it: a raw elementary stream has no end to write.
+            foreach (var child in new[] { ffmpeg, gst })
             {
-                try { process.StandardInput.Close(); } catch (Exception) { /* already gone */ }
-                if (!process.WaitForExit(3000))
-                    try { process.Kill(entireProcessTree: true); } catch (Exception) { /* already gone */ }
-            }
-            if (gst is { HasExited: false } g)
-            {
+                if (child is not { HasExited: false })
+                    continue;
                 try
                 {
-                    g.Kill(entireProcessTree: true);
-                    g.WaitForExit(3000); // reap: a killed-but-unwaited child stays a zombie
+                    child.Kill(entireProcessTree: true);
+                    child.WaitForExit(3000); // reap: a killed-but-unwaited child stays a zombie
                 }
                 catch (Exception) { /* already gone */ }
             }
