@@ -1007,6 +1007,9 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         lock (sync)
         {
+            // The teardown closes the capture as well, and it does not take the lock for that.
+            if (disposed)
+                return;
             recovery.Begin(stopwatch.Elapsed.TotalSeconds);
 
             // Before the textures and the device go: the direct encoder has one of them registered.
