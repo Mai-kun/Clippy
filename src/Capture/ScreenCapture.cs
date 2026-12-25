@@ -627,10 +627,18 @@ internal sealed partial class ScreenCapture : IDisposable
             videoRing = new RingBuffer(RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
             audioRing = new RingBuffer(RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
 
-            RestartVideoPipeline(videoWidth, videoHeight);
-
-            Console.WriteLine($"Encoding {videoWidth}x{videoHeight} into ring, " +
-                (withAudio ? "with audio" : "no audio") + $" (RAM {RamHeadSeconds:F0}s, disk to {DiskSpooler.ReplayHistorySeconds(config):F0}s).");
+            try
+            {
+                RestartVideoPipeline(videoWidth, videoHeight);
+                Console.WriteLine($"Encoding {videoWidth}x{videoHeight} into ring, " +
+                    (withAudio ? "with audio" : "no audio") + $" (RAM {RamHeadSeconds:F0}s, disk to {DiskSpooler.ReplayHistorySeconds(config):F0}s).");
+            }
+            catch (InvalidOperationException ex) when (tray is not null)
+            {
+                // The player has been told why. A new driver or an ffmpeg.exe can come while the icon is
+                // there, and CheckCaptureHealth goes on trying.
+                Report($"Video: no encoder can be started: {ex.Message}");
+            }
         }
 
             session!.StartCapture();
@@ -1181,6 +1189,15 @@ internal sealed partial class ScreenCapture : IDisposable
         catch (InvalidOperationException ex)
         {
             recovery.NoEncoder(stopwatch.Elapsed.TotalSeconds);
+            if (!noEncoderShown)
+            {
+                noEncoderShown = true;
+                NotificationCenter.Info("Not Recording",
+                    refusal.Length == 0 ? "The chosen encoder needs ffmpeg.exe next to Clippy.exe"
+                    : FfmpegVideoEncoder.NvidiaDriverPresent() ? refusal
+                    : "It takes an NVIDIA card, or ffmpeg.exe next to Clippy.exe");
+            }
+
             if (refusal.Length == 0)
                 throw;
 
@@ -1222,6 +1239,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
     private bool codecSwapShown;
     private string reportedRefusal = "";
+    private bool noEncoderShown;
 
     // What CopyTextureToCpu copies through and into.
     private ID3D11Texture2D? stagingTexture;
