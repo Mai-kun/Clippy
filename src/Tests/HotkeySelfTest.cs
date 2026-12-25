@@ -54,11 +54,18 @@ internal static class HotkeySelfTest
 
         long now = 1_000_000;
         void Press(int message, int vk) => hotkeys.OnKey(message, vk, now);
+        int Saved()
+        {
+            lock (saved)
+                return saved.Count;
+        }
+
+        // A busy machine may take its time over a clip; one too many gets a moment to show up.
         void ExpectSaved(int count, string label)
         {
+            SpinWait.SpinUntil(() => Saved() >= count, TimeSpan.FromSeconds(10));
             while (exported.WaitOne(60)) { }
-            lock (saved)
-                Expect(saved.Count, count, label);
+            Expect(Saved(), count, label);
         }
 
         // Given time to export between repeats, as a real hold does: repeats that arrive during an
@@ -85,6 +92,7 @@ internal static class HotkeySelfTest
         // With Alt held the messages are the SYS ones.
         now += 50;
         Hold(sysDown, f8);
+        ExpectSaved(3, "clips from Alt and a held key");
         Press(sysUp, f8);
         now += 50;
         Press(down, f8);
