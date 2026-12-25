@@ -179,6 +179,11 @@ internal sealed class Mp4Writer
         var audioOffset = videoOffset + videoSizes.Sum(size => (long)size);
         var end = audioOffset + audioSizes.Sum(size => (long)size);
 
+        // Offsets and durations have 32 bits in the boxes written here, which is 4 GB and 71 minutes.
+        // Beyond that they would wrap, and the file would be broken without anyone being told.
+        if (end > uint.MaxValue || Math.Max(DurationOf(timesMicroseconds), DurationOf(audioTimes)) > uint.MaxValue)
+            throw new InvalidOperationException("The clip is larger than 4 GB or longer than 70 minutes. Choose a shorter one or a lower bitrate.");
+
         output.Write(ftyp);
         WriteMdat(output, (uint)(end - ftyp.Length));
         output.Write(BuildMoov(videoSizes, (uint)videoOffset, audioSizes, (uint)audioOffset));

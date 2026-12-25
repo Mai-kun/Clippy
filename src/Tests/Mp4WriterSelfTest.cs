@@ -24,6 +24,7 @@ internal static class Mp4WriterSelfTest
         failures += Check("mp4: mutation check (halved timestamps must fail)", PtsMutationIsCaught, deep);
         failures += Check("mp4: two-track box structure", TwoTrackBoxStructure, always: true);
         failures += Check("mp4: mdat size accounting", MdatSizeAccounting, always: true);
+        failures += Check("mp4: a clip past 4 GB or 71 minutes is refused, not broken", RefusesWhatDoesNotFit, always: true);
         failures += Check("mp4: both tracks survive in one file", BothTracksSurvive, deep);
         failures += Check("mp4: audio PTS match the capture clock", AudioPtsMatch, deep);
         failures += Check("mp4: audio mutation check (halved timestamps must fail)", AudioMutationIsCaught, deep);
@@ -299,6 +300,28 @@ internal static class Mp4WriterSelfTest
 
         if (declaredMdat < 8 || mdatStart + declaredMdat > bytes.Length)
             return $"mdat declares {declaredMdat} bytes but the file is only {bytes.Length} long";
+
+        return null;
+    }
+
+    private static string? RefusesWhatDoesNotFit()
+    {
+        // The writer keeps references, so four gigabytes of video are the same 64 MB over and over.
+        var picture = new byte[64 * 1024 * 1024];
+        foreach (var (pictures, seconds) in new[] { (64, 1.0), (2, 4300.0) })
+        {
+            var writer = new Mp4Writer();
+            for (var i = 0; i < pictures; i++)
+                writer.AddVideoSample([picture], i * seconds, isKeyframe: true);
+            try
+            {
+                writer.Build();
+                return $"{pictures} pictures of 64 MB, {seconds} s apart, were written";
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("4 GB"))
+            {
+            }
+        }
 
         return null;
     }
