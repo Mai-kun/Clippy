@@ -297,6 +297,10 @@ int Nvenc_Open(void* pD3DDevice, int width, int height, int fps, int bitrateBps,
     // the decision, and HEVC in particular rejects every frame when it is asked otherwise.
     init.enablePTD = 1;
     init.enableEncodeAsync = 0;   // synchronous: completionEvent stays NULL below
+    // The other way a picture ends up in several slices. Left on automatic, the driver shares each 4K
+    // HEVC picture between the engines of a GPU that has more than one, a slice for each. H.264 has no
+    // such mode.
+    if (hevc) init.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
     init.encodeConfig = config;
     st = c->api.nvEncInitializeEncoder(c->encoder, &init);
     if (st != NV_ENC_SUCCESS) { SetApiError(c, "nvEncInitializeEncoder", st); Nvenc_Close(c); return -7; }

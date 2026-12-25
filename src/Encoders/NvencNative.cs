@@ -85,8 +85,6 @@ internal static unsafe partial class NvencNative
 /// <summary>The <c>--test-nvenc-native</c> spike.</summary>
 internal static unsafe class NvencNativeSpike
 {
-    private const int Width = 1280;
-    private const int Height = 720;
     private const int Fps = 30;
     private const int Frames = 30;
     private const int Bitrate = 8_000_000;
@@ -98,7 +96,7 @@ internal static unsafe class NvencNativeSpike
     {
         var api = NvencNative.MaxVersion();
         Console.WriteLine($"clippy_nvenc.dll, built against NVENC API {api & 0xFFFFFF}.{api >> 24}");
-        Console.WriteLine($"target {Width}x{Height} @ {Fps}fps, {Bitrate / 1_000_000} Mbit/s, {Frames} frames");
+        Console.WriteLine($"target {Fps}fps, {Bitrate / 1_000_000} Mbit/s, {Frames} frames");
         Console.WriteLine();
 
         D3D11.D3D11CreateDevice(
@@ -107,13 +105,26 @@ internal static unsafe class NvencNativeSpike
             out ID3D11Device device, out _, out ID3D11DeviceContext context).CheckError();
         Console.WriteLine("[ok] D3D11 device created");
 
+        // HEVC is the default codec. At 4K a GPU with several encoder engines would share one picture
+        // between them unless it is told not to.
+        var passed = true;
+        foreach (var (width, height, hevc) in new[] { (1280, 720, false), (1280, 720, true), (3840, 2160, true) })
+            passed &= Encode(device, context, width, height, hevc);
+        return passed ? 0 : 1;
+    }
+
+    private static bool Encode(ID3D11Device device, ID3D11DeviceContext context, int width, int height, bool hevc)
+    {
+        var codec = $"{(hevc ? "HEVC" : "H.264")} {width}x{height}";
+        Console.WriteLine();
+
         // CPU_ACCESS_WRITE so the pattern can be pushed straight into the texture. NVENC reads the
         // texture where it already sits, so nothing is uploaded twice and there is no staging copy --
         // that was the point of dropping the media-foundation path.
         var desc = new Texture2DDescription
         {
-            Width = Width,
-            Height = Height,
+            Width = (uint)width,
+            Height = (uint)height,
             MipLevels = 1,
             ArraySize = 1,
             Format = Vortice.DXGI.Format.B8G8R8A8_UNorm,
@@ -122,20 +133,10 @@ internal static unsafe class NvencNativeSpike
             BindFlags = BindFlags.None,
             CPUAccessFlags = CpuAccessFlags.Write,
         };
-        ID3D11Texture2D texture = device.CreateTexture2D(desc);
-        Console.WriteLine("[ok] BGRA texture created");
+        using ID3D11Texture2D texture = device.CreateTexture2D(desc);
 
-        var h264 = Encode(device, context, texture, hevc: false);
-        var hevc = Encode(device, context, texture, hevc: true); // the default codec
-        return h264 && hevc ? 0 : 1;
-    }
-
-    private static bool Encode(ID3D11Device device, ID3D11DeviceContext context, ID3D11Texture2D texture, bool hevc)
-    {
-        var codec = hevc ? "HEVC" : "H.264";
-        Console.WriteLine();
         void* ctx = null;
-        int rc = NvencNative.Open((void*)device.NativePointer, Width, Height, Fps, Bitrate, hevc, &ctx);
+        int rc = NvencNative.Open((void*)device.NativePointer, width, height, Fps, Bitrate, hevc, &ctx);
         if (rc != 0)
         {
             Console.WriteLine($"[FAIL] {codec}: Nvenc_Open returned {rc}: {NvencNative.ErrorText}");
@@ -159,7 +160,7 @@ internal static unsafe class NvencNativeSpike
 
         for (int i = 0; i < Frames; i++)
         {
-            DrawFrame(context, texture, i);
+            DrawFrame(context, texture, width, height, i);
 
             int isKey = 0;
             int written;
@@ -209,7 +210,7 @@ internal static unsafe class NvencNativeSpike
         fixed (byte* dst = outBuf)
         {
             int ignored = 0;
-            DrawFrame(context, texture, Frames);
+            DrawFrame(context, texture, width, height, Frames);
             tooSmall = NvencNative.Encode(ctx, (void*)texture.NativePointer, 0, dst, 64, &ignored, forceIdr: true);
             tooSmallError = NvencNative.ErrorText;
         }
@@ -245,17 +246,17 @@ internal static unsafe class NvencNativeSpike
     /// the interesting behaviour is what happens when there is real work for the encoder, and a
     /// near-empty frame also hides ordering bugs because every frame looks identical.
     /// </remarks>
-    private static void DrawFrame(ID3D11DeviceContext context, ID3D11Texture2D texture, int frame)
+    private static void DrawFrame(ID3D11DeviceContext context, ID3D11Texture2D texture, int width, int height, int frame)
     {
         // MapMode.Write, not WriteDiscard: WriteDiscard is only legal on a dynamic texture, and this
         // one has to be staging. A dynamic texture would live in system memory, which NVENC cannot
         // read as a D3D texture -- the whole point of this path is that the pixels never leave VRAM.
         var mapping = context.Map(texture, 0, MapMode.Write, MapFlags.None);
         int shift = frame * 4;
-        for (int y = 0; y < Height; y++)
+        for (int y = 0; y < height; y++)
         {
             var row = (uint*)(mapping.DataPointer + (nint)y * mapping.RowPitch);
-            for (int x = 0; x < Width; x++)
+            for (int x = 0; x < width; x++)
             {
                 // B, G, R, A -- BGRA byte order.
                 byte b = (byte)((x + shift) & 0xFF);

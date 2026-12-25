@@ -283,6 +283,9 @@ int nvenc_cuda_create(int width, int height, int fps, int bitrate_bps, int is_he
     initParams.frameRateNum = s->fps;
     initParams.frameRateDen = 1;
     initParams.enablePTD = 1;
+    // Left on automatic, a GPU with several engines shares each 4K HEVC picture between them, a slice
+    // for each, and the export would write every slice as a picture. H.264 has no such mode.
+    if (is_hevc) initParams.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
 
     NV_ENC_PRESET_CONFIG presetCfg;
     memset(&presetCfg, 0, sizeof(presetCfg));
