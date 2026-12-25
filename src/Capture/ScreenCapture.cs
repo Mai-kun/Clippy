@@ -1106,14 +1106,13 @@ internal sealed partial class ScreenCapture : IDisposable
                 // The time is the frame's OWN SystemRelativeTime -- the QPC at which the compositor
                 // rendered it -- not the moment OnFrameArrived runs. Taking the arrival time stamps
                 // every frame later than it really appeared, by however long the event dispatch and
-                // the GPU copy took, and that lands directly on the A/V offset. SystemRelativeTime is
-                // 100 ns units from boot, the same 10 MHz scale as the audio's qpcPosition, so the
-                // stopwatch origin is subtracted once and both tracks share one hardware clock.
+                // the GPU copy took, and that lands directly on the A/V offset. Like the audio's
+                // qpcPosition it is that clock in real time (100 ns units), not in counter ticks, so
+                // the stopwatch origin is subtracted once and both tracks share one hardware clock.
                 if (encoder is null)
                     return;
 
-                var frameQpcSeconds = frame.SystemRelativeTime.Ticks / (double)System.Diagnostics.Stopwatch.Frequency;
-                EncodeFrame(encoder, frame, frameQpcSeconds - masterZeroSeconds, frame.SystemRelativeTime.TotalMilliseconds);
+                EncodeFrame(encoder, frame, frame.SystemRelativeTime.TotalSeconds - masterZeroSeconds, frame.SystemRelativeTime.TotalMilliseconds);
 
                 // The first write is what lets ffmpeg finish probing and open its input; only then is
                 // it meaningful to wait for readiness. Both processes are confirmed up before any

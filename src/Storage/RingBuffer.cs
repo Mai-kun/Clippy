@@ -37,29 +37,32 @@ internal sealed class RingBuffer
         this.isVideo = isVideo;
     }
 
-    public int Count => packets.Count - head;
+    /// <summary>
+    /// The two encoders' drain threads push here while an export may be slicing at the same time,
+    /// so every access to the list is serialised, the one-line properties included: a trim moves the
+    /// list under them.
+    /// </summary>
+    private readonly object gate = new();
 
-    public double OldestSeconds => Count > 0 ? packets[head].CaptureClockSeconds : 0;
+    public int Count
+    {
+        get { lock (gate) return packets.Count - head; }
+    }
 
-    public double NewestSeconds => Count > 0 ? packets[^1].CaptureClockSeconds : 0;
+    public double OldestSeconds
+    {
+        get { lock (gate) return Count > 0 ? packets[head].CaptureClockSeconds : 0; }
+    }
+
+    public double NewestSeconds
+    {
+        get { lock (gate) return Count > 0 ? packets[^1].CaptureClockSeconds : 0; }
+    }
 
     public IReadOnlyList<StoredPacket> Packets
     {
-        get
-        {
-            var view = new List<StoredPacket>(Count);
-            for (var i = head; i < packets.Count; i++)
-                view.Add(packets[i]);
-            return view;
-        }
+        get { lock (gate) return packets.GetRange(head, Count); }
     }
-
-    /// <summary>
-    /// The two encoders' drain threads push here while an export may be slicing at the same time,
-    /// so every access to the list is serialised. Slice returns the ring's own StoredPacket objects
-    /// (callers must not release them), which is why the lock can only cover the list traversal.
-    /// </summary>
-    private readonly object gate = new();
 
     /// <summary>Copies data directly from a span into a pooled packet buffer.</summary>
     public void Push(ReadOnlySpan<byte> data, double captureClockSeconds, bool isKeyframe)

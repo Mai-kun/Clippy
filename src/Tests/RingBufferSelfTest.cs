@@ -23,6 +23,7 @@ internal static class RingBufferSelfTest
         failures += Check("slice: honours the requested range", SliceRespectsRange);
         failures += Check("buffer: padding past Length never leaks", PaddingDoesNotLeak);
         failures += Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
+        failures += Check("buffer: oldest and newest time read during pushes", ConcurrentPushAndTimes);
         failures += Check("pool: fine-grained buckets minimize slack and reuse buffers", PacketBufferPoolReuseAndSlack);
         failures += Check("pool: trim drops cached buffers", PacketBufferPoolTrim);
         failures += Check("spool: evicted packets survive on disk and rejoin the head", SpoolRoundTripsEvictedPackets);
@@ -66,6 +67,44 @@ internal static class RingBufferSelfTest
         var before = Volatile.Read(ref slices);
         while (Volatile.Read(ref slices) == before && slicer.IsAlive)
             Thread.Yield();
+    }
+
+    /// <summary>
+    /// The export log and the memory trim read these while the drain thread pushes. The trim keeps
+    /// moving the list, and a read that lands in the middle of it is past the end of the list, or
+    /// returns a time the ring never held.
+    /// </summary>
+    private static string? ConcurrentPushAndTimes()
+    {
+        const int Packets = 400_000;
+        var ring = new RingBuffer(1.0, isVideo: true);
+        ring.Push(Rented(), 64, 1, true);
+        var pusher = new Thread(() =>
+        {
+            for (var i = 1; i < Packets; i++)
+                ring.Push(Rented(), 64, 1 + (i / Fps), i % 5 == 0);
+        });
+        pusher.Start();
+
+        string? error = null;
+        var reads = 0;
+        try
+        {
+            for (; pusher.IsAlive && error is null; reads++)
+            {
+                var oldest = ring.OldestSeconds;
+                var newest = ring.NewestSeconds;
+                var count = ring.Count;
+                if (oldest < 1 || newest < oldest || count is < 1 or > 32)
+                    error = $"{count} packets from {oldest} to {newest}";
+            }
+        }
+        catch (Exception ex)
+        {
+            error = $"a read failed with {ex.GetType().Name}";
+        }
+        pusher.Join();
+        return error ?? (reads < 1000 ? $"only {reads} reads overlapped, the test proves nothing" : null);
     }
 
     /// <summary>
