@@ -324,6 +324,19 @@ int nvenc_cuda_create(int width, int height, int fps, int bitrate_bps, int is_he
         config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
     }
 
+    // Tells the player which colours these are, so that it does not have to guess. NVENC converts the
+    // RGB picture itself. Unlabelled, an RTX 5080 made it BT.601 at 640x384 and BT.709 from 1024x576
+    // up; naming the matrix here made it BT.709 at every size.
+    NV_ENC_CONFIG_H264_VUI_PARAMETERS* vui = is_hevc ? &config.encodeCodecConfig.hevcConfig.hevcVUIParameters
+                                                     : &config.encodeCodecConfig.h264Config.h264VUIParameters;
+    vui->videoSignalTypePresentFlag = 1;
+    vui->videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+    vui->videoFullRangeFlag = 0;
+    vui->colourDescriptionPresentFlag = 1;
+    vui->colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    vui->transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+    vui->colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+
     initParams.encodeConfig = &config;
 
     if (s->nvenc.nvEncInitializeEncoder(s->encoder, &initParams) != NV_ENC_SUCCESS) {

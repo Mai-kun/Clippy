@@ -215,6 +215,7 @@ internal static unsafe class NvencNativeSpike
             tooSmallError = NvencNative.ErrorText;
         }
         bool tooSmallReported = tooSmall == 0 && tooSmallError.Contains("does not fit");
+        bool coloursLabelled = SaysBt709(NvencNative.GetSequenceParams(ctx));
 
         NvencNative.Close(ctx);
         Console.WriteLine("[ok] session closed");
@@ -225,17 +226,37 @@ internal static unsafe class NvencNativeSpike
         Console.WriteLine($"bytes encoded   {totalBytes:N0}   (mean {totalBytes / Math.Max(1, framesOut):N0} per frame)");
         Console.WriteLine($"bitrate actual  {totalBytes * 8.0 * Fps / Frames:N0} bit/s");
         Console.WriteLine($"NAL units       {nalCount}   (pictures: {pictureNalCount})");
+        Console.WriteLine($"colours         {(coloursLabelled ? "labelled BT.709" : "NOT labelled")}");
         Console.WriteLine($"small buffer    {(tooSmallReported ? "reported" : "NOT reported")}: {tooSmallError}");
 
         Console.WriteLine();
         // Exactly two: the opening IDR and the forced one, which also restarts the driver's own period.
         // One picture NAL per frame: the export writes every one of them as a picture of its own.
         bool pass = framesOut == Frames && pictureNalCount == Frames && keyframes == 2 && forcedIdrHonoured
-                    && tooSmallReported;
+                    && tooSmallReported && coloursLabelled;
         Console.WriteLine(pass
             ? $"[PASS] {codec}: {framesOut}/{Frames} frames encoded, {nalCount} NAL units parsed by AnnexBParser"
             : $"[FAIL] {codec}: see the counts above");
         return pass;
+    }
+
+    /// <summary>
+    /// Looks for BT.709 in limited range, the way an SPS spells it: signal type present, format 5, range 0,
+    /// description present, then primaries, transfer and matrix as one byte each. It can start at any bit.
+    /// </summary>
+    private static bool SaysBt709(ReadOnlySpan<byte> parameterSets)
+    {
+        const uint label = 0b1_101_0_1_00000001_00000001_00000001;
+        uint window = 0;
+        foreach (var value in parameterSets)
+        {
+            for (int bit = 7; bit >= 0; bit--)
+            {
+                window = (window << 1 | (uint)(value >> bit & 1)) & 0x3FFFFFFF;
+                if (window == label) return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>
