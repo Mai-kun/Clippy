@@ -38,7 +38,7 @@ typedef struct NvencContext
     void* encoder;
     void* bitstream;            // one is enough: every picture is collected before the next is submitted
     void* registered;
-    ID3D11Texture2D* texture;   // kept so a re-register is only done when the texture actually changes
+    ID3D11Texture2D* texture;   // the registered one, held by a reference of ours for as long as it is
     int width;
     int height;
 } NvencContext;
@@ -349,19 +349,27 @@ int Nvenc_Open(void* pD3DDevice, int width, int height, int fps, int bitrateBps,
 // Encode
 // ---------------------------------------------------------------------------
 
+static void Unregister(NvencContext* c)
+{
+    if (!c->registered) return;
+    c->api.nvEncUnregisterResource(c->encoder, c->registered);
+    c->texture->lpVtbl->Release(c->texture);
+    c->registered = NULL;
+    c->texture = NULL;
+}
+
 // Registers the texture unless it is the one of the previous picture. The frame pool rotates through
 // its textures, so in motion this runs on nearly every picture. That costs about 0.03 ms, less than a
 // cache of registrations is worth, and it is safe because no picture is in flight any more:
 // Nvenc_EncodeTexture collects each one before it returns.
+//
+// The driver takes no reference to a registered texture. Without ours the capture can free it, and the
+// next texture can get the same address: that one would pass for the registered one, and the driver
+// then fails on it or never returns.
 static int EnsureRegistered(NvencContext* c, void* pD3DTexture)
 {
     if (c->registered && c->texture == pD3DTexture) return 0;
-
-    if (c->registered)
-    {
-        c->api.nvEncUnregisterResource(c->encoder, c->registered);
-        c->registered = NULL;
-    }
+    Unregister(c);
 
     ID3D11Texture2D* tex = (ID3D11Texture2D*)pD3DTexture;
 
@@ -391,6 +399,7 @@ static int EnsureRegistered(NvencContext* c, void* pD3DTexture)
 
     c->registered = rp.registeredResource;
     c->texture = tex;
+    tex->lpVtbl->AddRef(tex);
     return 0;
 }
 
@@ -492,7 +501,7 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t ts,
 void Nvenc_Close(NvencContext* c)
 {
     if (!c) return;
-    if (c->registered) c->api.nvEncUnregisterResource(c->encoder, c->registered);
+    Unregister(c);
     if (c->bitstream) c->api.nvEncDestroyBitstreamBuffer(c->encoder, c->bitstream);
     if (c->encoder) c->api.nvEncDestroyEncoder(c->encoder);
     if (c->dll) FreeLibrary(c->dll);

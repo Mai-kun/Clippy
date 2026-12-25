@@ -167,6 +167,8 @@ internal static unsafe class NvencNativeSpike
             CPUAccessFlags = CpuAccessFlags.Write,
         };
         using ID3D11Texture2D texture = device.CreateTexture2D(desc);
+        using ID3D11Texture2D other = device.CreateTexture2D(desc);
+        var unused = References(texture);
 
         void* ctx = null;
         int rc = NvencNative.Open((void*)device.NativePointer, width, height, Fps, Bitrate, hevc, &ctx);
@@ -236,6 +238,10 @@ internal static unsafe class NvencNativeSpike
 
         parser.Flush((double)Frames / Fps, Count);
 
+        // A texture that is freed while it is registered leaves its address to the next one, which the
+        // bridge would take for the registered one. So that one is held, and no other.
+        bool held = References(texture) == unused + 1;
+
         // A picture larger than the buffer has to say so, because that text is what makes the live
         // encoder grow its buffer. It used to be overwritten with "no bitstream after 500 attempts".
         int tooSmall;
@@ -243,14 +249,16 @@ internal static unsafe class NvencNativeSpike
         fixed (byte* dst = outBuf)
         {
             int ignored = 0;
-            DrawFrame(context, texture, width, height, Frames);
-            tooSmall = NvencNative.Encode(ctx, (void*)texture.NativePointer, 0, dst, 64, &ignored, forceIdr: true);
+            DrawFrame(context, other, width, height, Frames);
+            tooSmall = NvencNative.Encode(ctx, (void*)other.NativePointer, 0, dst, 64, &ignored, forceIdr: true);
             tooSmallError = NvencNative.ErrorText;
         }
+        held &= References(texture) == unused && References(other) == unused + 1;
         bool tooSmallReported = tooSmall == 0 && tooSmallError.Contains("does not fit");
         bool coloursLabelled = SaysBt709(NvencNative.GetSequenceParams(ctx));
 
         NvencNative.Close(ctx);
+        held &= References(other) == unused;
         Console.WriteLine("[ok] session closed");
         Console.WriteLine();
         Console.WriteLine($"frames in       {Frames}");
@@ -261,16 +269,23 @@ internal static unsafe class NvencNativeSpike
         Console.WriteLine($"NAL units       {nalCount}   (pictures: {pictureNalCount})");
         Console.WriteLine($"colours         {(coloursLabelled ? "labelled BT.709" : "NOT labelled")}");
         Console.WriteLine($"small buffer    {(tooSmallReported ? "reported" : "NOT reported")}: {tooSmallError}");
+        Console.WriteLine($"texture         {(held ? "held while it is registered" : "NOT held while it is registered, or not given back")}");
 
         Console.WriteLine();
         // Exactly two: the opening IDR and the forced one, which also restarts the driver's own period.
         // One picture NAL per frame: the export writes every one of them as a picture of its own.
         bool pass = framesOut == Frames && pictureNalCount == Frames && keyframes == 2 && forcedIdrHonoured
-                    && tooSmallReported && coloursLabelled;
+                    && tooSmallReported && coloursLabelled && held;
         Console.WriteLine(pass
             ? $"[PASS] {codec}: {framesOut}/{Frames} frames encoded, {nalCount} NAL units parsed by AnnexBParser"
             : $"[FAIL] {codec}: see the counts above");
         return pass;
+    }
+
+    private static uint References(ID3D11Texture2D texture)
+    {
+        texture.AddRef();
+        return texture.Release();
     }
 
     /// <summary>
