@@ -64,8 +64,6 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         ffmpeg = new FfmpegProcess("Audio",
         [
             "-hide_banner", "-loglevel", "info", "-nostats",
-            // Demuxer option, so it precedes -i. The stamps it makes are not used: ADTS carries none.
-            "-use_wallclock_as_timestamps", "1",
             "-thread_queue_size", "1024",
             .. format.FormatArguments,
             "-i", "-",
