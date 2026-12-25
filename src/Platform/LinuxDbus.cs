@@ -492,11 +492,12 @@ internal sealed partial class LinuxDbus : IDisposable
             var ready = poll(ref request, 1, (int)Math.Clamp(deadline - Environment.TickCount64, 0, int.MaxValue));
             if (ready > 0)
                 return;
-            if (ready == 0)
+            // One wait takes 24 days at most, and a dispatch loop has no deadline to miss.
+            if (ready == 0 && Environment.TickCount64 >= deadline)
                 throw new TimeoutException("D-Bus: timed out waiting for a message.");
             // EINTR: a signal, such as the SIGCHLD of a spawned pactl. Treating it as fatal silently
             // killed the tray the first time the menu listed sinks.
-            if (Marshal.GetLastWin32Error() is var errno && errno != ErrnoIntr)
+            if (ready < 0 && Marshal.GetLastWin32Error() is var errno && errno != ErrnoIntr)
                 throw new IOException($"D-Bus: poll failed (errno {errno}).");
         }
     }
