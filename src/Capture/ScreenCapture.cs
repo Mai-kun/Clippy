@@ -864,7 +864,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
             Console.WriteLine($"Encoding {videoWidth}x{videoHeight} into ring, " +
                 (withAudio ? "with audio" : "no audio") + $" (RAM {RamHeadSeconds:F0}s, disk to {DiskSpooler.ReplayHistorySeconds(config):F0}s), " +
-                $"codec {(config.UseHevc ? "HEVC" : "H.264")}");
+                $"codec {(encoder.Vps is null ? "H.264" : "HEVC")}");
         }
 
             session!.StartCapture();
@@ -1326,7 +1326,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
             if (encoder is NvencDirectVideoEncoder && recoveryAttempts < DirectEncoderAttempts)
             {
-                using var probe = TryCreateNvencDirect(target.Size.Width, target.Size.Height);
+                using var probe = TryCreateNvencDirect(target.Size.Width, target.Size.Height, encoder.Vps is not null);
                 if (probe is null)
                     throw new InvalidOperationException("NVENC is not available yet");
             }
@@ -1449,9 +1449,27 @@ internal sealed partial class ScreenCapture : IDisposable
 
         if (wantDirect)
         {
-            var direct = TryCreateNvencDirect(width, height);
-            if (direct is not null)
+            if (TryCreateNvencDirect(width, height, config.UseHevc) is { } direct)
                 return direct;
+
+            // The same GPU often encodes one codec and not the other: H.264 on NVENC ends at 4096 pixels,
+            // which a wide desktop exceeds, and the first generations have no HEVC. The other codec is
+            // still far better than ffmpeg, which could only offer the refused H.264 or the CPU.
+            if (TryCreateNvencDirect(width, height, !config.UseHevc) is { } other)
+            {
+                var (refused, used) = config.UseHevc ? ("HEVC", "H.264") : ("H.264", "HEVC");
+                UpdateService.LogDiagnostic(
+                    $"Video: the graphics card does not encode {refused} at {width}x{height}; recording in {used}.");
+
+                // Only this way round does the player have to know: H.264 plays everywhere, HEVC does not.
+                if (!config.UseHevc && !codecSwapShown)
+                {
+                    codecSwapShown = true;
+                    NotificationCenter.Info("Recording in HEVC", $"H.264 is not possible at {width}x{height}");
+                }
+
+                return other;
+            }
 
             // The fallback name has to be replaced here rather than left to fall through. "nvenc_direct"
             // is a Clippy-level preference and not an ffmpeg encoder, so handing it to ffmpeg below
@@ -1481,9 +1499,11 @@ internal sealed partial class ScreenCapture : IDisposable
     /// lives. D3D11 cannot copy between two devices, so a session opened on any other one would
     /// quietly put every frame back through system memory and undo the point of the class.
     /// </remarks>
-    private IVideoEncoder? TryCreateNvencDirect(int width, int height) =>
+    private IVideoEncoder? TryCreateNvencDirect(int width, int height, bool hevc) =>
         NvencDirectVideoEncoder.TryCreate(
-            d3d11Device, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, config.UseHevc);
+            d3d11Device, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, hevc);
+
+    private bool codecSwapShown;
 
     /// <summary>Stages a GPU texture into system RAM as tightly packed BGRA rows.</summary>
     private byte[] CopyTextureToCpu(ID3D11Texture2D texture, out int width, out int height)
