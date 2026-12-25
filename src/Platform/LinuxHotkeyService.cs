@@ -34,7 +34,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// <summary>
     /// One physical F8 can arrive from several backends within milliseconds (evdev and the X11
     /// grab both see it, the portal fires alongside them). A second dispatch of the same trigger
-    /// inside this window is dropped -- which also eats keyboard auto-repeat.
+    /// inside this window is dropped. Auto-repeat starts later than that; the backends that see it
+    /// skip it themselves.
     /// </summary>
     private const int DebounceMs = 300;
 
@@ -83,18 +84,27 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         StartIpc();
         StartSignals();
         StartEvdev();
-        StartX11();
+        WatchX11();
         StartPortal();
+    }
+
+    internal void WatchX11()
+    {
+        LinuxX11.ConnectionLost += OnX11ConnectionLost;
+        StartX11();
     }
 
     /// <summary>
     /// The debounced funnel every capture source goes through. The debounce window is short on
-    /// purpose -- it eats double delivery and auto-repeat, not a deliberate second press -- and it
-    /// does not span the export itself: handle() runs on the calling thread, the way the IPC path
-    /// needs its return value and the other threads simply drop it.
+    /// purpose: it eats double delivery, not a deliberate second press. handle() runs on the calling
+    /// thread, the way the IPC path needs its return value and the other threads simply drop it. The
+    /// window starts again when it returns, because the presses that waited in this source meanwhile
+    /// come through now, and nobody wants the same clip once more.
     /// </summary>
     private void Dispatch(Trigger trigger, string source)
     {
+        if (stopped)
+            return;
         lock (dispatchGate)
         {
             var now = Environment.TickCount64;
@@ -108,6 +118,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         }
 
         var answer = handle(trigger);
+        lock (dispatchGate)
+            lastDispatchTicks[(int)trigger] = Environment.TickCount64;
         Console.WriteLine($"Hotkeys: {trigger} ({source}) -> {answer}");
     }
 
@@ -503,25 +515,30 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     private volatile bool x11RegrabPending;
     private int xShortKeycode, xLongKeycode;     // written only by the X11 thread
 
-    // Modifier combos to grab alongside the bare key: LockMask = Caps Lock, Mod2Mask = Num Lock
-    // (a numpad binding needs it), Mod5Mask = Scroll Lock. All eight combinations, so the key
-    // fires no matter which locking modifiers the user has on.
+    // Modifier combos to grab alongside the bare key, because a grab wants the exact set: LockMask =
+    // Caps Lock, Mod2Mask = Num Lock (a numpad binding needs it), Mod5Mask = Scroll Lock, in all
+    // combinations, and each of them with Shift, which a player holds to run. Not with Ctrl or Alt:
+    // KDE and Xfce use those with F8 and F9 themselves.
     private static readonly uint[] GrabModifierCombos =
     [
-        0,
-        LockMask, Mod2Mask, LockMask | Mod2Mask,
-        Mod5Mask, LockMask | Mod5Mask, Mod2Mask | Mod5Mask, LockMask | Mod2Mask | Mod5Mask,
+        .. from shift in new[] { 0u, ShiftMask }
+           from caps in new[] { 0u, LockMask }
+           from num in new[] { 0u, Mod2Mask }
+           from scroll in new[] { 0u, Mod5Mask }
+           select shift | caps | num | scroll,
     ];
 
+    private const uint ShiftMask = 0x01;
     private const uint LockMask = 0x02;
     private const uint Mod2Mask = 0x10;
     private const uint Mod5Mask = 0x80;
     private const int KeyPressType = 2;
-    private const int GrabModeAsync = 0;
+    private const int KeyReleaseType = 3;
+    private const int GrabModeAsync = 1; // 0 is GrabModeSync: every key and the mouse stay frozen after the first press
     private const int PollIn = 0x001;
 
-    /// <summary>Count of X errors since the last grab install (a conflicting grab is the common one).</summary>
-    private static int xErrorCount;
+    // Set from the first press of a key until its release. Everything between is auto-repeat.
+    private bool shortKeyHeld, longKeyHeld;
 
     private void StartX11()
     {
@@ -532,6 +549,18 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         // display answers; the portal and evdev captures run meanwhile, exactly as before.
         x11Thread = new Thread(X11ConnectLoop) { IsBackground = true, Name = "clippy-x11-keys" };
         x11Thread.Start();
+    }
+
+    /// <summary>
+    /// Called on the thread that has found its X server gone, and that will not run on. A compositor
+    /// that restarts XWayland has a new one soon.
+    /// </summary>
+    private void OnX11ConnectionLost()
+    {
+        if (Thread.CurrentThread != x11Thread || stopped)
+            return;
+        xDisplay = 0;
+        StartX11();
     }
 
     /// <summary>
@@ -574,10 +603,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     {
         var disp = xDisplay;
         var root = XDefaultRootWindow(disp);
-        // The default Xlib error handler EXITS the process on the first protocol error. A key
-        // already grabbed by another client (a screenshot tool on F8, say) is a routine situation,
-        // not a fatal one: the handler below just counts, and the grabber logs.
-        XSetErrorHandler(&XErrorTrampoline);
+        // Without this a held key looks like one that is released and pressed again and again.
+        XkbSetDetectableAutoRepeat(disp, 1, out _);
 
         InstallGrabs(disp, root);
         Console.WriteLine($"Hotkeys: X11 grabs active on the root window ({config.ShortClipHotkey}, {config.LongClipHotkey}).");
@@ -594,21 +621,33 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                 Console.WriteLine("Hotkeys: X11 grabs updated for the new key bindings.");
             }
 
-            if (!WaitReadable(fd, 200))
-                continue;
+            // The grabs above may have read a key along with their answers; the descriptor is silent then.
+            if (XPending(disp) == 0)
+                WaitReadable(fd, 200);
 
             while (!stopped && XPending(disp) > 0)
             {
                 XNextEvent(disp, ref ev);
-                if (ev.Type != KeyPressType)
+                if (ev.Type is not (KeyPressType or KeyReleaseType))
                     continue;
 
                 // Keycode comparison, not keysym lookup: the keycode is what the grab was made
                 // for, and a numpad key keeps its keycode whether or not Num Lock is on.
+                var pressed = ev.Type == KeyPressType;
                 if (xShortKeycode != 0 && ev.KeyCode == xShortKeycode)
-                    Dispatch(Trigger.Short, "X11");
+                {
+                    var first = pressed && !shortKeyHeld;
+                    shortKeyHeld = pressed;
+                    if (first)
+                        Dispatch(Trigger.Short, "X11");
+                }
                 else if (xLongKeycode != 0 && ev.KeyCode == xLongKeycode)
-                    Dispatch(Trigger.Long, "X11");
+                {
+                    var first = pressed && !longKeyHeld;
+                    longKeyHeld = pressed;
+                    if (first)
+                        Dispatch(Trigger.Long, "X11");
+                }
             }
         }
 
@@ -620,15 +659,15 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     private unsafe void InstallGrabs(nint disp, nint root)
     {
         RemoveGrabs(disp, root);
-        xShortKeycode = 0;
-        xLongKeycode = 0;
-        Interlocked.Exchange(ref xErrorCount, 0);
+        // The release of a key that is down right now goes with its grab.
+        shortKeyHeld = longKeyHeld = false;
+        LinuxX11.TakeErrorCount();
 
         xShortKeycode = GrabKey(disp, root, config.ShortClipHotkey);
         xLongKeycode = GrabKey(disp, root, config.LongClipHotkey);
-        XFlush(disp);
+        XSync(disp, 0); // the refusals are answers, and have to arrive first
 
-        var errors = Interlocked.Exchange(ref xErrorCount, 0);
+        var errors = LinuxX11.TakeErrorCount();
         if (errors > 0)
             Console.WriteLine($"Hotkeys: {errors} X11 grab(s) were refused -- those keys are already taken by another client; " +
                 "the portal and evdev captures still cover them.");
@@ -681,10 +720,10 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             x11RegrabPending = true;
     }
 
-    private static unsafe bool WaitReadable(int fd, int timeoutMs)
+    private static unsafe void WaitReadable(int fd, int timeoutMs)
     {
         var pfd = new PollFd { fd = fd, events = PollIn };
-        return poll(&pfd, 1, timeoutMs) > 0 && (pfd.revents & PollIn) != 0;
+        poll(&pfd, 1, timeoutMs);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -720,13 +759,6 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         }
     }
 
-    [UnmanagedCallersOnly]
-    private static int XErrorTrampoline(nint display, nint errorEvent)
-    {
-        Interlocked.Increment(ref xErrorCount);
-        return 0; // handled: the protocol continues, the failed grab simply is not ours
-    }
-
     [LibraryImport("libX11.so.6")]
     private static partial nint XDefaultRootWindow(nint display);
 
@@ -753,7 +785,10 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     private static partial void XFlush(nint display);
 
     [LibraryImport("libX11.so.6")]
-    private static unsafe partial void XSetErrorHandler(delegate* unmanaged<nint, nint, int> handler);
+    private static partial int XSync(nint display, int discard);
+
+    [LibraryImport("libX11.so.6")]
+    private static partial int XkbSetDetectableAutoRepeat(nint display, int detectable, out int supported);
 
     [LibraryImport("libX11.so.6")]
     private static partial int XConnectionNumber(nint display);
@@ -1025,8 +1060,12 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     public void Dispose()
     {
         stopped = true;
-        try { listener?.Close(); } catch (Exception) { /* already closed */ }
-        try { File.Delete(SocketPath); } catch (Exception) { /* never bound, or taken over */ }
+        if (listener is not null)
+        {
+            try { listener.Close(); } catch (Exception) { /* already closed */ }
+            try { File.Delete(SocketPath); } catch (Exception) { /* never bound, or taken over */ }
+        }
+        LinuxX11.ConnectionLost -= OnX11ConnectionLost;
         signalTarget = null;
         foreach (var fd in openedEvdevFds)
             close(fd);

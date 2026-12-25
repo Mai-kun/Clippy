@@ -1,6 +1,7 @@
 #if LINUX
 using System.Diagnostics;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Clippy;
@@ -9,7 +10,7 @@ namespace Clippy;
 /// The Linux backend's own rules, as far as they need neither a desktop nor a sound server: what is
 /// tried again after a failure, and what is given up.
 /// </summary>
-internal static class LinuxSelfTest
+internal static partial class LinuxSelfTest
 {
     public static int Run()
     {
@@ -20,6 +21,8 @@ internal static class LinuxSelfTest
         failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
         failures += Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
         failures += Check("portal: the lock screen is recognised", LockScreen);
+        failures += Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
+        failures += Check("overlay: a card is shown, also after the X server was started again", OverlayCard);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
@@ -216,6 +219,153 @@ internal static class LinuxSelfTest
             daemon.Dispose();
             Directory.Delete(Folder, recursive: true);
         }
+    }
+
+    [LibraryImport("libc")]
+    private static partial int kill(int process, int signal);
+
+    // The runtime keeps an environment of its own, and Xlib reads the one of the C library.
+    [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int setenv(string name, string value, int overwrite);
+
+    [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int unsetenv(string name);
+
+    [LibraryImport("libX11.so.6")]
+    private static partial byte XKeysymToKeycode(nint display, nuint keysym);
+
+    [LibraryImport("libX11.so.6")]
+    private static partial int XSync(nint display, int discard);
+
+    [LibraryImport("libXtst.so.6")]
+    private static partial int XTestFakeKeyEvent(nint display, uint keycode, int isPress, nuint delay);
+
+    /// <summary>
+    /// An X server without a screen, reached over the loopback address, because the folder for the
+    /// socket files belongs to the desktop.
+    /// </summary>
+    private sealed class PrivateDisplay : IDisposable
+    {
+        private readonly string? previous = Environment.GetEnvironmentVariable("DISPLAY");
+        private readonly Process server;
+
+        private PrivateDisplay(Process server)
+        {
+            this.server = server;
+            server.ErrorDataReceived += (_, _) => { };
+            server.BeginErrorReadLine();
+            setenv("DISPLAY", $"127.0.0.1:{server.StandardOutput.ReadLine()}", 1);
+        }
+
+        public static PrivateDisplay? Start()
+        {
+            try
+            {
+                return new PrivateDisplay(Process.Start(
+                    new ProcessStartInfo("Xvfb", ["-displayfd", "1", "-nolisten", "unix", "-listen", "tcp"])
+                    {
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                    })!);
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine("[SKIP] there is no Xvfb here");
+                return null;
+            }
+        }
+
+        /// <summary>Makes the server hang up on everybody and begin anew.</summary>
+        public void Restart()
+        {
+            kill(server.Id, 1);
+            Thread.Sleep(2000);
+        }
+
+        public void Dispose()
+        {
+            if (previous is null)
+                unsetenv("DISPLAY");
+            else
+                setenv("DISPLAY", previous, 1);
+            server.Kill();
+            server.WaitForExit(5000);
+            server.Dispose();
+        }
+    }
+
+    private static string? X11Keys()
+    {
+        if (!NativeLibrary.TryLoad("libXtst.so.6", out _))
+        {
+            Console.WriteLine("[SKIP] there is no libXtst here to press keys with");
+            return null;
+        }
+        using var display = PrivateDisplay.Start();
+        if (display is null)
+            return null;
+
+        const nuint f8 = 0xFFC5, leftShift = 0xFFE1;
+        var saved = 0;
+        using var service = new LinuxHotkeyService(_ => $"clip {Interlocked.Increment(ref saved)}", new ClippyConfig());
+        service.WatchX11();
+        Thread.Sleep(1000); // for the grabs
+
+        var keyboard = LinuxX11.TryOpenDisplay();
+        void Key(nuint key, bool down)
+        {
+            XTestFakeKeyEvent(keyboard, XKeysymToKeycode(keyboard, key), down ? 1 : 0, 0);
+            XSync(keyboard, 0);
+        }
+        string? PressAndCount(string how, int holdMs, bool shift, int expected)
+        {
+            if (shift)
+                Key(leftShift, true);
+            Key(f8, true);
+            Thread.Sleep(holdMs);
+            Key(f8, false);
+            if (shift)
+                Key(leftShift, false);
+            Thread.Sleep(500);
+            return saved == expected ? null : $"{saved} clips instead of {expected} after {how}";
+        }
+
+        var error = PressAndCount("one press", 50, false, 1)
+            ?? PressAndCount("a key held for two seconds", 2000, false, 2)
+            ?? PressAndCount("a press with Shift", 50, true, 3);
+        if (error is not null)
+            return error;
+
+        display.Restart();
+        keyboard = LinuxX11.TryOpenDisplay();
+        return PressAndCount("a press on the new server", 50, false, 4);
+    }
+
+    private static string? OverlayCard()
+    {
+        using var display = PrivateDisplay.Start();
+        if (display is null)
+            return null;
+
+        const int isViewable = 2;
+        // Its connection is the one that notices the end of the server; a card between two shows is idle.
+        using var service = new LinuxHotkeyService(_ => "", new ClippyConfig());
+        service.WatchX11();
+        using var presenter = new LinuxNotificationPresenter(() => new ClippyConfig { NotificationType = "overlay" });
+        int ShowCard()
+        {
+            presenter.ShowOrUpdate(new NotificationPayload { Title = "Test", Subtitle = "card", HoldMs = 500 });
+            Thread.Sleep(700);
+            return LinuxOverlayProbe.GetMapState();
+        }
+
+        if (ShowCard() != isViewable)
+            return "no card";
+        Thread.Sleep(3000);
+        if (LinuxOverlayProbe.GetMapState() != LinuxOverlayProbe.IsUnmapped)
+            return "the card did not go away";
+        display.Restart();
+        return ShowCard() == isViewable ? null : "no card on the new server";
     }
 
     private static byte[] Body(Action<DbusWriter> write)

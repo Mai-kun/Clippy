@@ -87,8 +87,12 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
     /// <summary>The per-display scale factor: 1 at 96 DPI, 2 at 192. Taken from Xft.dpi.</summary>
     private float scale = 1f;
 
-    /// <summary>True once the overlay window exists and text can be drawn. Checked after Start.</summary>
-    public bool IsReady { get; private set; }
+    /// <summary>
+    /// True once the overlay window exists and text can be drawn, until its X server goes away. Checked
+    /// after Start, and before a later card.
+    /// </summary>
+    public bool IsReady => isSetUp && !LinuxX11.IsLost(display);
+    private volatile bool isSetUp;
 
     public void Start()
     {
@@ -150,12 +154,13 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
 
             // One cadence drives everything: payloads are consumed and rendered in place the
             // moment they arrive, the fade advances, and the indeterminate
-            // sweep redraws its pill -- all at the same 15 ms tick the fade animation uses.
+            // sweep redraws its pill -- all at the same 15 ms tick the fade animation uses. With no
+            // card on the screen only the next payload matters, and that sets kick.
             while (!disposed)
             {
                 ProcessPending();
                 Tick();
-                kick.WaitOne(StepMs);
+                kick.WaitOne(mapped ? StepMs : Timeout.Infinite);
             }
         }
         catch (Exception ex)
@@ -164,7 +169,8 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         }
         finally
         {
-            TearDown();
+            if (!LinuxX11.IsLost(display)) // everything on it went with the server
+                TearDown();
         }
     }
 
@@ -298,12 +304,6 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
 
     private void SetUp()
     {
-        // The default X error handler TERMINATES the process: one BadMatch in a notification card
-        // must never take the recorder down with it. Ours logs the code and moves on; the delegate
-        // is kept in a field so the GC cannot collect it while Xlib holds the pointer.
-        xErrorHandler = HandleXError;
-        XSetErrorHandler(xErrorHandler);
-
         // Not a bare XOpenDisplay(null): at boot DISPLAY may be missing from this process's
         // environment while XWayland is already listening, and the probe finds those sockets by
         // name. A first-notification failure here used to disable the overlay for the whole
@@ -342,7 +342,7 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         // The evdev cursor tracker starts once, alongside the overlay: on Wayland XQueryPointer
         // goes stale over native Wayland surfaces, and the tracker is what keeps the card on the
         // monitor the cursor is REALLY on. It stands down quietly when /dev/input is unreadable.
-        LinuxMouseTracker.Start();
+        LinuxMouseTracker.Start(display, screen);
 
         // Fonts and colours first: a card without text is worse than no card, so an Xft failure
         // here degrades the whole overlay and lets the caller fall back to the desktop toast.
@@ -448,7 +448,7 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         // as invisible as it claims to be.
         XFlush(display);
 
-        IsReady = true;
+        isSetUp = true;
         ready.Set();
     }
 
@@ -460,7 +460,7 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
 
     private void TearDown()
     {
-        IsReady = false;
+        isSetUp = false;
         if (draw != 0) { XftDrawDestroy(draw); draw = 0; }
         if (titleFont != 0) { XftFontClose(display, titleFont); titleFont = 0; }
         if (messageFont != 0) { XftFontClose(display, messageFont); messageFont = 0; }
@@ -721,15 +721,6 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
 
     private int Scaled(int design) => Math.Max(1, (int)MathF.Round(design * scale));
 
-    /// <summary>Swallows X protocol errors (BadMatch on a raced XPutImage, etc.) with a log line.</summary>
-    private int HandleXError(nint displayPointer, nint errorEvent)
-    {
-        // XErrorEvent is a struct we do not otherwise use; offset-chasing its error_code byte is
-        // not worth the fragility, so this logs the event's arrival only.
-        Console.WriteLine("Overlay: an X11 protocol error was ignored.");
-        return 0;
-    }
-
     // --- Multi-monitor: where the card goes when more than one screen is connected ---
 
     private sealed record MonitorRect(int X, int Y, int Width, int Height);
@@ -780,7 +771,7 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
         var chosen = monitors[0];
         var cursorX = -1;
         var cursorY = -1;
-        if (LinuxMouseTracker.TryGetCursor(out cursorX, out cursorY))
+        if (LinuxMouseTracker.TryGetCursor(display, screen, out cursorX, out cursorY))
         {
             chosen = monitors.FirstOrDefault(m =>
                 cursorX >= m.X && cursorX < m.X + m.Width &&
@@ -796,15 +787,6 @@ internal sealed partial class LinuxOverlayNotification : IDisposable
 
         return (chosen.X + chosen.Width - width - Scaled(CardLayout.DesignMargin), chosen.Y + Scaled(CardLayout.DesignMargin));
     }
-
-    // Kept in a field: the GC must never collect the delegate while Xlib holds its pointer.
-    private XErrorHandlerDelegate? xErrorHandler;
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int XErrorHandlerDelegate(nint display, nint errorEvent);
-
-    [LibraryImport("libX11.so.6")]
-    private static partial nint XSetErrorHandler(XErrorHandlerDelegate handler);
 
     // --- Xlib, via libX11.so.6 ---
 

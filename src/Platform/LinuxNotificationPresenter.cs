@@ -52,8 +52,11 @@ internal sealed class LinuxNotificationPresenter : INotificationPresenter, IDisp
 
     private LinuxOverlayNotification? AcquireOverlay()
     {
-        if (overlay is not null)
+        if (overlay is { IsReady: true })
             return overlay;
+        // The X server it was made on is gone. There may be a new one already.
+        overlay?.Dispose();
+        overlay = null;
 
         var candidate = new LinuxOverlayNotification();
         candidate.Start();
