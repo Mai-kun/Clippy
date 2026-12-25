@@ -603,9 +603,10 @@ internal static class RingBufferSelfTest
     }
 
     /// <summary>
-    /// A still screen at its worst: a picture every 0.9 s and a keyframe only every 2.7 s, so the head
-    /// often holds less than the clip is long. What it lacks must be nothing the clip would show. The
-    /// disk is stuck in its first write all along, so a slice that asked for it would never return.
+    /// A still screen at its worst: a picture every 0.9 s and a keyframe only every 4.5 s, so the head
+    /// often holds less than the clip is long. The disk is stuck in its first write for the first half,
+    /// where a slice that asked for it would never return. Whatever the head lacks has to come from the
+    /// disk, so a slice always holds every picture of its window.
     /// </summary>
     private static string? ShortClipNeedsNoDisk()
     {
@@ -616,24 +617,29 @@ internal static class RingBufferSelfTest
             using var spool = new DiskSpooler("stuck", () => { stuck.Wait(); return 190; }, dir);
             var ring = new RingBuffer(maxSeconds: 32, isVideo: true) { OnEvicted = spool.Evict };
             string? error = null;
+            var covered = 0;
             var shorter = 0;
             var export = new Thread(() =>
             {
-                for (var i = 0; i < 300 && error is null; i++)
+                for (var i = 0; i < 600 && error is null; i++)
                 {
-                    ring.Push(Rented(16), 16, i * 0.9, isKeyframe: i % 3 == 0);
+                    if (i == 300)
+                        stuck.Set();
+                    ring.Push(Rented(16), 16, i * 0.9, isKeyframe: i % 5 == 0);
                     var from = (i * 0.9) - 30;
-                    if (from < 0)
+                    if (from < 0 || (i < 300 && ring.OldestSeconds > from))
                         continue;
-                    if (ring.OldestSeconds > from)
-                        shorter++;
 
-                    var first = (int)Math.Ceiling((from / 2.7) - 1e-9) * 3;
+                    // 30 s hold 34 pictures, 0.9 s apart.
+                    var expected = Enumerable.Range(i - 33, 34).Select(n => n * 0.9).ToList();
+                    if (i < 300)
+                        covered++;
+                    else if (ring.OldestSeconds > expected[0])
+                        shorter++;
                     var slice = DiskSpooler.SliceHybrid(ring, spool, from, i * 0.9);
-                    slice.RemoveRange(0, slice.FindIndex(p => p.IsKeyframe));
-                    if (slice.Count != i - first + 1 || slice[0].CaptureClockSeconds != first * 0.9)
-                        error = $"at {i * 0.9:F1} s the clip has {slice.Count} pictures from {slice[0].CaptureClockSeconds:F1} s, " +
-                                $"expected {i - first + 1} from {first * 0.9:F1} s";
+                    if (!slice.Select(p => p.CaptureClockSeconds).SequenceEqual(expected))
+                        error = $"at {i * 0.9:F1} s the slice has {slice.Count} pictures from " +
+                                $"{slice.FirstOrDefault()?.CaptureClockSeconds:F1} s, expected 34 from {expected[0]:F1} s";
                 }
             })
             { IsBackground = true };
@@ -643,7 +649,8 @@ internal static class RingBufferSelfTest
             ring.Clear();
             if (!finished)
                 return "the clip waited for the disk";
-            return shorter > 0 ? error : "the head always covered the clip: test proves nothing";
+            return error ?? (covered > 0 && shorter > 0 ? null
+                : $"the head covered {covered} clips and was too short for {shorter}: test proves nothing");
         }
         finally
         {
