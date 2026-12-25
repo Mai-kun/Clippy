@@ -30,9 +30,9 @@ namespace Clippy;
 /// ponytail: WASAPI delivers float32 and the MFT wants integer PCM, so there is a conversion here.
 /// A studio-format endpoint (e.g. 24-bit / 48 kHz) delivers 24-bit integer instead of float32 --
 /// packed into 3 bytes, or with 24 valid bits padded into a 32-bit container -- and ToInt16 takes
-/// the top 16 bits of every sample in either layout. There is no resampler -- the endpoint's own rate
-/// (48 kHz or 44.1 kHz, chosen per device at startup) is what the MFT is configured for. A device at
-/// any other rate is rejected loudly rather than silently pitch-shifted. Multichannel endpoints
+/// the top 16 bits of every sample in either layout. There is no resampler here -- the endpoint's own
+/// rate (48 kHz or 44.1 kHz, chosen per device at startup) is what the MFT is configured for, and
+/// <see cref="AudioCapture"/> converts a device this class does not accept. Multichannel endpoints
 /// (quad/5.1/7.1 on gaming headsets) are downmixed to stereo inside the same conversion, because the
 /// input type promises the MFT exactly 2 channels.
 /// </summary>
@@ -238,6 +238,18 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     public void Write(byte[] samples, long qpcPosition) => Write(samples.AsSpan(), qpcPosition);
 
     /// <summary>
+    /// Whether this encoder can be fed the format as it is. The rate has to be one the system encoder
+    /// takes, because it would shift the pitch of any other without a word, and the sample layout one
+    /// that ToInt16 reads. The number of channels is no reason to refuse: ToInt16 mixes everything above
+    /// stereo down and plays mono on both sides.
+    /// </summary>
+    public static bool Accepts(PcmFormat format) =>
+        format.SampleRate is Rate48k or Rate44k
+        && (format.IsFloat
+            ? format.BitsPerSample == 32
+            : format.BitsPerSample is 16 or 24 || format is { BitsPerSample: 32, ValidBits: 24 });
+
+    /// <summary>
     /// Finds, configures and returns a ready encoder. Throws with a specific reason when this machine
     /// cannot do it, because the caller's response is to fall back to ffmpeg and a vague failure makes
     /// that fallback look like a bug rather than a decision.
@@ -250,37 +262,10 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
         try
         {
-            // Refused rather than resampled: a rate the MFT is not configured for would be
-            // pitch-shifted by the encoder itself, and nobody would notice until playback. Both rates
-            // the system AAC encoder accepts natively are supported; the endpoint keeps its own.
-            if (format.SampleRate != Rate48k && format.SampleRate != Rate44k)
+            if (!Accepts(format))
                 throw new NotSupportedException(
-                    $"endpoint is {format.SampleRate} Hz; the MFT path supports {Rate48k} and {Rate44k} Hz only.");
-
-            // The sample layout decides which conversion ToInt16 applies. Everything outside this list
-            // used to be read as 16-bit integer silently -- samples shifted by a byte or two, the
-            // encoder fed garbage, the clip recorded with no sound. Refused outright instead; the
-            // caller falls back to ffmpeg and logs this reason.
-            if (format.IsFloat)
-            {
-                if (format.BitsPerSample != 32)
-                    throw new NotSupportedException(
-                        $"endpoint is {format.BitsPerSample}-bit float; the MFT path supports 32-bit float only.");
-            }
-            else if (format.BitsPerSample is not (16 or 24)
-                     && !(format.BitsPerSample == 32 && format.ValidBits == 24))
-            {
-                var valid = format.ValidBits;
-                throw new NotSupportedException(
-                    $"endpoint is {format.BitsPerSample}-bit integer" +
-                    (valid == format.BitsPerSample ? "" : $" with {valid} valid bits") +
-                    "; the MFT path supports 16-bit, 24-bit packed, and 24-bit in a 32-bit container.");
-            }
-
-            // Channel count is NOT a reason to refuse a device: anything above stereo is downmixed to
-            // stereo in ToInt16, and mono is duplicated to both sides, so the MFT always receives the
-            // 2-channel stream its input type promises. A 5.1/7.1 gaming headset used to end in
-            // silence because of the check that used to live here.
+                    $"it takes {Rate48k} or {Rate44k} Hz in 32-bit float, 16-bit or 24-bit samples, not {format} " +
+                    $"with {format.ValidBits} valid bits.");
 
             var candidates = MediaFactory.MFTEnumEx(
                 TransformCategoryGuids.AudioEncoder,

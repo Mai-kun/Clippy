@@ -26,6 +26,7 @@ internal static class AudioPipelineSelfTest
         GainChanges();
         FormatConversion();
         FormatChangeInCapture();
+        UnusualDevices();
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
@@ -296,6 +297,35 @@ internal static class AudioPipelineSelfTest
         Require(peak is > 0.9f and <= 1f, $"the downmix left the capture at {peak}");
 
         Console.WriteLine("       format: a 44.1 kHz 7.1 device in a 48 kHz stereo recording is converted and limited");
+    }
+
+    private static void UnusualDevices()
+    {
+        PcmFormat[] taken = [Stereo, PcmFormat.Float32(44100, 8), new(48000, 2, 16, 16, false), new(44100, 2, 24, 24, false), new(48000, 2, 32, 24, false)];
+        PcmFormat[] converted = [PcmFormat.Float32(96000, 2), PcmFormat.Float32(192000, 8), new(32000, 1, 16, 16, false), new(48000, 2, 32, 32, false)];
+        foreach (var device in taken.Concat(converted))
+        {
+            var endpoints = new FakeEndpoints { Devices = { ["speakers"] = device } };
+            using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, endpoints, Fast);
+            var expected = taken.Contains(device) ? device : Stereo;
+            Require(capture.OutputFormat == expected, $"{device} is recorded as {capture.OutputFormat} instead of {expected}");
+
+            // The encoder has to agree, and the bytes it gets have to be in that format.
+            using (MfAudioEncoder.Start(capture.OutputFormat, 0)) { }
+            long bytes = 0;
+            var packets = 0;
+            capture.Sink = (buffer, _) =>
+            {
+                Interlocked.Add(ref bytes, buffer.Length);
+                Interlocked.Increment(ref packets);
+            };
+            capture.Start();
+            Require(SpinWait.SpinUntil(() => Volatile.Read(ref packets) > 200, 3000), $"no sound from {device}");
+            Within(3000, capture.Dispose, "stopping the capture");
+            RequireNear(bytes / (double)packets / expected.BlockAlign, expected.SampleRate / 100.0, 5, $"frames per 10 ms packet of {device}");
+        }
+
+        Console.WriteLine("       format: devices at 96 kHz, 192 kHz, 32 kHz and in 32-bit integers are recorded in 48 kHz stereo");
     }
 
     // ---- Device recovery ---------------------------------------------------------------------------
