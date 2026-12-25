@@ -1,5 +1,7 @@
 #if LINUX
 using System.Diagnostics;
+using System.Net.Sockets;
+using System.Text;
 
 namespace Clippy;
 
@@ -14,6 +16,8 @@ internal static class LinuxSelfTest
         var failures = 0;
         failures += Check("supervisor: a first build that fails is tried again", FailedFirstBuildIsRetried);
         failures += Check("supervisor: a caller with a fallback gets its answer at once", FailedFirstBuildIsFinal);
+        failures += Check("dbus: a slow handshake is waited for, a dead one is given up", BusHandshake);
+        failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
@@ -96,5 +100,78 @@ internal static class LinuxSelfTest
             Directory.Delete(folder, recursive: true);
         }
     }
+
+    /// <summary>The bus side of the handshake, with a pause before every line.</summary>
+    private static void AnswerHandshake(Socket listener, int pauseMs)
+    {
+        using var client = listener.Accept();
+        using var stream = new NetworkStream(client);
+        using var reader = new StreamReader(stream, Encoding.ASCII);
+        foreach (var answer in new[] { "OK 0123456789abcdef\r\n", "AGREE_UNIX_FD\r\n" })
+        {
+            reader.ReadLine();
+            Thread.Sleep(pauseMs);
+            stream.Write(Encoding.ASCII.GetBytes(answer));
+        }
+        while (reader.Read() >= 0) { } // until the other side hangs up
+    }
+
+    private static string? WithFakeBus(int pauseMs, Func<string?> test)
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
+        var address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
+        try
+        {
+            using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            listener.Bind(new UnixDomainSocketEndPoint(Path.Combine(folder, "bus")));
+            listener.Listen();
+            Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", $"unix:path={folder}/bus,guid=0123");
+            _ = Task.Run(() => AnswerHandshake(listener, pauseMs));
+            return test();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", address);
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private static string? BusHandshake()
+    {
+        var slow = WithFakeBus(pauseMs: 600, () =>
+        {
+            LinuxDbus.Connect().Dispose();
+            return null;
+        });
+        if (slow is not null)
+            return slow;
+        return WithFakeBus(pauseMs: 60_000, () =>
+        {
+            try
+            {
+                LinuxDbus.Connect().Dispose();
+                return "a silent bus passed for a connected one";
+            }
+            catch (TimeoutException)
+            {
+                return null;
+            }
+        });
+    }
+
+    private static string? BusCloseEndsWait() => WithFakeBus(pauseMs: 0, () =>
+    {
+        var bus = LinuxDbus.Connect();
+        var wait = Task.Run(() =>
+        {
+            try { bus.WaitForSignal("some.Interface", "/", int.MaxValue); return "a signal out of nowhere"; }
+            catch (IOException) { return null; }
+        });
+        if (wait.Wait(300))
+            return $"the wait ended by itself ({wait.Result})";
+        bus.Dispose();
+        bus.Dispose(); // a second time does nothing
+        return wait.Wait(2000) ? wait.Result : "still waiting";
+    });
 }
 #endif
