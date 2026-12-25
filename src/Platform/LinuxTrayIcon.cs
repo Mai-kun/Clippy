@@ -25,8 +25,6 @@ internal sealed class LinuxTrayIcon : IDisposable
         string ConfigPath { get; }
         /// <summary>Saves a clip on the caller's thread; returns the path or an empty string.</summary>
         string SaveClip(bool shortClip);
-        /// <summary>Hot-swaps the captured audio device, restarting the audio pipeline.</summary>
-        void SetAudioDevice(string device);
 
         /// <summary>
         /// Applies encoder settings (bitrate, codec, encoder), restarting the video pipeline when
@@ -43,7 +41,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         /// portal's screen picker appears again. Can block for up to a minute on the picker.
         /// </summary>
         void SelectScreen();
-        /// <summary>Rebuilds the audio pipeline against the current config (microphone settings).</summary>
+        /// <summary>Rebuilds the audio pipeline against the current config (output device and microphone).</summary>
         void RestartAudio();
         /// <summary>The real input devices for the Microphone menu: no *.monitor loopbacks.</summary>
         IReadOnlyList<(string Name, string Description)> ListMicrophones();
@@ -83,6 +81,8 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdRestart = 1006;            // Restart
     private const uint IdOpenLastClip = 1007;       // Open Last Clip
     private const uint IdSelectScreen = 1008;       // Select Screen / Monitor...
+    private const uint IdSaveShort = 1009;          // Save Last 30 Seconds (F8)
+    private const uint IdSaveLong = 1010;           // Save Last 3 Minutes (F9)
 
     private const uint IdShort15 = 1101;
     private const uint IdShort30 = 1102;
@@ -91,35 +91,21 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdLong120 = 1202;
     private const uint IdLong180 = 1203;
     private const uint IdLong300 = 1204;
-    private const uint IdRate4 = 1301;
-    private const uint IdRate6 = 1302;
-    private const uint IdRate8 = 1303;
-    private const uint IdRate12 = 1304;
-    private const uint IdRate2 = 1305;
-    private const uint IdRate16 = 1306;
-    private const uint IdRate20 = 1307;
-    private const uint IdRate25 = 1308;
-    private const uint IdRate30 = 1309;
-    private const uint IdRate50 = 1310;
-    private const uint IdEncoderDirect = 1403;
-    private const uint IdEncoderNvenc = 1401;
-    private const uint IdEncoderX264 = 1402;
+    private const uint IdBitrateBase = 1300;        // + index into TraySettings.BitratesMbps
+    private const uint IdEncoderHardware = 1403;
+    private const uint IdEncoderCpu = 1402;
     private const uint IdCodecHevc = 1404;
     private const uint IdCodecH264 = 1405;
     private const uint IdNotifyOverlay = 1501;
     private const uint IdNotifyToast = 1502;
     private const uint IdNotifyNone = 1503;
-    private const uint IdNotifySound = 1504;        // "Play Sound Notification" checkmark (Linux keeps the sound separate from the visual style)
+    private const uint IdNotifySound = 1504;
     private const uint IdPickFolder = 1601;
-    private const uint IdQuota0 = 1610;
-    private const uint IdQuota10 = 1611;
-    private const uint IdQuota20 = 1612;
-    private const uint IdQuota30 = 1613;
-    private const uint IdQuota50 = 1614;
+    private const uint IdLimitBase = 1610;          // + index into ClippyConfig.SupportedClipLimitsGB
     private const uint IdMicEnabled = 1701;         // "Record Microphone" checkmark (Linux-only)
     private const uint IdMicDefault = 1702;         // Microphone -> Default (System)
 
-    private const uint IdHotkeyShortBase = 3000;    // + index into HotkeyChoices
+    private const uint IdHotkeyShortBase = 3000;    // + index into TraySettings.Hotkeys
     private const uint IdHotkeyLongBase = 4000;
     private const uint IdAudioDefault = 5000;
     private const uint AudioDeviceIdBase = 5001;
@@ -142,44 +128,18 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdSubMic = 6011;             // Microphone submenu (Linux-only)
     private const uint IdSepBase = 7000;            // separators take sequential ids from here
 
-    /// <summary>The keys both hotkey menus offer, in menu order: F1-F12, then the numeric keypad.</summary>
-    internal static readonly (string Key, string Label)[] HotkeyChoices =
-    [
-        ("F1", "F1"), ("F2", "F2"), ("F3", "F3"), ("F4", "F4"),
-        ("F5", "F5"), ("F6", "F6"), ("F7", "F7"), ("F8", "F8"),
-        ("F9", "F9"), ("F10", "F10"), ("F11", "F11"), ("F12", "F12"),
-        ("NumPad0", "NumPad 0"), ("NumPad1", "NumPad 1"), ("NumPad2", "NumPad 2"),
-        ("NumPad3", "NumPad 3"), ("NumPad4", "NumPad 4"), ("NumPad5", "NumPad 5"),
-        ("NumPad6", "NumPad 6"), ("NumPad7", "NumPad 7"), ("NumPad8", "NumPad 8"),
-        ("NumPad9", "NumPad 9"),
-    ];
-
-    /// <summary>Index of the first keypad row, and the place the separator goes.</summary>
-    private const int HotkeySeparatorAfter = 12;
-
-    /// <summary>
-    /// Every selectable bitrate, with the RAM figure next to it -- the ring buffer's cost for the
-    /// ~190 s it holds, exactly as the Windows menu presents it.
-    /// </summary>
-    internal static readonly (uint Id, int Mbps, string Label)[] BitrateOptions =
-    [
-        (IdRate2, 2, "2 Mbps  (~75 MB RAM)"),
-        (IdRate4, 4, "4 Mbps  (~150 MB RAM)"),
-        (IdRate6, 6, "6 Mbps  (~225 MB RAM)"),
-        (IdRate8, 8, "8 Mbps  (~300 MB RAM)"),
-        (IdRate12, 12, "12 Mbps (~450 MB RAM)"),
-        (IdRate16, 16, "16 Mbps (~600 MB RAM)"),
-        (IdRate20, 20, "20 Mbps (~750 MB RAM)"),
-        (IdRate25, 25, "25 Mbps (~940 MB RAM)"),
-        (IdRate30, 30, "30 Mbps (~1.1 GB RAM)"),
-        (IdRate50, 50, "50 Mbps (~1.9 GB RAM)"),
-    ];
-
     private readonly IHost host;
     private LinuxDbus? bus;
     private Thread? registrationThread;
     private uint menuRevision = 1;
     private volatile bool registered;
+
+    /// <summary>
+    /// The devices as the last menu listed them. A click brings back an index, and the lists may have
+    /// changed since the menu was drawn.
+    /// </summary>
+    private IReadOnlyList<(string Name, string Description)> audioSinks = [];
+    private IReadOnlyList<(string Name, string Description)> microphones = [];
 
     public LinuxTrayIcon(IHost host) => this.host = host;
 
@@ -207,20 +167,22 @@ internal sealed class LinuxTrayIcon : IDisposable
 
     private void Run()
     {
-        bus = LinuxDbus.Connect();
-        var myName = bus.Hello();
+        // Used instead of the field, which Dispose clears: Clippy may exit at any point of this method.
+        var connection = LinuxDbus.Connect();
+        bus = connection;
+        var myName = connection.Hello();
         Console.WriteLine($"Tray: connected as {myName}.");
         Console.WriteLine(LinuxIconAssets.FrameDiagnostics());
-        RegisterHandlers();
+        RegisterHandlers(connection);
 
         // The watcher's lifecycle, subscribed before anything can race it: every time
         // org.kde.StatusNotifierWatcher changes owner, this item must re-register -- that is what
         // the StatusNotifierItem spec asks of items, and what makes the icon survive a bar
         // starting late or restarting under a live recorder (plasmashell crash recovery, waybar
         // reload). The match rule filters at the daemon: only THIS name's events reach us.
-        bus.AddMatch($"type='signal',sender='{BusInterface}',interface='{BusInterface}'," +
+        connection.AddMatch($"type='signal',sender='{BusInterface}',interface='{BusInterface}'," +
             $"member='NameOwnerChanged',arg0='{WatcherName}'");
-        bus.AddSignalHandler(BusInterface, "NameOwnerChanged", HandleWatcherOwnerChanged);
+        connection.AddSignalHandler(BusInterface, "NameOwnerChanged", HandleWatcherOwnerChanged);
 
         // Registration happens BEFORE the dispatch loop starts: both read the same socket, and a
         // reply eaten by the dispatcher instead of the synchronous caller desynchronises the wire.
@@ -233,9 +195,12 @@ internal sealed class LinuxTrayIcon : IDisposable
         var attempts = 0;
         while (true)
         {
+            // Without a panel this goes on until Clippy exits.
+            if (bus is null)
+                return;
             try
             {
-                bus.Call(WatcherName, "/StatusNotifierWatcher", WatcherName, "RegisterStatusNotifierItem", "s",
+                connection.Call(WatcherName, "/StatusNotifierWatcher", WatcherName, "RegisterStatusNotifierItem", "s",
                     w => w.String(ItemPath), 10_000);
                 break;
             }
@@ -252,7 +217,7 @@ internal sealed class LinuxTrayIcon : IDisposable
 
         registered = true;
         Console.WriteLine("Tray: StatusNotifierItem registered (left click saves the short clip, right click opens the menu).");
-        bus.StartDispatch();
+        bus?.StartDispatch();
     }
 
     /// <summary>
@@ -293,11 +258,11 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
     }
 
-    private void RegisterHandlers()
+    private void RegisterHandlers(LinuxDbus bus)
     {
         // org.kde.StatusNotifierItem: Activate = left click = save a short clip now.
-        bus!.AddMethodHandler(ItemPath, SniInterface, "Activate", _ => { SaveShort(); return []; });
-        bus.AddMethodHandler(ItemPath, SniInterface, "SecondaryActivate", _ => { SaveLong(); return []; });
+        bus.AddMethodHandler(ItemPath, SniInterface, "Activate", _ => { SaveClip(shortClip: true); return []; });
+        bus.AddMethodHandler(ItemPath, SniInterface, "SecondaryActivate", _ => { SaveClip(shortClip: false); return []; });
         bus.AddMethodHandler(ItemPath, SniInterface, "ContextMenu", _ => []);
         bus.AddMethodHandler(ItemPath, SniInterface, "Scroll", _ => []);
 
@@ -331,7 +296,8 @@ internal sealed class LinuxTrayIcon : IDisposable
                     case "IconName": w.Variant("s", x => x.String("")); break;
                     case "IconPixmap": w.Variant("a(iiay)", x => WritePixmap(x, 32)); break;
                     case "Menu": w.Variant("o", x => x.ObjectPath(MenuPath)); break;
-                    case "ItemIsMenu": w.Variant("b", x => x.Bool(true)); break;
+                    // True would have the panel open the menu on a left click and never call Activate.
+                    case "ItemIsMenu": w.Variant("b", x => x.Bool(false)); break;
                     case "ToolTip": w.Variant("(sa(iiay)ss)", x => WriteToolTip(x)); break;
                     default: w.Variant("s", e => e.String("")); break;
                 }
@@ -420,7 +386,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         // See the Get handler: an empty name keeps Plasma on the pixmap path.
         Prop("IconName", "s", x => x.String(""));
         Prop("IconPixmap", "a(iiay)", x => WritePixmap(x, 32));
-        Prop("ItemIsMenu", "b", x => x.Bool(true));
+        Prop("ItemIsMenu", "b", x => x.Bool(false));
         Prop("Menu", "o", x => x.ObjectPath(MenuPath));
         Prop("ToolTip", "(sa(iiay)ss)", x => WriteToolTip(x));
     }
@@ -480,13 +446,14 @@ internal sealed class LinuxTrayIcon : IDisposable
 
     // --- com.canonical.dbusmenu serving ---
 
-    private sealed class MenuEntry
+    internal sealed class MenuEntry
     {
         public int Id;
         public string Label = "";
         public bool Separator;
         public string? ToggleType;       // "radio" when the entry tracks a setting
         public int ToggleState;          // 1 = the active choice
+        public bool Enabled = true;      // false = shown grey, and the panel lets nobody click it
         public List<MenuEntry> Children = [];
     }
 
@@ -495,7 +462,7 @@ internal sealed class LinuxTrayIcon : IDisposable
     /// come from the host at this moment, which is what makes a hotplug visible on the next menu
     /// open.
     /// </summary>
-    private MenuEntry BuildMenu()
+    internal MenuEntry BuildMenu()
     {
         var config = host.Config;
         var root = new MenuEntry { Id = 0 };
@@ -510,6 +477,9 @@ internal sealed class LinuxTrayIcon : IDisposable
 
         // The order mirrors the Windows TrayIcon exactly: the clips block, the settings block,
         // then logs/updates/restart/exit, with the Linux-only autostart checkbox before Restart.
+        root.Children.Add(new MenuEntry { Id = (int)IdSaveShort, Label = TraySettings.SaveLabel(config.ShortClipSeconds, config.ShortClipHotkey) });
+        root.Children.Add(new MenuEntry { Id = (int)IdSaveLong, Label = TraySettings.SaveLabel(config.LongClipSeconds, config.LongClipHotkey) });
+        Sep();
         root.Children.Add(new MenuEntry { Id = (int)IdOpenFolder, Label = "Open Clips Folder" });
         root.Children.Add(new MenuEntry { Id = (int)IdOpenLastClip, Label = "Open Last Clip" });
         root.Children.Add(new MenuEntry { Id = (int)IdPickFolder, Label = "Select Clips Folder..." });
@@ -526,28 +496,31 @@ internal sealed class LinuxTrayIcon : IDisposable
             Radio(IdLong120, "2 minutes", config.LongClipSeconds, 120),
             Radio(IdLong180, "3 minutes", config.LongClipSeconds, 180),
             Radio(IdLong300, "5 minutes", config.LongClipSeconds, 300)));
-        root.Children.Add(Submenu(IdSubBitrate, "Video Bitrate / RAM",
-            BitrateOptions.Select(o => RadioInt(o.Id, o.Label, config.VideoBitrateMbps, o.Mbps)).ToArray()));
+        root.Children.Add(Submenu(IdSubBitrate, "Video Bitrate",
+            [.. TraySettings.BitratesMbps.Select((mbps, i) =>
+                RadioInt(IdBitrateBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps, mbps))]));
+        // Two rows, because there are two outcomes here: every encoder in the config but libx264 is NVENC,
+        // and which way the picture takes to it is settled when the capture starts.
+        var cpu = config.VideoEncoder == "libx264" ? 1 : 0;
+        var ffmpeg = FfmpegLocator.Present;
+        var cpuRow = RadioInt(IdEncoderCpu,
+            "CPU (x264 or x265, follows Video Codec)" + (ffmpeg ? "" : " - needs ffmpeg"), cpu, 1);
+        cpuRow.Enabled = ffmpeg;
         root.Children.Add(Submenu(IdSubEncoder, "Video Encoder",
-            RadioName(IdEncoderDirect, "Direct NVENC (0-copy VRAM, no ffmpeg)", config.VideoEncoder, "nvenc_direct"),
-            RadioName(IdEncoderNvenc, "NVIDIA NVENC via ffmpeg (h264_nvenc)", config.VideoEncoder, "h264_nvenc"),
-            RadioName(IdEncoderX264, "CPU x264 (libx264)", config.VideoEncoder, "libx264")));
+            RadioInt(IdEncoderHardware, "Hardware (NVIDIA NVENC)", cpu, 0), cpuRow));
         root.Children.Add(Submenu(IdSubCodec, "Video Codec",
             RadioInt(IdCodecHevc, "HEVC / H.265  (sharper at the same bitrate)", config.UseHevc ? 1 : 0, 1),
             RadioInt(IdCodecH264, "H.264  (wider compatibility)", config.UseHevc ? 1 : 0, 0)));
         root.Children.Add(Submenu(IdSubNotifications, "Notifications",
             RadioInt(IdNotifyOverlay, "Game Overlay (Medal style)", config.UseOverlayNotification ? 1 : 0, 1),
-            RadioInt(IdNotifyToast, "Windows Toast", config.UseWindowsToastNotification ? 1 : 0, 1),
+            RadioInt(IdNotifyToast, "System Notification", config.UseWindowsToastNotification ? 1 : 0, 1),
             RadioInt(IdNotifyNone, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification ? 1 : 0, 1),
-            Check(IdNotifySound, "Play Sound Notification", config.PlaySoundNotification)));
+            Check(IdNotifySound, "Play Sound", config.PlaySoundNotification)));
         root.Children.Add(HotkeySubmenu(IdSubShortHotkey, "Short Clip Hotkey", isShort: true));
         root.Children.Add(HotkeySubmenu(IdSubLongHotkey, "Long Clip Hotkey", isShort: false));
         root.Children.Add(Submenu(IdSubQuota, "Clips Storage Limit",
-            RadioInt(IdQuota0, "Unlimited", config.MaxClipsFolderSizeGB, 0),
-            RadioInt(IdQuota10, "10 GB", config.MaxClipsFolderSizeGB, 10),
-            RadioInt(IdQuota20, "20 GB", config.MaxClipsFolderSizeGB, 20),
-            RadioInt(IdQuota30, "30 GB", config.MaxClipsFolderSizeGB, 30),
-            RadioInt(IdQuota50, "50 GB", config.MaxClipsFolderSizeGB, 50)));
+            [.. ClippyConfig.SupportedClipLimitsGB.Select((gb, i) =>
+                RadioInt(IdLimitBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB, gb))]));
         root.Children.Add(AudioSubmenu(IdSubAudio));
         root.Children.Add(MicSubmenu(IdSubMic));
 
@@ -557,10 +530,10 @@ internal sealed class LinuxTrayIcon : IDisposable
             Id = (int)IdStartWithSystem,
             Label = "Start with System",
             ToggleType = "checkmark",
-            ToggleState = LinuxDesktopIntegration.IsAutostartEnabled() ? 1 : 0,
+            ToggleState = IsAutostartEnabled() ? 1 : 0,
         });
         root.Children.Add(new MenuEntry { Id = (int)IdOpenLogs, Label = "Open Logs Folder" });
-        root.Children.Add(new MenuEntry { Id = (int)IdCheckUpdates, Label = "Check for Updates" });
+        root.Children.Add(new MenuEntry { Id = (int)IdCheckUpdates, Label = TraySettings.UpdateLabel(UpdateService.AvailableTag) });
         root.Children.Add(new MenuEntry { Id = (int)IdRestart, Label = "Restart" });
         root.Children.Add(new MenuEntry { Id = (int)IdExit, Label = "Exit" });
         return root;
@@ -571,16 +544,12 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
 
         // Local functions cannot be overloaded in C#, so each numeric shape carries its own name:
-        // Radio for the double-valued durations, RadioInt for the whole-number settings,
-        // RadioName for the settings whose value is a string (the encoder).
+        // Radio for the double-valued durations, RadioInt for the whole-number settings.
         MenuEntry Radio(uint id, string label, double current, double choice) =>
             new() { Id = (int)id, Label = label, ToggleType = "radio", ToggleState = Math.Abs(current - choice) < 0.5 ? 1 : 0 };
 
         MenuEntry RadioInt(uint id, string label, int current, int choice) =>
             new() { Id = (int)id, Label = label, ToggleType = "radio", ToggleState = current == choice ? 1 : 0 };
-
-        MenuEntry RadioName(uint id, string label, string current, string choice) =>
-            new() { Id = (int)id, Label = label, ToggleType = "radio", ToggleState = string.Equals(current, choice, StringComparison.OrdinalIgnoreCase) ? 1 : 0 };
 
         MenuEntry Check(uint id, string label, bool current) =>
             new() { Id = (int)id, Label = label, ToggleType = "checkmark", ToggleState = current ? 1 : 0 };
@@ -591,12 +560,12 @@ internal sealed class LinuxTrayIcon : IDisposable
             var current = isShort ? config.ShortClipHotkey : config.LongClipHotkey;
             var idBase = isShort ? IdHotkeyShortBase : IdHotkeyLongBase;
             var entry = new MenuEntry { Id = (int)id, Label = $"{title} (now {current})", Children = [] };
-            for (var i = 0; i < HotkeyChoices.Length; i++)
+            for (var i = 0; i < TraySettings.Hotkeys.Length; i++)
             {
-                if (i == HotkeySeparatorAfter)
+                if (i == TraySettings.FirstKeypadRow)
                     entry.Children.Add(new MenuEntry { Id = (int)(IdSepBase + 100 + (isShort ? 0 : 50) + i), Separator = true });
 
-                var (key, label) = HotkeyChoices[i];
+                var (key, label) = TraySettings.Hotkeys[i];
                 entry.Children.Add(new MenuEntry
                 {
                     Id = (int)(idBase + (uint)i),
@@ -622,7 +591,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 ToggleType = "radio",
                 ToggleState = isDefault ? 1 : 0,
             });
-            var sinks = host.ListAudioSinks();
+            var sinks = audioSinks = host.ListAudioSinks();
             if (sinks.Count > 0)
                 entry.Children.Add(new MenuEntry { Id = (int)(IdSepBase + 200), Separator = true });
             for (var i = 0; i < Math.Min(sinks.Count, MaxAudioDevices); i++)
@@ -663,7 +632,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 ToggleType = "radio",
                 ToggleState = isDefault ? 1 : 0,
             });
-            var mics = host.ListMicrophones();
+            var mics = microphones = host.ListMicrophones();
             if (mics.Count > 0)
                 entry.Children.Add(new MenuEntry { Id = (int)(IdSepBase + 301), Separator = true });
             for (var i = 0; i < Math.Min(mics.Count, MaxMicDevices); i++)
@@ -681,30 +650,13 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
     }
 
-    private MenuEntry? FindEntry(int id)
-    {
-        var root = BuildMenu();
-        if (id == 0)
-            return root;
-        var stack = new Stack<MenuEntry>();
-        stack.Push(root);
-        while (stack.Count > 0)
-        {
-            var entry = stack.Pop();
-            if (entry.Id == id)
-                return entry;
-            foreach (var child in entry.Children)
-                stack.Push(child);
-        }
-        return null;
-    }
-
     private byte[] ServeGetLayout(DbusReader body)
     {
         var parentId = body.ReadInt32();
         body.ReadInt32();  // recursion depth: ignored, the tree is small enough to always send whole
         body.ReadStringArray();
-        var entry = FindEntry(parentId) ?? FindEntry(0)!;
+        var root = BuildMenu();
+        var entry = FlattenMenu(root).FirstOrDefault(e => e.Id == parentId) ?? root;
 
         return WriteBody(w =>
         {
@@ -755,7 +707,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
 
         Prop("label", "s", x => x.String(entry.Label));
-        Prop("enabled", "b", x => x.Bool(true));
+        Prop("enabled", "b", x => x.Bool(entry.Enabled));
         Prop("visible", "b", x => x.Bool(true));
         if (entry.Children.Count > 0)
             Prop("children-display", "s", x => x.String("submenu"));
@@ -766,18 +718,20 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
     }
 
-    private byte[] ServeGetGroupProperties(DbusReader body)
+    internal byte[] ServeGetGroupProperties(DbusReader body)
     {
         var ids = body.ReadInt32Array();
         body.ReadStringArray(); // the property-name filter; we always return everything
+        // Built once for the whole request: a panel asks for more than a hundred ids at a time.
+        var root = BuildMenu();
+        var entries = FlattenMenu(root).Append(root).ToDictionary(e => e.Id);
         var (lengthPosition, contentStart) = (0, 0);
         return WriteBody(w =>
         {
             (lengthPosition, contentStart) = w.BeginArray(8);
             foreach (var id in ids)
             {
-                var entry = FindEntry(id);
-                if (entry is null)
+                if (!entries.TryGetValue(id, out var entry))
                     continue;
                 w.Align(8);
                 w.Int32(entry.Id);
@@ -798,64 +752,85 @@ internal sealed class LinuxTrayIcon : IDisposable
         return [];
     }
 
-    private void OnMenuClicked(int id)
+    internal void OnMenuClicked(int id)
     {
         var config = host.Config;
-        void SaveConfig(string what)
+
+        // Applies one choice here and in the file. False when the user had to be told something about the
+        // file: a card shows only the newest text, so nothing else may follow it.
+        bool Save(string what, Action<ClippyConfig> change)
         {
-            config.Save();
+            var notice = config.Update(change);
             BumpMenu();
-            Console.WriteLine($"Tray: {what} saved to config.json.");
+            Console.WriteLine($"Tray: {what}.");
+            if (notice is null)
+                return true;
+            NotificationCenter.Reply(notice);
+            return false;
         }
 
-        // Bitrates and hotkeys are matched from their tables rather than one case per value --
-        // the same table-over-switch choice the Windows handler makes.
-        var bitrate = Array.Find(BitrateOptions, o => o.Id == (uint)id);
-        if (bitrate.Mbps > 0)
+        void SaveEncoding(string what, Action<ClippyConfig> change)
         {
-            config.VideoBitrateMbps = bitrate.Mbps;
-            SaveConfig($"Video bitrate {bitrate.Mbps} Mbps");
+            Save(what, change);
             host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
+        }
+
+        void SaveAudio(string what, Action<ClippyConfig> change)
+        {
+            Save(what, change);
+            host.RestartAudio();
+        }
+
+        // Rows that come from a table are ranges of ids rather than cases: the base plus the row's index.
+        // id - uint is long in C#, so the arithmetic comes back to int explicitly.
+        var bitrateIndex = id - (int)IdBitrateBase;
+        if (bitrateIndex >= 0 && bitrateIndex < TraySettings.BitratesMbps.Length)
+        {
+            var mbps = TraySettings.BitratesMbps[bitrateIndex];
+            SaveEncoding($"Video bitrate {mbps} Mbps", c => c.VideoBitrateMbps = mbps);
             return;
         }
 
-        // Hotkey ids are ranges over the choices table, one per clip, exactly like the Windows
-        // handler; id - uint is long in C#, so the arithmetic comes back to int explicitly.
+        var limitIndex = id - (int)IdLimitBase;
+        if (limitIndex >= 0 && limitIndex < ClippyConfig.SupportedClipLimitsGB.Length)
+        {
+            var limit = ClippyConfig.SupportedClipLimitsGB[limitIndex];
+            Save($"Clips storage limit {TraySettings.LimitLabel(limit)}", c => c.MaxClipsFolderSizeGB = limit);
+            // Even when the file could not be written: the limit is in force, and this is about losing clips.
+            WarnAboutLimit(host.ClipsFolder);
+            return;
+        }
+
         var shortIndex = id - (int)IdHotkeyShortBase;
         var longIndex = id - (int)IdHotkeyLongBase;
         string? hotkeyKey = null;
         var hotkeyIsShort = false;
-        if (shortIndex >= 0 && shortIndex < HotkeyChoices.Length)
+        if (shortIndex >= 0 && shortIndex < TraySettings.Hotkeys.Length)
         {
             hotkeyIsShort = true;
-            hotkeyKey = HotkeyChoices[shortIndex].Key;
+            hotkeyKey = TraySettings.Hotkeys[shortIndex].Key;
         }
-        else if (longIndex >= 0 && longIndex < HotkeyChoices.Length)
+        else if (longIndex >= 0 && longIndex < TraySettings.Hotkeys.Length)
         {
-            hotkeyKey = HotkeyChoices[longIndex].Key;
+            hotkeyKey = TraySettings.Hotkeys[longIndex].Key;
         }
 
         if (hotkeyKey is not null)
         {
-            // One key can only mean one thing: refuse a binding that would leave the other clip
-            // with no hotkey at all -- the same rejection the Windows menu makes.
-            var other = hotkeyIsShort ? config.LongClipHotkey : config.ShortClipHotkey;
-            if (string.Equals(hotkeyKey, other, StringComparison.OrdinalIgnoreCase))
+            if (TraySettings.HotkeyClash(config, hotkeyKey, hotkeyIsShort) is { } clash)
             {
-                Console.WriteLine($"Tray: {hotkeyKey} is already bound to the other clip; ignored.");
+                Console.WriteLine($"Tray: {clash}");
+                NotificationCenter.Reply(clash);
                 return;
             }
 
-            if (hotkeyIsShort)
+            Save($"{(hotkeyIsShort ? "Short" : "Long")} clip hotkey {hotkeyKey}", c =>
             {
-                config.ShortClipHotkey = hotkeyKey;
-                SaveConfig($"Short clip hotkey {hotkeyKey}");
-            }
-            else
-            {
-                config.LongClipHotkey = hotkeyKey;
-                SaveConfig($"Long clip hotkey {hotkeyKey}");
-            }
+                if (hotkeyIsShort)
+                    c.ShortClipHotkey = hotkeyKey;
+                else
+                    c.LongClipHotkey = hotkeyKey;
+            });
             // The hook rebinds live: the next keypress follows the menu, no restart.
             host.RebindHotkeys(config.ShortClipHotkey, config.LongClipHotkey);
             return;
@@ -863,14 +838,24 @@ internal sealed class LinuxTrayIcon : IDisposable
 
         switch ((uint)id)
         {
+            case IdSaveShort:
+                SaveClip(shortClip: true);
+                break;
+            case IdSaveLong:
+                SaveClip(shortClip: false);
+                break;
             case IdOpenFolder:
-                OpenPath(host.ClipsFolder);
+                OpenFolder(host.ClipsFolder);
+                break;
+            case IdOpenLogs:
+                OpenFolder(host.LogsFolder);
                 break;
             case IdOpenLastClip:
                 OpenLastClip();
                 break;
             case IdPickFolder:
-                PickClipsFolder();
+                // Open for as long as the user thinks about it, and the menu is served by this thread.
+                _ = Task.Run(PickClipsFolder);
                 break;
             case IdSelectScreen:
                 // The portal picker can sit for up to a minute; the tray's dispatch thread must
@@ -878,100 +863,66 @@ internal sealed class LinuxTrayIcon : IDisposable
                 _ = Task.Run(host.SelectScreen);
                 break;
             case IdOpenConfig:
+                // Write the defaults out first when the file is gone, so there is something to open.
+                if (!File.Exists(host.ConfigPath))
+                    config.Save();
                 OpenPath(host.ConfigPath);
                 break;
-            case IdShort15: config.ShortClipSeconds = 15; SaveConfig("Short clip duration 15 s"); break;
-            case IdShort30: config.ShortClipSeconds = 30; SaveConfig("Short clip duration 30 s"); break;
-            case IdShort60: config.ShortClipSeconds = 60; SaveConfig("Short clip duration 60 s"); break;
-            case IdLong60: config.LongClipSeconds = 60; SaveConfig("Long clip duration 1 m"); break;
-            case IdLong120: config.LongClipSeconds = 120; SaveConfig("Long clip duration 2 m"); break;
-            case IdLong180: config.LongClipSeconds = 180; SaveConfig("Long clip duration 3 m"); break;
-            case IdLong300: config.LongClipSeconds = 300; SaveConfig("Long clip duration 5 m"); break;
-            case IdEncoderDirect:
-                config.VideoEncoder = "nvenc_direct";
-                SaveConfig("Video encoder Direct NVENC");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
-            case IdEncoderNvenc:
-                config.VideoEncoder = "h264_nvenc";
-                SaveConfig("Video encoder h264_nvenc");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
-            case IdEncoderX264:
-                config.VideoEncoder = "libx264";
-                SaveConfig("Video encoder libx264");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
-            case IdCodecHevc:
-                config.VideoCodec = "hevc";
-                SaveConfig("Video codec HEVC");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
-            case IdCodecH264:
-                config.VideoCodec = "h264";
-                SaveConfig("Video codec H.264");
-                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
-                break;
+            case IdShort15: Save("Short clip duration 15 s", c => c.ShortClipSeconds = 15); break;
+            case IdShort30: Save("Short clip duration 30 s", c => c.ShortClipSeconds = 30); break;
+            case IdShort60: Save("Short clip duration 60 s", c => c.ShortClipSeconds = 60); break;
+            case IdLong60: Save("Long clip duration 1 m", c => c.LongClipSeconds = 60); break;
+            case IdLong120: Save("Long clip duration 2 m", c => c.LongClipSeconds = 120); break;
+            case IdLong180: Save("Long clip duration 3 m", c => c.LongClipSeconds = 180); break;
+            case IdLong300: Save("Long clip duration 5 m", c => c.LongClipSeconds = 300); break;
+            case IdEncoderHardware: SaveEncoding("Video encoder NVENC", c => c.VideoEncoder = "nvenc_direct"); break;
+            case IdEncoderCpu: SaveEncoding("Video encoder CPU", c => c.VideoEncoder = "libx264"); break;
+            case IdCodecHevc: SaveEncoding("Video codec HEVC", c => c.VideoCodec = "hevc"); break;
+            case IdCodecH264: SaveEncoding("Video codec H.264", c => c.VideoCodec = "h264"); break;
             case IdNotifyOverlay:
-                config.NotificationType = "overlay";
-                SaveConfig("Notifications: Game Overlay");
                 // A live preview of what was just picked: the card itself, or the desktop toast
                 // when the card could not come up.
-                NotificationCenter.NotificationModePreview("Overlay Enabled — clip notifications will appear here");
+                if (Save("Notifications: Game Overlay", c => c.NotificationType = "overlay"))
+                    NotificationCenter.NotificationModePreview("Overlay Enabled — clip notifications will appear here");
                 break;
             case IdNotifyToast:
-                config.NotificationType = "windows_toast";
-                SaveConfig("Notifications: Windows Toast");
-                NotificationCenter.NotificationModePreview("System Toast Enabled — clip notifications will appear here");
+                if (Save("Notifications: System Notification", c => c.NotificationType = "windows_toast"))
+                    NotificationCenter.NotificationModePreview("System Notification Enabled — clip notifications will appear here");
                 break;
-            case IdNotifyNone:
-                config.NotificationType = "none";
-                SaveConfig("Notifications: Sound Only");
-                break;
+            case IdNotifyNone: Save("Notifications: Sound Only", c => c.NotificationType = "none"); break;
             case IdNotifySound:
-                config.PlaySoundNotification = !config.PlaySoundNotification;
-                SaveConfig($"Play sound notification {(config.PlaySoundNotification ? "on" : "off")}");
-                if (config.PlaySoundNotification)
+            {
+                var on = !config.PlaySoundNotification;
+                Save($"Play sound {(on ? "on" : "off")}", c => c.PlaySoundNotification = on);
+                if (on)
                 {
                     // Let the user hear exactly what a saved clip will play, straight from the
                     // toggle that turns it on.
                     LinuxNotifications.PlayExportSaved(config.CustomSoundPath, Path.GetTempPath());
                 }
                 break;
-            case IdQuota0: config.MaxClipsFolderSizeGB = 0; SaveConfig("Clips storage limit Unlimited"); break;
-            case IdQuota10: config.MaxClipsFolderSizeGB = 10; SaveConfig("Clips storage limit 10 GB"); break;
-            case IdQuota20: config.MaxClipsFolderSizeGB = 20; SaveConfig("Clips storage limit 20 GB"); break;
-            case IdQuota30: config.MaxClipsFolderSizeGB = 30; SaveConfig("Clips storage limit 30 GB"); break;
-            case IdQuota50: config.MaxClipsFolderSizeGB = 50; SaveConfig("Clips storage limit 50 GB"); break;
-            case IdAudioDefault:
-                host.SetAudioDevice("default");
-                BumpMenu();
-                break;
+            }
+            case IdAudioDefault: SaveAudio("Audio device: Default (System)", c => c.AudioDevice = "default"); break;
             case IdMicEnabled:
-                config.RecordMicrophone = !config.RecordMicrophone;
-                SaveConfig($"Microphone recording {(config.RecordMicrophone ? "on" : "off")}");
-                // The audio pipeline rebuilds against the new config; the ring and the shared
-                // clock survive the swap, so clips cut across the toggle stay in sync.
-                host.RestartAudio();
+            {
+                var on = !config.RecordMicrophone;
+                SaveAudio($"Microphone recording {(on ? "on" : "off")}", c => c.RecordMicrophone = on);
                 break;
-            case IdMicDefault:
-                config.MicrophoneDevice = "default";
-                SaveConfig("Microphone: Default (System)");
-                host.RestartAudio();
-                BumpMenu();
-                break;
+            }
+            case IdMicDefault: SaveAudio("Microphone: Default (System)", c => c.MicrophoneDevice = "default"); break;
             case IdStartWithSystem:
             {
                 // Autostart lives outside config.json: nothing to save, just flip the boot hook
                 // and refresh the checkbox.
-                var now = !LinuxDesktopIntegration.IsAutostartEnabled();
+                var now = !IsAutostartEnabled();
                 LinuxDesktopIntegration.SetAutostart(now);
+                autostart = null;
                 Console.WriteLine($"Tray: Start with System {(now ? "enabled" : "disabled")}.");
                 BumpMenu();
                 break;
             }
             case IdCheckUpdates:
-                CheckForUpdates();
+                _ = Task.Run(() => UpdateService.CheckAndReportAsync(userInitiated: true));
                 break;
             case IdRestart:
                 host.RestartProcess();
@@ -983,126 +934,133 @@ internal sealed class LinuxTrayIcon : IDisposable
             {
                 // id - uint is long; the list index and the range check want the int back.
                 var audioIndex = (int)(id - AudioDeviceIdBase);
-                if (audioIndex >= 0 && audioIndex < MaxAudioDevices)
+                if (audioIndex >= 0 && audioIndex < Math.Min(audioSinks.Count, MaxAudioDevices))
                 {
-                    var sinks = host.ListAudioSinks();
-                    if (audioIndex < sinks.Count)
-                    {
-                        host.SetAudioDevice(sinks[audioIndex].Name);
-                        BumpMenu();
-                    }
+                    var (name, description) = audioSinks[audioIndex];
+                    SaveAudio($"Audio device: {description} ({name})", c => c.AudioDevice = name);
                     break;
                 }
 
-                // The Microphone menu's radios: same shape, one save + audio restart per pick.
                 var micIndex = (int)(id - MicDeviceIdBase);
-                if (micIndex >= 0 && micIndex < MaxMicDevices)
+                if (micIndex >= 0 && micIndex < Math.Min(microphones.Count, MaxMicDevices))
                 {
-                    var mics = host.ListMicrophones();
-                    if (micIndex < mics.Count)
-                    {
-                        config.MicrophoneDevice = mics[micIndex].Name;
-                        SaveConfig($"Microphone: {mics[micIndex].Description}");
-                        host.RestartAudio();
-                        BumpMenu();
-                    }
+                    var (name, description) = microphones[micIndex];
+                    SaveAudio($"Microphone: {description} ({name})", c => c.MicrophoneDevice = name);
                 }
                 break;
             }
         }
     }
 
+    /// <summary>Kept for as long as the device lists: finding out starts systemctl, and every menu asks.</summary>
+    private bool IsAutostartEnabled()
+    {
+        if (autostart is not { } known || Environment.TickCount64 - known.Asked > 15_000)
+            autostart = known = (LinuxDesktopIntegration.IsAutostartEnabled(), Environment.TickCount64);
+        return known.Enabled;
+    }
+
+    private (bool Enabled, long Asked)? autostart;
+
     /// <summary>
-    /// The clips folder picker: zenity or kdialog, whichever the desktop ships. Both print the
-    /// chosen directory on stdout; a cancelled dialog prints nothing and changes nothing.
+    /// The clips folder dialog: zenity or kdialog, whichever the desktop ships. Both print the chosen
+    /// folder on stdout and exit with 1 when the dialog was cancelled, which changes nothing.
+    ///
+    /// Runs on its own thread, so it must not touch the tray's bus. It has no reason to: the menu does
+    /// not show the folder.
     /// </summary>
-    private void PickClipsFolder()
+    internal void PickClipsFolder()
     {
-        foreach (var picker in new[] { "zenity", "kdialog" })
+        if (Interlocked.Exchange(ref pickingFolder, 1) != 0)
         {
-            try
-            {
-                var psi = new System.Diagnostics.ProcessStartInfo(picker)
-                {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                };
-                if (picker == "zenity")
-                    psi.ArgumentList.Add("--file-selection");
-                else
-                    psi.ArgumentList.Add("--getexistingdirectory");
-                psi.ArgumentList.Add(host.ClipsFolder);
-
-                using var process = System.Diagnostics.Process.Start(psi);
-                if (process is null)
-                    continue;
-                var dir = process.StandardOutput.ReadToEnd().Trim().Trim('"');
-                process.WaitForExit(60_000);
-                if (process.ExitCode != 0 || string.IsNullOrEmpty(dir) || !System.IO.Directory.Exists(dir))
-                    continue;
-
-                host.Config.OutputFolder = dir;
-                host.Config.Save();
-                host.SetClipsFolder(dir);
-                BumpMenu();
-                Console.WriteLine($"Tray: clips folder set to {dir}.");
-                return;
-            }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                // No such picker: try the next one.
-            }
+            NotificationCenter.Reply("The folder dialog is already open.");
+            return;
         }
-        Console.WriteLine("Tray: no folder picker found (install zenity or kdialog).");
-    }
 
-    private void CheckForUpdates()
-    {
-        // Fire and forget: the check is a network call, and the tray must not stall on it. The
-        // shared pipeline routes every step -- Checking, Downloading (with the live bar),
-        // Installing -- through the presenter, so a Sound Only user who explicitly asked for the
-        // check still sees the outcome. An available update is applied right away -- the tarball
-        // path swaps everything the release ships and execs this process into it.
-        _ = Task.Run(async () =>
+        try
         {
-            try
+            foreach (var (program, arguments) in FolderDialogs(host.ClipsFolder))
             {
-                NotificationCenter.CheckingForUpdates();
-                var found = await UpdateService.CheckForUpdateAsync();
-                if (found.Problem is { } problem)
+                try
                 {
-                    NotificationCenter.UpdateFailed(problem);
+                    var start = new ProcessStartInfo(program, arguments) { RedirectStandardOutput = true };
+                    using var process = Process.Start(start)!;
+                    var folder = process.StandardOutput.ReadToEnd().Trim().Trim('"');
+                    process.WaitForExit();
+                    if (process.ExitCode == 1)
+                        return;
+                    if (process.ExitCode != 0 || !Directory.Exists(folder))
+                    {
+                        Console.WriteLine($"Tray: {program} ended with {process.ExitCode} and '{folder}'.");
+                        continue;
+                    }
+
+                    var notice = host.Config.Update(c => c.OutputFolder = folder);
+                    host.SetClipsFolder(folder);
+                    if (!WarnAboutLimit(folder))
+                        NotificationCenter.Reply(notice ?? $"Clips folder: {folder}");
                     return;
                 }
-
-                if (!found.Available)
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
                 {
-                    NotificationCenter.UpToDate(UpdateService.Version);
-                    return;
+                    Console.WriteLine($"Tray: {program} did not start ({ex.Message}).");
                 }
-
-                await UpdateService.ApplyUpdateAsync(found.Tag, found.DownloadUrl, found.ReleaseNotes);
             }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Tray: update check failed ({ex.Message}).");
-                NotificationCenter.UpdateFailed(ex.Message);
-            }
-        });
+            NotificationCenter.Reply("Install zenity or kdialog to choose a folder, or set OutputFolder in config.json.");
+        }
+        finally
+        {
+            Volatile.Write(ref pickingFolder, 0);
+        }
     }
 
-    private void SaveShort()
+    private int pickingFolder;
+
+    /// <summary>
+    /// The dialogs in the order they are tried. zenity takes its start folder only with a slash at the
+    /// end; without one it opens the parent and preselects a file of that name.
+    /// </summary>
+    internal static (string Program, string[] Arguments)[] FolderDialogs(string start) =>
+    [
+        ("zenity", ["--file-selection", "--directory", $"--filename={start.TrimEnd('/')}/"]),
+        ("kdialog", ["--getexistingdirectory", start]),
+    ];
+
+    /// <summary>
+    /// There is no dialog to ask with, so nothing is deleted at the click: the next save or start does it,
+    /// and until then the choice can be taken back. True when there was something to warn about.
+    /// </summary>
+    private bool WarnAboutLimit(string folder)
     {
-        var path = host.SaveClip(true);
-        if (!string.IsNullOrEmpty(path))
-            Console.WriteLine($"Tray: saved {path}");
+        var limit = host.Config.MaxClipsFolderSizeGB;
+        var (count, bytes) = ClipsQuota.Excess(folder, limit);
+        if (count > 0)
+            NotificationCenter.Reply(TraySettings.LimitWarning(limit, count, bytes), holdMs: 8000);
+        return count > 0;
     }
 
-    private void SaveLong()
+    /// <summary>
+    /// Not on this thread: it is the one that answers the panel, and a long clip takes seconds. The save
+    /// shows its own card, whichever way it ends.
+    /// </summary>
+    private void SaveClip(bool shortClip) => Task.Run(() =>
     {
-        var path = host.SaveClip(false);
+        var path = host.SaveClip(shortClip);
         if (!string.IsNullOrEmpty(path))
             Console.WriteLine($"Tray: saved {path}");
+    });
+
+    private static void OpenFolder(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Tray: could not create {path} ({ex.Message}).");
+        }
+        OpenPath(path);
     }
 
     private static void OpenPath(string path)
@@ -1110,38 +1068,32 @@ internal sealed class LinuxTrayIcon : IDisposable
         try
         {
             if (Directory.Exists(path) || File.Exists(path))
+            {
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("xdg-open")
                 {
                     ArgumentList = { path },
                 });
-            else
-                Console.WriteLine($"Tray: {path} does not exist yet.");
+                return;
+            }
+            Console.WriteLine($"Tray: {path} does not exist.");
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             Console.WriteLine($"Tray: xdg-open failed ({ex.Message}).");
         }
+        NotificationCenter.Reply($"Could not open {Path.GetFileName(path.TrimEnd('/'))}.");
     }
 
     private void OpenLastClip()
     {
-        try
+        if (PlatformClipPath.Newest(host.ClipsFolder) is { } clip)
         {
-            var newest = new DirectoryInfo(host.ClipsFolder)
-                .GetFiles("*.mp4", SearchOption.TopDirectoryOnly)
-                .OrderByDescending(f => f.CreationTimeUtc)
-                .FirstOrDefault();
-            if (newest is null)
-            {
-                Console.WriteLine("Tray: no clip has been saved yet.");
-                return;
-            }
-            OpenPath(newest.FullName);
+            OpenPath(clip);
+            return;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Console.WriteLine($"Tray: could not list the clips folder ({ex.Message}).");
-        }
+
+        Console.WriteLine("Tray: no clip has been saved yet.");
+        NotificationCenter.Reply($"No clips yet. Press {host.Config.ShortClipHotkey} to save one.");
     }
 
     /// <summary>
@@ -1179,7 +1131,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 continue;
             }
             if (previous.Label != entry.Label || previous.ToggleType != entry.ToggleType ||
-                previous.ToggleState != entry.ToggleState)
+                previous.ToggleState != entry.ToggleState || previous.Enabled != entry.Enabled)
                 propertyUpdates.Add(entry);
             if (!previous.Children.Select(c => c.Id).SequenceEqual(entry.Children.Select(c => c.Id)))
                 structureChanged = true;
@@ -1217,7 +1169,7 @@ internal sealed class LinuxTrayIcon : IDisposable
     }
 
     /// <summary>Every item of the tree, root excluded -- the flat list the property update wants.</summary>
-    private static IEnumerable<MenuEntry> FlattenMenu(MenuEntry root)
+    internal static IEnumerable<MenuEntry> FlattenMenu(MenuEntry root)
     {
         var stack = new Stack<MenuEntry>();
         stack.Push(root);

@@ -179,15 +179,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         // unidentifiable application"; it is only written when missing or moved.
         LinuxDesktopIntegration.EnsureDesktopFile();
 
-        // Launched with --updated by the update flow's restart: confirm the new version visibly,
-        // even for a Sound Only user -- this is the one notification the update itself owes them.
-        // The summary of what changed travels in the marker file the apply wrote before the
-        // restart; a missing one degrades to the generic card.
-        if (options.Updated)
-        {
-            NotificationCenter.UpdateCompletedFromMarker(UpdateService.Version);
-        }
-
         // Not written into the config instead: the next change in the tray would save it for good.
         if (options.EncoderName != config.VideoEncoder)
             Console.WriteLine("--encoder has no effect on Linux; set VideoEncoder in config.json.");
@@ -215,8 +206,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // announces. Unset (and its window torn down) in Dispose.
             presenter = new LinuxNotificationPresenter(() => config);
             NotificationCenter.SetPresenter(presenter);
+
+            // Launched with --updated by the update flow's restart: confirm the new version visibly,
+            // even for a Sound Only user -- this is the one notification the update itself owes them.
+            // The summary of what changed travels in the marker file the apply wrote before the
+            // restart; a missing one degrades to the generic card.
+            if (options.Updated)
+                NotificationCenter.UpdateCompletedFromMarker(UpdateService.Version);
+
+            // Forced: with the mistake in the file, "none" may not even be what the user asked for.
             if (config.Problem is { } problem)
-                NotificationCenter.Info("Clippy settings", problem);
+                NotificationCenter.Reply(problem, holdMs: 8000);
 
             // The tray FIRST: the icon is the one promise the process must always keep, portal or
             // no portal. Exports against a not-yet-started video pipeline answer "nothing to
@@ -228,6 +228,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             {
                 tray = new LinuxTrayIcon(this);
                 tray.Start();
+                if (config.CheckForUpdates)
+                    _ = Task.Run(UpdateService.CheckInBackgroundAsync);
             }
 
             StartVideo();
@@ -315,6 +317,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (!Monitor.TryEnter(portalGate, TimeSpan.FromSeconds(5)))
         {
             Console.WriteLine("Video: the monitor picker is already open.");
+            if (pickAgain)
+                NotificationCenter.Reply("The screen picker is already open.");
             return;
         }
         VideoStart result;
@@ -787,26 +791,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     }
 
     /// <summary>
-    /// Hot-swaps the captured audio device. The pipeline restarts in place against the same ring,
-    /// so the audio timeline continues on the shared clock and clips cut across the switch stay
-    /// in sync; the old pipeline's final frames are flushed by its Dispose.
-    /// </summary>
-    void LinuxTrayIcon.IHost.SetAudioDevice(string device)
-    {
-        Console.WriteLine($"Audio: switching to '{device}'.");
-        lock (audioRestartGate)
-        {
-            audio?.Dispose();
-            audio = null;
-            config.AudioDevice = device;
-            StartAudio();
-        }
-    }
-
-    /// <summary>The audio restart gate, shared by the device switch and the microphone toggle.</summary>
-    private readonly object audioRestartGate = new();
-
-    /// <summary>
     /// Applies bitrate/codec/encoder changes by restarting the video pipeline in place: the old
     /// gst dies completely (Dispose waits for its exit, so the NVENC session and its VRAM are
     /// released) before the new one starts. The ring and the shared clock are reused, so the replay
@@ -840,6 +824,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             if (direct ? !StartDirectVideo() : !StartSessionVideo())
             {
                 Console.WriteLine("Video: the restarted pipeline failed; recording continues without video.");
+                NotificationCenter.Reply("The video could not be restarted. Choose another encoder or Restart.");
                 return;
             }
             Console.WriteLine($"Video: restarted [{(config.UseHevc ? "HEVC" : "H.264")}] at {bitrateMbps} Mbit/s " +
@@ -888,9 +873,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (sinkCache is not null && DateTime.UtcNow - sinkCacheTime < SinkCacheTtl)
             return sinkCache;
 
+        // An empty list as well: a PC without a device would start a pactl for every query.
         var sinks = LinuxAudioPipeline.ListSinks();
-        if (sinks.Count == 0)
-            return sinks; // a failed probe is not cached: the next menu open retries
         sinkCache = sinks;
         sinkCacheTime = DateTime.UtcNow;
         return sinks;
@@ -918,10 +902,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
     }
 
+    private readonly object audioRestartGate = new();
+
     /// <summary>
     /// Rebuilds the audio pipeline in place against the CURRENT config (RecordMicrophone,
     /// MicrophoneDevice, AudioDevice): the ring and the shared clock survive the swap, so a clip
-    /// cut across the switch stays in sync -- the same hot-swap the audio device menu uses.
+    /// cut across the switch stays in sync, and the old pipeline's Dispose flushes its last frames.
     /// </summary>
     void LinuxTrayIcon.IHost.RestartAudio()
     {
@@ -947,8 +933,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             return micCache;
 
         var mics = LinuxAudioPipeline.ListSources();
-        if (mics.Count == 0)
-            return mics; // a failed probe is not cached: the next menu open retries
         micCache = mics;
         micCacheTime = DateTime.UtcNow;
         return mics;
@@ -1000,6 +984,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // Staying alive is the right answer here: quitting without anything to come back as
             // would take the recorder away over a menu item that did not work.
             Console.WriteLine("Tray: restart needs a real executable path, which this run does not have; still running.");
+            NotificationCenter.Reply("Could not restart: the running program path is unknown.");
             return;
         }
 

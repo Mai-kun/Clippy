@@ -204,12 +204,26 @@ internal static class NotificationCenter
         }
     }
 
-    /// <summary>Ordinary information (an update is available; a setting changed). Not forced.</summary>
-    public static void Info(string title, string subtitle) => Dispatch(new NotificationPayload
+    /// <summary>Not forced: nobody asked, and the tray menu goes on offering it.</summary>
+    public static void UpdateAvailable(string version) => Dispatch(new NotificationPayload
     {
         Kind = NotificationKind.Info,
-        Title = title,
-        Subtitle = subtitle,
+        Title = "Clippy Update",
+        Subtitle = $"{version} is available. Choose Update to {version} in the tray menu.",
+        HoldMs = 4500,
+    });
+
+    /// <summary>
+    /// The answer to something the user just did. Shown in Sound Only mode as well, where a click that
+    /// has no visible effect would look like a broken menu.
+    /// </summary>
+    public static void Reply(string text, int holdMs = 4500) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Clippy",
+        Subtitle = text,
+        ForceVisual = true,
+        HoldMs = holdMs,
     });
 
     /// <summary>The live preview the tray menu fires when a notification mode is picked.</summary>

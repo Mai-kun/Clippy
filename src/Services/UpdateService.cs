@@ -151,6 +151,65 @@ internal static class UpdateService
     }
 
     /// <summary>
+    /// The newer version a check has found, for the row in the tray menu; null when none is known. A check
+    /// that fails later says nothing about it and does not take it back.
+    /// </summary>
+    public static string? AvailableTag => availableTag;
+
+    private static volatile string? availableTag;
+
+    /// <summary>
+    /// One check, and what follows from it. False when GitHub gave no answer.
+    ///
+    /// Asking from the menu means "update me", so that installs what it finds, which replaces the program
+    /// and ends the process. The check at startup only mentions it: replacing a program under a user who
+    /// did not ask for it, mid-game, is not a decision software should make on its own.
+    /// </summary>
+    public static async Task<bool> CheckAndReportAsync(bool userInitiated)
+    {
+        // Only for somebody who waits for it: this card stays until another one replaces it.
+        if (userInitiated)
+            NotificationCenter.CheckingForUpdates();
+
+        var info = await CheckForUpdateAsync().ConfigureAwait(false);
+        Report(info, userInitiated);
+        if (userInitiated && info.Available)
+            await ApplyUpdateAsync(info.Tag, info.DownloadUrl, info.ReleaseNotes).ConfigureAwait(false);
+        return info.Problem is null;
+    }
+
+    /// <summary>
+    /// The check at startup. Started at logon, Clippy is often running before the network is, so it is
+    /// repeated until there is an answer.
+    /// </summary>
+    public static async Task CheckInBackgroundAsync()
+    {
+        while (!await CheckAndReportAsync(userInitiated: false).ConfigureAwait(false))
+            await Task.Delay(TimeSpan.FromHours(1)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Keeps the result for the menu and tells the user, who hears about a failure or about nothing new
+    /// only after asking, and about a new version once.
+    /// </summary>
+    internal static void Report(UpdateInfo info, bool userInitiated)
+    {
+        if (info.Problem is { } problem)
+        {
+            if (userInitiated)
+                NotificationCenter.UpdateFailed(problem);
+            return;
+        }
+
+        var known = availableTag;
+        availableTag = info.Available ? info.Tag : null;
+        if (!info.Available && userInitiated)
+            NotificationCenter.UpToDate(Version);
+        else if (info.Available && !userInitiated && info.Tag != known)
+            NotificationCenter.UpdateAvailable(info.Tag);
+    }
+
+    /// <summary>
     /// The download address of an asset, or null. The checksum GitHub reports for it becomes the fragment
     /// of the address, a part that is never sent to a server, so that <see cref="DownloadReleaseAsync"/>
     /// can compare it with what arrived.

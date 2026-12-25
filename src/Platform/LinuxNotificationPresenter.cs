@@ -23,6 +23,12 @@ namespace Clippy;
 internal sealed class LinuxNotificationPresenter : INotificationPresenter, IDisposable
 {
     private readonly Func<ClippyConfig> config;
+
+    /// <summary>
+    /// The hotkeys, the tray and an update's download announce things from threads of their own. The bus
+    /// connection can carry one call at a time, and the card must not be created twice.
+    /// </summary>
+    private readonly Lock gate = new();
     private LinuxOverlayNotification? overlay;
     private LinuxDbus? toastBus;
     private uint toastNotifyId;
@@ -39,15 +45,18 @@ internal sealed class LinuxNotificationPresenter : INotificationPresenter, IDisp
         if (isNone && !payload.ForceVisual)
             return; // Sound Only: nothing visual unless the payload insists.
 
-        if (isOverlay || (isNone && payload.ForceVisual))
+        lock (gate)
         {
-            if (AcquireOverlay() is { } card && card.IsReady && card.ShowOrUpdate(payload))
-                return;
-            // The card could not come up (no X11, no Xft): the desktop toast takes over, so an
-            // update progress is never announced by silence.
-        }
+            if (isOverlay || (isNone && payload.ForceVisual))
+            {
+                if (AcquireOverlay() is { } card && card.IsReady && card.ShowOrUpdate(payload))
+                    return;
+                // The card could not come up (no X11, no Xft): the desktop toast takes over, so an
+                // update progress is never announced by silence.
+            }
 
-        SendToast(payload);
+            SendToast(payload);
+        }
     }
 
     private LinuxOverlayNotification? AcquireOverlay()
@@ -120,10 +129,13 @@ internal sealed class LinuxNotificationPresenter : INotificationPresenter, IDisp
 
     public void Dispose()
     {
-        overlay?.Dispose();
-        overlay = null;
-        try { toastBus?.Dispose(); } catch { /* best effort */ }
-        toastBus = null;
+        lock (gate)
+        {
+            overlay?.Dispose();
+            overlay = null;
+            try { toastBus?.Dispose(); } catch { /* best effort */ }
+            toastBus = null;
+        }
     }
 }
 #endif

@@ -578,7 +578,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // Fire and forget, deliberately. This is a network call on the way to recording, and a
             // user whose network hangs must still get their recorder running now, not in ten seconds.
             if (options.Config.CheckForUpdates)
-                _ = Task.Run(() => trayIcon.RunUpdateCheck(userInitiated: false));
+                _ = Task.Run(UpdateService.CheckInBackgroundAsync);
         }
 
         return capture.Capture(options.Duration);
@@ -670,9 +670,14 @@ internal sealed partial class ScreenCapture : IDisposable
                 Console.WriteLine($"Hotkeys: {config.ShortClipHotkey} saves {config.ShortClipSeconds:F0} s, " +
                                     $"{config.LongClipHotkey} saves {config.LongClipSeconds:F0} s.");
 
-                // Lets the tray menu rebind without a restart, the one setting that can.
+                // Lets the tray menu rebind without a restart, and save a clip without a key.
                 if (tray is not null)
+                {
                     tray.rebindHotkeys = hotkeys.Rebind;
+                    tray.saveClip = hotkeys.Request;
+                    if (!hotkeys.HearsKeys)
+                        tray.ShowNotification("Clippy", "Hotkeys are unavailable. Save clips from the tray menu.");
+                }
             }
 
             stopped.Wait();
