@@ -658,9 +658,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// The single entry point every trigger funnels into. The IPC path needs the saved file's path
     /// back (the CLI prints it), so the export runs on the caller's thread under the export gate;
     /// evdev and signal threads get the same treatment and simply drop the return value. A request
-    /// that arrives while an export is running is refused, never queued -- the Windows hotkey
-    /// worker behaves the same way, and a queue would silently turn ten key presses into ten
-    /// delayed exports of the same window.
+    /// that arrives from somewhere else while an export is running is refused, never queued: a queue
+    /// would silently turn ten key presses into ten delayed exports of the same window.
     /// </summary>
     private string HandleTrigger(LinuxHotkeyService.Trigger trigger)
     {
@@ -683,7 +682,10 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         lock (exportGate)
         {
             if (exporting)
+            {
+                NotSaved("Another clip is being saved");
                 return "ERR busy: an export is already running";
+            }
             exporting = true;
         }
 

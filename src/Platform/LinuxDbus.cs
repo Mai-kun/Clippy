@@ -193,15 +193,11 @@ internal sealed partial class LinuxDbus : IDisposable
     /// <summary>
     /// Blocks until a signal on <paramref name="interfaceName"/> whose path equals
     /// <paramref name="signalPath"/> arrives -- the portal's Response for one request handle.
-    /// <paramref name="member"/> narrows it to one signal of an interface that has several on the
-    /// same path. <paramref name="keepOthers"/> false is for a loop that waits on one signal for the
-    /// whole run: nobody will ever ask for the rest, so keeping it would only grow the inbox.
     /// </summary>
-    public (uint Response, byte[] Body) WaitForSignal(string interfaceName, string signalPath, int timeoutMs,
-        string? member = null, bool keepOthers = true)
+    public (uint Response, byte[] Body) WaitForSignal(string interfaceName, string signalPath, int timeoutMs)
     {
-        bool Wanted(in ReceivedMessage m) => m.Type == MessageTypeSignal && m.Interface == interfaceName &&
-            m.Path == signalPath && (member is null || m.Member == member);
+        bool Wanted(in ReceivedMessage m) =>
+            m.Type == MessageTypeSignal && m.Interface == interfaceName && m.Path == signalPath;
 
         // Signals read while some Call was waiting for its reply are already in the inbox.
         for (var i = 0; i < inbox.Count; i++)
@@ -213,8 +209,6 @@ internal sealed partial class LinuxDbus : IDisposable
                 return (m.ResponseCode, m.Body);
             }
         }
-        if (!keepOthers)
-            inbox.Clear();
 
         var deadline = Environment.TickCount64 + timeoutMs;
         while (true)
@@ -222,8 +216,32 @@ internal sealed partial class LinuxDbus : IDisposable
             var message = ReceiveMessage(deadline);
             if (Wanted(message))
                 return (message.ResponseCode, message.Body);
-            if (message.Type == MessageTypeSignal && keepOthers)
+            if (message.Type == MessageTypeSignal)
                 inbox.Add(message);
+        }
+    }
+
+    /// <summary>
+    /// Blocks until the next signal of any kind, for a loop that sees them all and forgets the ones it
+    /// has no use for.
+    /// </summary>
+    public (string Member, string Path, byte[] Body) NextSignal(int timeoutMs)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (true)
+        {
+            ReceivedMessage message;
+            if (inbox.Count > 0)
+            {
+                message = inbox[0];
+                inbox.RemoveAt(0);
+            }
+            else
+            {
+                message = ReceiveMessage(deadline);
+            }
+            if (message.Type == MessageTypeSignal)
+                return ($"{message.Interface}.{message.Member}", message.Path, message.Body);
         }
     }
 
@@ -1175,7 +1193,7 @@ internal sealed class DbusReader : IDisposable
         };
     }
 
-    private List<(string Id, Dictionary<string, DbusValue> Props)> ReadShortcutList()
+    public List<(string Id, Dictionary<string, DbusValue> Props)> ReadShortcutList()
     {
         Align(4);
         var length = (int)ReadUInt32();

@@ -21,6 +21,8 @@ internal static partial class LinuxSelfTest
         failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
         failures += Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
         failures += Check("portal: the lock screen is recognised", LockScreen);
+        failures += Check("hotkeys: the portal's shortcuts save clips, and come back with a new portal", PortalKeys);
+        failures += Check("hotkeys: SIGUSR1 and SIGUSR2 save a clip on an ordinary thread", SignalsSaveClips);
         failures += Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
         failures += Check("overlay: a card is shown, also after the X server was started again", OverlayCard);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
@@ -224,6 +226,24 @@ internal static partial class LinuxSelfTest
     [LibraryImport("libc")]
     private static partial int kill(int process, int signal);
 
+    private static string? SignalsSaveClips()
+    {
+        var saved = new List<LinuxHotkeyService.Trigger>();
+        using var service = new LinuxHotkeyService(trigger =>
+        {
+            lock (saved)
+                saved.Add(trigger);
+            return "OK";
+        }, new ClippyConfig());
+        service.StartSignals();
+        kill(Environment.ProcessId, 10);
+        Thread.Sleep(500);
+        kill(Environment.ProcessId, 12);
+        Thread.Sleep(500);
+        lock (saved)
+            return string.Join(", ", saved) is var got and not "Short, Long" ? $"saved: {got}" : null;
+    }
+
     // The runtime keeps an environment of its own, and Xlib reads the one of the C library.
     [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8)]
     private static partial int setenv(string name, string value, int overwrite);
@@ -379,6 +399,80 @@ internal static partial class LinuxSelfTest
         bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su",
             w => { w.WriteString(name); w.UInt32(0); }, 5000);
 
+    private static readonly Dictionary<string, (string, Action<DbusWriter>)> nothing = [];
+
+    /// <summary>
+    /// Serves a portal's CreateSession on the bus. The bus numbers its connections, and the client is
+    /// expected to be the next one after this.
+    /// </summary>
+    private static Func<Dictionary<string, DbusValue>, Action<DbusWriter>, byte[]> ServeSessions(
+        LinuxDbus desktop, string interfaceName, string sessionPath)
+    {
+        var client = $"1_{int.Parse(desktop.Hello().Split('.')[1]) + 1}";
+        byte[] Answer(Dictionary<string, DbusValue> options, Action<DbusWriter> writeResults)
+        {
+            var request = $"/org/freedesktop/portal/desktop/request/{client}/{options["handle_token"].String}";
+            desktop.SendSignal(request, "org.freedesktop.portal.Request", "Response", "ua{sv}",
+                w => { w.UInt32(0); writeResults(w); });
+            return Body(w => w.ObjectPath(request));
+        }
+        desktop.AddMethodHandler("/org/freedesktop/portal/desktop", interfaceName, "CreateSession",
+            body => Answer(body.ReadStringVariantDict(), w =>
+                w.WriteOptionsDict(new Dictionary<string, (string, Action<DbusWriter>)>
+                {
+                    ["session_handle"] = ("s", v => v.WriteString(sessionPath)),
+                })), "o");
+        return Answer;
+    }
+
+    private static string? PortalKeys()
+    {
+        using var bus = PrivateBus.Start();
+        if (bus is null)
+            return null;
+
+        const string shortcuts = "org.freedesktop.portal.GlobalShortcuts";
+        const string sessionPath = "/org/freedesktop/portal/desktop/session/keys";
+        var saved = 0;
+        using var service = new LinuxHotkeyService(_ => $"clip {Interlocked.Increment(ref saved)}", new ClippyConfig());
+
+        string? PressOn(LinuxDbus desktop, Action join, int expected)
+        {
+            using var bound = new ManualResetEventSlim();
+            var id = "";
+            var answer = ServeSessions(desktop, shortcuts, sessionPath);
+            desktop.AddMethodHandler("/org/freedesktop/portal/desktop", shortcuts, "BindShortcuts", body =>
+            {
+                body.ReadObjectPath();
+                id = body.ReadShortcutList()[0].Id;
+                body.ReadString();
+                bound.Set();
+                return answer(body.ReadStringVariantDict(), w => w.WriteOptionsDict(nothing));
+            }, "o");
+            Own(desktop, "org.freedesktop.portal.Desktop");
+            desktop.StartDispatch();
+            join();
+            if (!bound.Wait(10_000))
+                return "nobody asked for the shortcuts";
+            Thread.Sleep(500);
+            foreach (var member in new[] { "Activated", "Deactivated" })
+            {
+                desktop.SendSignal("/org/freedesktop/portal/desktop", shortcuts, member, "os",
+                    w => { w.ObjectPath(sessionPath); w.WriteString(id); });
+                Thread.Sleep(500);
+            }
+            return saved == expected ? null : $"{saved} clips instead of {expected}";
+        }
+
+        using (var first = LinuxDbus.Connect())
+        {
+            if (PressOn(first, service.StartPortal, 1) is { } error)
+                return error;
+        }
+        using var second = LinuxDbus.Connect();
+        return PressOn(second, () => { }, 2) is { } later ? $"after a restart: {later}" : null;
+    }
+
     /// <summary>
     /// The desktop's side of a screen share, on a private bus: the picker's answers, the cursor and the
     /// end of the session. The descriptor for PipeWire is the one thing it cannot hand out, so the
@@ -390,41 +484,27 @@ internal static partial class LinuxSelfTest
         if (bus is null)
             return null;
 
+        const string screenCast = "org.freedesktop.portal.ScreenCast";
+        const string sessionPath = "/org/freedesktop/portal/desktop/session/test";
         using var desktop = LinuxDbus.Connect();
-        // The bus numbers its connections, and the portal client is the next one.
-        var client = $"1_{int.Parse(desktop.Hello().Split('.')[1]) + 1}";
+        var answer = ServeSessions(desktop, screenCast, sessionPath);
         Dictionary<string, DbusValue>? sources = null;
 
-        byte[] Answer(Dictionary<string, DbusValue> options, Action<DbusWriter> writeResults)
-        {
-            var request = $"/org/freedesktop/portal/desktop/request/{client}/{options["handle_token"].String}";
-            desktop.SendSignal(request, "org.freedesktop.portal.Request", "Response", "ua{sv}",
-                w => { w.UInt32(0); writeResults(w); });
-            return Body(w => w.ObjectPath(request));
-        }
         void Serve(string interfaceName, string member, string signature, Func<DbusReader, byte[]> handler) =>
             desktop.AddMethodHandler("/org/freedesktop/portal/desktop", interfaceName, member, handler, signature);
 
-        const string screenCast = "org.freedesktop.portal.ScreenCast";
-        const string sessionPath = "/org/freedesktop/portal/desktop/session/test";
-        Dictionary<string, (string, Action<DbusWriter>)> nothing = [];
         Serve("org.freedesktop.DBus.Properties", "Get", "v", _ => Body(w => w.Variant("u", v => v.UInt32(3))));
-        Serve(screenCast, "CreateSession", "o", body => Answer(body.ReadStringVariantDict(), w =>
-            w.WriteOptionsDict(new Dictionary<string, (string, Action<DbusWriter>)>
-            {
-                ["session_handle"] = ("s", v => v.WriteString(sessionPath)),
-            })));
         Serve(screenCast, "SelectSources", "o", body =>
         {
             body.ReadObjectPath();
             sources = body.ReadStringVariantDict();
-            return Answer(sources, w => w.WriteOptionsDict(nothing));
+            return answer(sources, w => w.WriteOptionsDict(nothing));
         });
         Serve(screenCast, "Start", "o", body =>
         {
             body.ReadObjectPath();
             body.ReadString();
-            return Answer(body.ReadStringVariantDict(), w =>
+            return answer(body.ReadStringVariantDict(), w =>
                 w.WriteOptionsDict(new Dictionary<string, (string, Action<DbusWriter>)>
                 {
                     ["streams"] = ("a(ua{sv})", v =>

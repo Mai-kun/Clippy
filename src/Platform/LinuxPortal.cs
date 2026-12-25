@@ -189,8 +189,9 @@ internal sealed class LinuxPortal : IDisposable
         {
             try
             {
-                bus.WaitForSignal(SessionInterface, sessionPath, int.MaxValue, "Closed", keepOthers: false);
-                return true;
+                var (member, path, _) = bus.NextSignal(int.MaxValue);
+                if (member == SessionInterface + ".Closed" && path == sessionPath)
+                    return true;
             }
             catch (TimeoutException)
             {
