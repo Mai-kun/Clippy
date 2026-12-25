@@ -40,7 +40,7 @@ foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-time
 
 `Clippy.exe` is a windowed program: without the pipe PowerShell does not wait for it and shows neither
 its output nor its exit code. On Linux run `./Clippy --test-ring` and so on; `--smoke` and
-`--test-nvenc-native` exist only on Windows.
+`--test-nvenc-native` exist only on Windows, `--test-linux` only on Linux.
 
 - `--smoke` checks the parts one by one: graphics and audio devices, tray menu, config file, updates,
   clip names, storage limit, sound. It does **not** record. After a change in capture, encoding or

@@ -87,6 +87,16 @@ if (args.Contains("--test-mp4"))
 if (args.Contains("--test-audio-timeline"))
     return Clippy.AudioTimelineSelfTest.Run();
 
+if (args.Contains("--test-linux"))
+{
+#if LINUX
+    return Clippy.LinuxSelfTest.Run();
+#else
+    Console.WriteLine("Linux-only test.");
+    return 0;
+#endif
+}
+
 if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
     return PrintUsage();
 
@@ -392,6 +402,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-audio-timeline      audio time stamps: gaps, losses, clock drift");
     Console.WriteLine("  --test-card                notification card self-test");
     Console.WriteLine("  --test-config              settings, clips quota, logs and updater self-test");
+    Console.WriteLine("  --test-linux               what the Linux recorder does after a failure (Linux only)");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");

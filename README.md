@@ -183,6 +183,7 @@ Day to day you just click the shortcut. For automation and diagnostics:
 | `--export-at=S` `--export-dur=S` | automatically cut a clip during a test recording |
 | `--smoke` | checks devices, tray, config, updates and sound one by one, without recording (Windows) |
 | `--test-parsers`, `--test-ring`, `--test-mp4`, `--test-audio-timeline`, `--test-card`, `--test-config` | built-in self-tests for containers, the buffer, audio time stamps, the notification card, and settings with quota, logs and updates |
+| `--test-linux` | *(Linux)* built-in self-test of the Linux recorder: what it does after a failure |
 | `--test-nvenc-native` | 30-frame hardware test through direct NVENC in VRAM |
 
 ---

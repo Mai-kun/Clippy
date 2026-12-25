@@ -86,7 +86,7 @@ jobs:
           bin=src/bin/Release/net10.0/linux-x64
           test -f "$bin/libclippy_linux.so" || { echo "libclippy_linux.so is not in the build output"; exit 1; }
           cp src/Tests/mp4-selftest-* "$bin"
-          for t in --test-parsers --test-ring --test-mp4 --test-audio-timeline --test-card --test-config; do
+          for t in --test-parsers --test-ring --test-mp4 --test-audio-timeline --test-card --test-config --test-linux; do
             "$bin/Clippy" "$t" || { echo "$t failed"; exit 1; }
             echo "ok  $t"
           done

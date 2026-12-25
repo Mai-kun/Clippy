@@ -327,7 +327,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             gst = null;
             // Path 3, direct mode only: no gst at all, ffmpeg reads the X display itself and
             // emits the elementary stream on stdout. Same drain, same ring.
-            return directCapture && StartFfmpegX11Grab(config);
+            return directCapture && StartFfmpegX11Grab(encoderName, config);
         }
 
         // A failing pipewiresrc (dead stream, refused fd) exits within a couple of seconds; a
@@ -717,9 +717,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// (x11grab) and emits the elementary stream on stdout. The drain, the ring and the parameter
     /// sets are exactly the two-process path's -- only the capture moved inside ffmpeg.
     /// </summary>
-    private bool StartFfmpegX11Grab(ClippyConfig config)
+    private bool StartFfmpegX11Grab(string encoderName, ClippyConfig config)
     {
-        var encoderName = DesiredFfmpegEncoder(config);
         var startInfo = new ProcessStartInfo
         {
             FileName = FfmpegLocator.Executable,
@@ -760,21 +759,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         ffmpegDebugLog?.Dispose();
         ffmpegDebugLog = LinuxDebugLog.Attach(ffmpeg, LogPaths.Resolve(startLogDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
 
-        // Same probe idea as everywhere else: a rejected encoder exits within milliseconds.
-        if (!encoderName.StartsWith("libx", StringComparison.OrdinalIgnoreCase))
+        // The encoder has been tried out by now, so an early exit means there is no display to grab.
+        if (supervisor.WaitOrStopped(700))
+            return false;
+        if (ffmpeg.HasExited)
         {
-            if (supervisor.WaitOrStopped(700))
-                return false;
-            if (ffmpeg.HasExited)
-            {
-                var failed = encoderName;
-                encoderName = SoftwareEncoder(IsHevc);
-                Console.WriteLine($"Video: {failed} is not available on this machine (ffmpeg exited with " +
-                    $"{ffmpeg.ExitCode}). Falling back to {encoderName}.");
-                ffmpeg.Dispose();
-                ffmpeg = null;
-                return StartFfmpegX11Grab(config);
-            }
+            Console.WriteLine($"Video: ffmpeg could not capture display {DirectDisplay} (exit code {ffmpeg.ExitCode}).");
+            return false;
         }
 
         Console.WriteLine($"Video: encoding {Width}x{Height} [{encoderName}] via x11grab at " +
