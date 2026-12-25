@@ -89,16 +89,7 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdLong120 = 1202;
     private const uint IdLong180 = 1203;
     private const uint IdLong300 = 1204;
-    private const uint IdRate4 = 1301;
-    private const uint IdRate6 = 1302;
-    private const uint IdRate8 = 1303;
-    private const uint IdRate12 = 1304;
-    private const uint IdRate2 = 1305;
-    private const uint IdRate16 = 1306;
-    private const uint IdRate20 = 1307;
-    private const uint IdRate25 = 1308;
-    private const uint IdRate30 = 1309;
-    private const uint IdRate50 = 1310;
+    private const uint IdBitrateBase = 1300;        // + index into TraySettings.BitratesMbps
     private const uint IdEncoderDirect = 1403;
     private const uint IdEncoderNvenc = 1401;
     private const uint IdEncoderX264 = 1402;
@@ -113,7 +104,7 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdMicEnabled = 1701;         // "Record Microphone" checkmark (Linux-only)
     private const uint IdMicDefault = 1702;         // Microphone -> Default (System)
 
-    private const uint IdHotkeyShortBase = 3000;    // + index into HotkeyChoices
+    private const uint IdHotkeyShortBase = 3000;    // + index into TraySettings.Hotkeys
     private const uint IdHotkeyLongBase = 4000;
     private const uint IdAudioDefault = 5000;
     private const uint AudioDeviceIdBase = 5001;
@@ -136,38 +127,6 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdSubMic = 6011;             // Microphone submenu (Linux-only)
     private const uint IdSepBase = 7000;            // separators take sequential ids from here
 
-    /// <summary>The keys both hotkey menus offer, in menu order: F1-F12, then the numeric keypad.</summary>
-    internal static readonly (string Key, string Label)[] HotkeyChoices =
-    [
-        ("F1", "F1"), ("F2", "F2"), ("F3", "F3"), ("F4", "F4"),
-        ("F5", "F5"), ("F6", "F6"), ("F7", "F7"), ("F8", "F8"),
-        ("F9", "F9"), ("F10", "F10"), ("F11", "F11"), ("F12", "F12"),
-        ("NumPad0", "NumPad 0"), ("NumPad1", "NumPad 1"), ("NumPad2", "NumPad 2"),
-        ("NumPad3", "NumPad 3"), ("NumPad4", "NumPad 4"), ("NumPad5", "NumPad 5"),
-        ("NumPad6", "NumPad 6"), ("NumPad7", "NumPad 7"), ("NumPad8", "NumPad 8"),
-        ("NumPad9", "NumPad 9"),
-    ];
-
-    /// <summary>Index of the first keypad row, and the place the separator goes.</summary>
-    private const int HotkeySeparatorAfter = 12;
-
-    /// <summary>
-    /// Every selectable bitrate, with the RAM figure next to it -- the ring buffer's cost for the
-    /// ~190 s it holds, exactly as the Windows menu presents it.
-    /// </summary>
-    internal static readonly (uint Id, int Mbps, string Label)[] BitrateOptions =
-    [
-        (IdRate2, 2, "2 Mbps  (~75 MB RAM)"),
-        (IdRate4, 4, "4 Mbps  (~150 MB RAM)"),
-        (IdRate6, 6, "6 Mbps  (~225 MB RAM)"),
-        (IdRate8, 8, "8 Mbps  (~300 MB RAM)"),
-        (IdRate12, 12, "12 Mbps (~450 MB RAM)"),
-        (IdRate16, 16, "16 Mbps (~600 MB RAM)"),
-        (IdRate20, 20, "20 Mbps (~750 MB RAM)"),
-        (IdRate25, 25, "25 Mbps (~940 MB RAM)"),
-        (IdRate30, 30, "30 Mbps (~1.1 GB RAM)"),
-        (IdRate50, 50, "50 Mbps (~1.9 GB RAM)"),
-    ];
 
     private readonly IHost host;
     private LinuxDbus? bus;
@@ -530,8 +489,9 @@ internal sealed class LinuxTrayIcon : IDisposable
             Radio(IdLong120, "2 minutes", config.LongClipSeconds, 120),
             Radio(IdLong180, "3 minutes", config.LongClipSeconds, 180),
             Radio(IdLong300, "5 minutes", config.LongClipSeconds, 300)));
-        root.Children.Add(Submenu(IdSubBitrate, "Video Bitrate / RAM",
-            BitrateOptions.Select(o => RadioInt(o.Id, o.Label, config.VideoBitrateMbps, o.Mbps)).ToArray()));
+        root.Children.Add(Submenu(IdSubBitrate, "Video Bitrate",
+            [.. TraySettings.BitratesMbps.Select((mbps, i) =>
+                RadioInt(IdBitrateBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps, mbps))]));
         root.Children.Add(Submenu(IdSubEncoder, "Video Encoder",
             RadioName(IdEncoderDirect, "Direct NVENC (0-copy VRAM, no ffmpeg)", config.VideoEncoder, "nvenc_direct"),
             RadioName(IdEncoderNvenc, "NVIDIA NVENC via ffmpeg (h264_nvenc)", config.VideoEncoder, "h264_nvenc"),
@@ -592,12 +552,12 @@ internal sealed class LinuxTrayIcon : IDisposable
             var current = isShort ? config.ShortClipHotkey : config.LongClipHotkey;
             var idBase = isShort ? IdHotkeyShortBase : IdHotkeyLongBase;
             var entry = new MenuEntry { Id = (int)id, Label = $"{title} (now {current})", Children = [] };
-            for (var i = 0; i < HotkeyChoices.Length; i++)
+            for (var i = 0; i < TraySettings.Hotkeys.Length; i++)
             {
-                if (i == HotkeySeparatorAfter)
+                if (i == TraySettings.FirstKeypadRow)
                     entry.Children.Add(new MenuEntry { Id = (int)(IdSepBase + 100 + (isShort ? 0 : 50) + i), Separator = true });
 
-                var (key, label) = HotkeyChoices[i];
+                var (key, label) = TraySettings.Hotkeys[i];
                 entry.Children.Add(new MenuEntry
                 {
                     Id = (int)(idBase + (uint)i),
@@ -814,12 +774,13 @@ internal sealed class LinuxTrayIcon : IDisposable
             host.RestartAudio();
         }
 
-        // Bitrates and hotkeys are matched from their tables rather than one case per value --
-        // the same table-over-switch choice the Windows handler makes.
-        var bitrate = Array.Find(BitrateOptions, o => o.Id == (uint)id);
-        if (bitrate.Mbps > 0)
+        // Rows that come from a table are ranges of ids rather than cases: the base plus the row's index.
+        // id - uint is long in C#, so the arithmetic comes back to int explicitly.
+        var bitrateIndex = id - (int)IdBitrateBase;
+        if (bitrateIndex >= 0 && bitrateIndex < TraySettings.BitratesMbps.Length)
         {
-            SaveEncoding($"Video bitrate {bitrate.Mbps} Mbps", c => c.VideoBitrateMbps = bitrate.Mbps);
+            var mbps = TraySettings.BitratesMbps[bitrateIndex];
+            SaveEncoding($"Video bitrate {mbps} Mbps", c => c.VideoBitrateMbps = mbps);
             return;
         }
 
@@ -833,32 +794,26 @@ internal sealed class LinuxTrayIcon : IDisposable
             return;
         }
 
-        // Hotkey ids are ranges over the choices table, one per clip, exactly like the Windows
-        // handler; id - uint is long in C#, so the arithmetic comes back to int explicitly.
         var shortIndex = id - (int)IdHotkeyShortBase;
         var longIndex = id - (int)IdHotkeyLongBase;
         string? hotkeyKey = null;
         var hotkeyIsShort = false;
-        if (shortIndex >= 0 && shortIndex < HotkeyChoices.Length)
+        if (shortIndex >= 0 && shortIndex < TraySettings.Hotkeys.Length)
         {
             hotkeyIsShort = true;
-            hotkeyKey = HotkeyChoices[shortIndex].Key;
+            hotkeyKey = TraySettings.Hotkeys[shortIndex].Key;
         }
-        else if (longIndex >= 0 && longIndex < HotkeyChoices.Length)
+        else if (longIndex >= 0 && longIndex < TraySettings.Hotkeys.Length)
         {
-            hotkeyKey = HotkeyChoices[longIndex].Key;
+            hotkeyKey = TraySettings.Hotkeys[longIndex].Key;
         }
 
         if (hotkeyKey is not null)
         {
-            // One key can only mean one thing: refuse a binding that would leave the other clip
-            // with no hotkey at all -- the same rejection the Windows menu makes.
-            var other = hotkeyIsShort ? config.LongClipHotkey : config.ShortClipHotkey;
-            if (string.Equals(hotkeyKey, other, StringComparison.OrdinalIgnoreCase))
+            if (TraySettings.HotkeyClash(config, hotkeyKey, hotkeyIsShort) is { } clash)
             {
-                Console.WriteLine($"Tray: {hotkeyKey} is already bound to the other clip; ignored.");
-                NotificationCenter.Reply(
-                    $"{other} already saves the {(hotkeyIsShort ? "long" : "short")} clip. Choose another key.");
+                Console.WriteLine($"Tray: {clash}");
+                NotificationCenter.Reply(clash);
                 return;
             }
 

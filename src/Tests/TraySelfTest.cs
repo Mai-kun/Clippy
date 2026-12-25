@@ -1,3 +1,6 @@
+#if WINDOWS
+using System.Runtime.InteropServices;
+#endif
 using static Clippy.ConfigSelfTest;
 
 namespace Clippy;
@@ -10,15 +13,61 @@ internal static class TraySelfTest
     internal static int RunChecks()
     {
         var failures = 0;
+        failures += Check("Tray: every key and bitrate offered is one the config accepts", Choices);
+        failures += Check("Tray: a key that saves the other clip is refused", TakenKeys);
         failures += Check("Tray: a storage limit names what it deletes", LimitTexts);
-#if LINUX
         failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
+#if LINUX
         failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
         failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
         failures += Check("Tray: the folder dialog asks for a folder and can be cancelled", FolderDialog);
 #endif
         return failures;
     }
+
+    /// <summary>
+    /// A row the config does not accept is written to the file and replaced on the next load, so the menu
+    /// would offer a setting that does not stick. Two names for one key would leave one of them as
+    /// decoration, which is why the keypad rows are checked against the parser rather than trusted.
+    /// </summary>
+    private static void Choices()
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var codes = new HashSet<int>();
+        foreach (var (key, _) in TraySettings.Hotkeys)
+        {
+            Expect(keys.Add(key), true, $"'{key}' is offered once");
+            Expect(ClippyConfig.TryParseHotkey(key, out var code), true, $"the config can parse '{key}'");
+            Expect(codes.Add(code), true, $"'{key}' has a key code of its own");
+        }
+        Expect((keys.Count, TraySettings.Hotkeys[TraySettings.FirstKeypadRow].Key), (22, "NumPad0"), "keys and the first one of the keypad");
+
+        Expect(TraySettings.BitratesMbps.Distinct().Count(), TraySettings.BitratesMbps.Length, "different bitrates");
+        foreach (var mbps in TraySettings.BitratesMbps)
+        {
+            Expect(Math.Clamp(mbps, ClippyConfig.MinVideoBitrateMbps, ClippyConfig.MaxVideoBitrateMbps), mbps, "bitrate in the range of the config");
+            Expect(TraySettings.BitrateLabel(mbps).StartsWith($"{mbps} Mbps", StringComparison.Ordinal), true, $"the label names {mbps} Mbps");
+        }
+        Expect((TraySettings.BitrateLabel(6), TraySettings.BitrateLabel(25)),
+            ("6 Mbps (~45 MB per minute)", "25 Mbps (~188 MB per minute)"), "labels");
+    }
+
+    private static void TakenKeys() => WithConfigFile("{ \"LongClipHotkey\": \"f9\" }", path =>
+    {
+        var config = ClippyConfig.LoadFrom(path);
+        Expect(TraySettings.HotkeyClash(config, "F9", isShort: true), "F9 already saves the long clip. Choose another key.", "the long clip's key");
+        Expect(TraySettings.HotkeyClash(config, "F8", isShort: false), "F8 already saves the short clip. Choose another key.", "the short clip's key");
+        Expect(TraySettings.HotkeyClash(config, "F8", isShort: true), null, "the clip's own key");
+
+        // Edited since the program read it: F7 would clash at the next start.
+        File.WriteAllText(path, "{ \"LongClipHotkey\": \"F7\" }");
+        Expect(TraySettings.HotkeyClash(config, "F7", isShort: true), "F7 is the long clip's key in config.json. Choose another key.", "a key only the file has");
+        Expect(TraySettings.HotkeyClash(config, "F6", isShort: true), null, "a free key");
+
+        File.Delete(path);
+        Expect(TraySettings.HotkeyClash(config, "F7", isShort: true), null, "a free key without a file");
+        Expect(File.Exists(path), false, "looking for the file creates it");
+    });
 
     private static void LimitTexts()
     {
@@ -40,6 +89,105 @@ internal static class TraySelfTest
             ("", " 1 old clip deleted.", " 214 old clips deleted."), "what was deleted");
         Expect((TraySettings.LimitLabel(0), TraySettings.LimitLabel(50)), ("Unlimited", "50 GB"), "labels");
     }
+
+    /// <summary>
+    /// A row of the menu as the user sees it. Setting is false for one that does something at once, and
+    /// Toggles is true for one that is switched on and off instead of being one of several.
+    /// </summary>
+    private sealed record Row(int Id, string Label, bool Checked, bool Enabled, bool Setting, bool Toggles);
+
+    /// <summary>
+    /// Clicks every setting in the menu. Afterwards the menu has to mark it, and a config read back from
+    /// the file has to build the same marks: a choice that is only in memory is gone after a restart.
+    /// </summary>
+    private static void ClicksAreSaved() => WithConfigFile("{ \"VideoBitrateMbps\": 6 } // mine", path =>
+    {
+        using var menu = new Menu(path);
+        var rows = menu.Rows();
+        Expect(rows.Select(r => r.Id).Distinct().Count(), rows.Count, "different menu ids");
+
+        menu.Click(rows.Single(r => r.Label.StartsWith("12 Mbps", StringComparison.Ordinal)).Id);
+        Expect(File.ReadAllText(path), "{ \"VideoBitrateMbps\": 12 } // mine", "file after a click");
+
+        var settings = rows.Where(r => r is { Setting: true, Enabled: true }).ToList();
+        var refused = new List<string>();
+        foreach (var row in settings)
+        {
+            var before = Values(menu.Config);
+            var wanted = !row.Toggles || !menu.Rows().Single(r => r.Id == row.Id).Checked;
+            menu.Click(row.Id);
+            var marked = menu.Rows().Single(r => r.Id == row.Id).Checked;
+            if (marked != wanted && Values(menu.Config) == before)
+            {
+                refused.Add(row.Label);
+                continue;
+            }
+
+            using var restarted = new Menu(path);
+            Expect(marked, wanted, $"'{row.Label}' ({row.Id}) is marked");
+            Expect(restarted.Rows().Single(r => r.Id == row.Id).Checked, wanted, $"'{row.Label}' ({row.Id}) is marked after a restart");
+        }
+
+        // In either hotkey menu the key that saves the other clip, and nothing else.
+        Console.WriteLine($"       {settings.Count} settings clicked, refused: {string.Join(", ", refused)}");
+        Expect(refused.Count, 2, "clicks that changed nothing");
+
+        static string Values(ClippyConfig config) =>
+            System.Text.Json.JsonSerializer.Serialize(config, ClippyConfigContext.Default.ClippyConfig);
+    });
+
+#if WINDOWS
+    /// <summary>The Windows menu, built but never shown, and read back from Windows.</summary>
+    private sealed class Menu(string configPath) : IDisposable
+    {
+        public readonly ClippyConfig Config = ClippyConfig.LoadFrom(configPath);
+        private TrayIcon? tray;
+        private TrayIcon Tray => tray ??= new TrayIcon(Config, () => Path.Combine(Path.GetDirectoryName(configPath)!, "clips"), () => { });
+
+        public List<Row> Rows()
+        {
+            var rows = new List<Row>();
+            var menu = Tray.BuildMenu();
+            try { Read(menu, inSubmenu: false); }
+            finally { DestroyMenu(menu); }
+            return rows;
+
+            void Read(nint from, bool inSubmenu)
+            {
+                const uint MF_BYPOSITION = 0x400, MF_GRAYED = 0x1, MF_CHECKED = 0x8, MF_SEPARATOR = 0x800;
+                for (var i = 0; i < GetMenuItemCount(from); i++)
+                {
+                    if (GetSubMenu(from, i) is var sub and not 0)
+                    {
+                        Read(sub, inSubmenu: true);
+                        continue;
+                    }
+
+                    var state = GetMenuState(from, (uint)i, MF_BYPOSITION);
+                    if ((state & MF_SEPARATOR) != 0)
+                        continue;
+                    var text = new char[256];
+                    var length = GetMenuStringW(from, (uint)i, text, text.Length, MF_BYPOSITION);
+                    var label = new string(text, 0, length);
+                    rows.Add(new Row((int)GetMenuItemID(from, i), label, (state & MF_CHECKED) != 0, (state & MF_GRAYED) == 0,
+                        inSubmenu, Toggles: false));
+                }
+            }
+        }
+
+        public void Click(int id) => Tray.OnMenuClicked((uint)id);
+
+        public void Dispose() => tray?.Dispose();
+
+        [DllImport("user32.dll")] private static extern int GetMenuItemCount(nint menu);
+        [DllImport("user32.dll")] private static extern uint GetMenuItemID(nint menu, int position);
+        [DllImport("user32.dll")] private static extern nint GetSubMenu(nint menu, int position);
+        [DllImport("user32.dll")] private static extern uint GetMenuState(nint menu, uint item, uint flags);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetMenuStringW(nint menu, uint item, [Out] char[] text, int capacity, uint flags);
+        [DllImport("user32.dll")] private static extern bool DestroyMenu(nint menu);
+    }
+#endif
 
     /// <summary>Collects what the user would be shown while the action runs.</summary>
     private sealed class Cards : INotificationPresenter
@@ -84,46 +232,30 @@ internal static class TraySelfTest
         public void RequestExit() => Asked.Add("exit");
     }
 
-    /// <summary>
-    /// Clicks every setting in the menu. Afterwards the menu has to mark it, and a config read back from
-    /// the file has to build the same marks: a choice that is only in memory is gone after a restart.
-    /// </summary>
-    private static void ClicksAreSaved() => WithConfigFile("{} // mine", path =>
+    /// <summary>The Linux menu, as a panel would ask for it.</summary>
+    private sealed class Menu : IDisposable
     {
-        var folder = Path.GetDirectoryName(path)!;
-        var host = new Host(ClippyConfig.LoadFrom(path), folder);
-        using var tray = new LinuxTrayIcon(host);
+        public readonly ClippyConfig Config;
+        private readonly LinuxTrayIcon tray;
 
-        List<LinuxTrayIcon.MenuEntry> Entries(LinuxTrayIcon from) => [.. LinuxTrayIcon.FlattenMenu(from.BuildMenu())];
-        var entries = Entries(tray);
-        Expect(entries.Select(e => e.Id).Distinct().Count(), entries.Count, "different menu ids");
-
-        var clicked = 0;
-        var refused = 0;
-        foreach (var entry in entries)
+        public Menu(string configPath)
         {
-            // "Start with System" is a checkmark as well, but it would change this system's autostart.
-            if (entry.ToggleType is null || entry.Label == "Start with System")
-                continue;
-
-            var cards = Cards.During(() => tray.OnMenuClicked(entry.Id));
-            clicked++;
-            // A key that already saves the other clip.
-            if (cards.Any(c => c.Contains("already saves")))
-            {
-                refused++;
-                continue;
-            }
-
-            using var restarted = new LinuxTrayIcon(new Host(ClippyConfig.LoadFrom(path), folder));
-            foreach (var (when, menu) in new[] { ("now", Entries(tray)), ("after a restart", Entries(restarted)) })
-                Expect(menu.Single(e => e.Id == entry.Id).ToggleState == 1, entry.ToggleType == "radio" || entry.ToggleState == 0,
-                    $"'{entry.Label}' ({entry.Id}) is marked {when}");
+            Config = ClippyConfig.LoadFrom(configPath);
+            tray = new LinuxTrayIcon(new Host(Config, Path.GetDirectoryName(configPath)!));
         }
-        Console.WriteLine($"       {clicked} of {entries.Count} rows clicked");
-        Expect(refused, 2, "keys refused, one in each hotkey menu");
-        Expect(File.ReadAllText(path).EndsWith("// mine"), true, "the comment in the file is still there");
-    });
+
+        // "Start with System" is marked like a setting, but a click would change this system's autostart.
+        public List<Row> Rows() =>
+        [
+            .. LinuxTrayIcon.FlattenMenu(tray.BuildMenu()).Select(e =>
+                new Row(e.Id, e.Label, e.ToggleState == 1, Enabled: true,
+                    Setting: e.ToggleType is not null && e.Label != "Start with System", Toggles: e.ToggleType == "checkmark")),
+        ];
+
+        public void Click(int id) => tray.OnMenuClicked(id);
+
+        public void Dispose() => tray.Dispose();
+    }
 
     private static void MenuIsBuiltOnce() => InFolder(folder =>
     {

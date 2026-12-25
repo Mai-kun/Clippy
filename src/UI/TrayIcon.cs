@@ -71,16 +71,8 @@ public sealed partial class TrayIcon : IDisposable
     private const uint IDC_LONG_120 = 1202;
     private const uint IDC_LONG_180 = 1203;
     private const uint IDC_LONG_300 = 1204;
-    private const uint IDC_RATE_4 = 1301;
-    private const uint IDC_RATE_6 = 1302;
-    private const uint IDC_RATE_8 = 1303;
-    private const uint IDC_RATE_12 = 1304;
-    private const uint IDC_RATE_2 = 1305;
-    private const uint IDC_RATE_16 = 1306;
-    private const uint IDC_RATE_20 = 1307;
-    private const uint IDC_RATE_25 = 1308;
-    private const uint IDC_RATE_30 = 1309;
-    private const uint IDC_RATE_50 = 1310;
+    /// <summary>Plus the index in <see cref="TraySettings.BitratesMbps"/>.</summary>
+    private const uint BitrateIdBase = 1300;
     private const uint IDC_ENCODER_DIRECT = 1403;
     private const uint IDC_PICK_FOLDER = 1601;
     /// <summary>Plus the index in <see cref="ClippyConfig.SupportedClipLimitsGB"/>.</summary>
@@ -101,57 +93,11 @@ public sealed partial class TrayIcon : IDisposable
     private const uint IDC_NOTIFY_OVERLAY = 1501;
     private const uint IDC_NOTIFY_TOAST = 1502;
     private const uint IDC_NOTIFY_NONE = 1503;
-    // Two contiguous command-id ranges, one per clip, and one table of choices. The id is the range's
-    // base plus the index in the table, so adding a key is a new table row and nothing else -- there
-    // is no per-key constant to declare, no case to add, and no way for the menu and the handler to
-    // disagree about what a command means. The old fixed presets ("F8/F9", "F9/F10", "F11/F12") are
-    // gone: they could only ever set the two bindings together, and the pairs people wanted (F9 for
-    // the long clip with something else on the short one) were not among them.
-    internal const uint HotkeyShortBase = 3000;
-    internal const uint HotkeyLongBase = 4000;
-
-    /// <summary>
-    /// The keys both hotkey menus offer, in menu order: F1-F12, then the numeric keypad. The keypad
-    /// is there because it is the one block of keys a game leaves free -- F-keys are usually taken,
-    /// and on a laptop the numpad doubles as the arrow cluster, so a binding there is not always
-    /// reachable either. That is the user's call, not ours, which is why both are offered.
-    /// </summary>
-    internal static readonly (string Key, string Label)[] HotkeyChoices =
-    [
-        ("F1", "F1"), ("F2", "F2"), ("F3", "F3"), ("F4", "F4"),
-        ("F5", "F5"), ("F6", "F6"), ("F7", "F7"), ("F8", "F8"),
-        ("F9", "F9"), ("F10", "F10"), ("F11", "F11"), ("F12", "F12"),
-        ("NumPad0", "NumPad 0"), ("NumPad1", "NumPad 1"), ("NumPad2", "NumPad 2"),
-        ("NumPad3", "NumPad 3"), ("NumPad4", "NumPad 4"), ("NumPad5", "NumPad 5"),
-        ("NumPad6", "NumPad 6"), ("NumPad7", "NumPad 7"), ("NumPad8", "NumPad 8"),
-        ("NumPad9", "NumPad 9"),
-    ];
-
-    /// <summary>Index of the first keypad row, and the place the separator goes.</summary>
-    private const int HotkeySeparatorAfter = 12;
-
-    /// <summary>
-    /// Every selectable bitrate: menu id, value written to the config, and the menu label.
-    ///
-    /// One table so the menu and the click handler cannot drift apart. The RAM figure is the ring
-    /// buffer's cost for the ~190 s it holds, extrapolated from the measured 12 Mbps -> ~450 MB
-    /// point (~37 MB per Mbps); it is the reason to pick a lower number, so it belongs next to it.
-    /// Every value has to sit inside the config's own 2-50 clamp, or the menu would write something
-    /// the next load silently replaces. --smoke asserts that, so adding a row cannot break it quietly.
-    /// </summary>
-    internal static readonly (uint Id, int Mbps, string Label)[] BitrateOptions =
-    [
-        (IDC_RATE_2, 2, "2 Mbps  (~75 MB RAM)"),
-        (IDC_RATE_4, 4, "4 Mbps  (~150 MB RAM)"),
-        (IDC_RATE_6, 6, "6 Mbps  (~225 MB RAM)"),
-        (IDC_RATE_8, 8, "8 Mbps  (~300 MB RAM)"),
-        (IDC_RATE_12, 12, "12 Mbps (~450 MB RAM)"),
-        (IDC_RATE_16, 16, "16 Mbps (~600 MB RAM)"),
-        (IDC_RATE_20, 20, "20 Mbps (~750 MB RAM)"),
-        (IDC_RATE_25, 25, "25 Mbps (~940 MB RAM)"),
-        (IDC_RATE_30, 30, "30 Mbps (~1.1 GB RAM)"),
-        (IDC_RATE_50, 50, "50 Mbps (~1.9 GB RAM)"),
-    ];
+    // Two contiguous command-id ranges, one per clip, over the one table of keys: the id is the range's
+    // base plus the index in TraySettings.Hotkeys. Adding a key is then a new table row and nothing else,
+    // and the menu and the handler cannot disagree about what a command means.
+    private const uint HotkeyShortBase = 3000;
+    private const uint HotkeyLongBase = 4000;
 
     private const int IDI_APPLICATION = 32512;
 
@@ -642,24 +588,12 @@ public sealed partial class TrayIcon : IDisposable
 
     private void ShowContextMenu()
     {
-        var menu = CreatePopupMenu();
+        var menu = BuildMenu();
         if (menu == 0)
             return;
 
         try
         {
-            AppendMenu(menu, MF_STRING, IDC_OPEN_FOLDER, "Open Clips Folder");
-            AppendMenu(menu, MF_STRING, IDC_OPEN_LAST_CLIP, "Open Last Clip");
-            AppendMenu(menu, MF_STRING, IDC_PICK_FOLDER, "Select Clips Folder...");
-            AppendMenu(menu, MF_STRING, IDC_OPEN_CONFIG, "Open Config");
-            AppendMenu(menu, MF_SEPARATOR, 0, "");
-            AppendSettingsMenus(menu);
-            AppendMenu(menu, MF_SEPARATOR, 0, "");
-            AppendMenu(menu, MF_STRING, IDC_OPEN_LOGS, "📄 Open Logs Folder");
-            AppendMenu(menu, MF_STRING, IDC_CHECK_UPDATES, "Check for Updates");
-            AppendMenu(menu, MF_STRING, IDC_RESTART, "Restart");
-            AppendMenu(menu, MF_STRING, IDC_EXIT, "Exit");
-
             // The mandatory dismissal sequence. GetCursorPos, then SetForegroundWindow, then
             // TrackPopupMenuEx, then a WM_NULL post: without that last message the menu keeps
             // foreground ownership and refuses to close on the next click anywhere else.
@@ -668,133 +602,154 @@ public sealed partial class TrayIcon : IDisposable
             var id = (uint)TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, point.x, point.y, window, 0);
             PostMessage(window, WM_NULL, 0, 0);
 
-            // Bitrates are matched from the table rather than one case per value: adding a rate is
-            // then a single row above instead of a constant, a case and a menu line to keep in step.
-            var bitrate = Array.Find(BitrateOptions, o => o.Id == id);
-            if (bitrate.Mbps > 0)
-            {
-                ApplySetting("Bitrate", $"{bitrate.Mbps} Mbps",
-                    c => c.VideoBitrateMbps = bitrate.Mbps, live: false);
-                return;
-            }
-
-            // Hotkey ids are ranges rather than cases, so the whole menu is handled before the switch: two
-            // contiguous blocks, one per clip, each the range's base plus a row index.
-            if (id >= HotkeyShortBase && id - HotkeyShortBase < HotkeyChoices.Length)
-            {
-                ApplyHotkeyChoice((int)(id - HotkeyShortBase), isShort: true);
-                return;
-            }
-
-            if (id >= HotkeyLongBase && id - HotkeyLongBase < HotkeyChoices.Length)
-            {
-                ApplyHotkeyChoice((int)(id - HotkeyLongBase), isShort: false);
-                return;
-            }
-
-            if (id >= LimitIdBase && id - LimitIdBase < ClippyConfig.SupportedClipLimitsGB.Length)
-            {
-                ApplyLimit(ClippyConfig.SupportedClipLimitsGB[id - LimitIdBase]);
-                return;
-            }
-
-            // The audio-device block is a range too, not individual cases: 5000 is
-            // "Default (System)" and 5001.. index into audioDevices exactly as drawn when the menu
-            // opened, so a device unplugged since then still resolves to the row the user saw.
-            if (id == IDC_AUDIO_DEFAULT)
-            {
-                ApplyAudioDeviceChoice("default", "Default (System)");
-                return;
-            }
-
-            if (id >= AudioDeviceIdBase && id - AudioDeviceIdBase < (uint)Math.Min(audioDevices.Count, MaxAudioDevices))
-            {
-                var (deviceId, deviceName) = audioDevices[(int)(id - AudioDeviceIdBase)];
-                ApplyAudioDeviceChoice(deviceId, deviceName);
-                return;
-            }
-
-            switch (id)
-            {
-                case IDC_OPEN_FOLDER:
-                    OpenOutputFolder();
-                    break;
-                case IDC_OPEN_LAST_CLIP:
-                    OpenLastClip();
-                    break;
-                case IDC_OPEN_CONFIG:
-                    OpenConfig();
-                    break;
-                case IDC_OPEN_LOGS:
-                    OpenLogsFolder();
-                    break;
-                case IDC_CHECK_UPDATES:
-                    CheckForUpdates();
-                    break;
-                case IDC_SHORT_15:
-                    ApplySetting("Short clip", "15s", c => c.ShortClipSeconds = 15, live: true);
-                    break;
-                case IDC_SHORT_30:
-                    ApplySetting("Short clip", "30s", c => c.ShortClipSeconds = 30, live: true);
-                    break;
-                case IDC_SHORT_60:
-                    ApplySetting("Short clip", "60s", c => c.ShortClipSeconds = 60, live: true);
-                    break;
-                case IDC_LONG_60:
-                    ApplySetting("Long clip", "1m", c => c.LongClipSeconds = 60, live: true);
-                    break;
-                case IDC_LONG_120:
-                    ApplySetting("Long clip", "2m", c => c.LongClipSeconds = 120, live: true);
-                    break;
-                case IDC_LONG_180:
-                    ApplySetting("Long clip", "3m", c => c.LongClipSeconds = 180, live: true);
-                    break;
-                case IDC_LONG_300:
-                    ApplySetting("Long clip", "5m", c => c.LongClipSeconds = 300, live: true);
-                    break;
-                case IDC_ENCODER_DIRECT:
-                    ApplySetting("Encoder", "nvenc_direct", c => c.VideoEncoder = "nvenc_direct", live: false);
-                    break;
-                case IDC_ENCODER_NVENC:
-                    ApplySetting("Encoder", "h264_nvenc", c => c.VideoEncoder = "h264_nvenc", live: false);
-                    break;
-                case IDC_ENCODER_X264:
-                    ApplySetting("Encoder", "libx264", c => c.VideoEncoder = "libx264", live: false);
-                    break;
-                case IDC_CODEC_HEVC:
-                    // The codec reaches NVENC through the native bridge, which is opened once per
-                    // session, so this takes effect on the next start for the same reason the encoder
-                    // choice does.
-                    ApplySetting("Codec", "HEVC (H.265)", c => c.VideoCodec = "hevc", live: false);
-                    break;
-                case IDC_CODEC_H264:
-                    ApplySetting("Codec", "H.264", c => c.VideoCodec = "h264", live: false);
-                    break;
-                case IDC_NOTIFY_OVERLAY:
-                    // Live: the next clip uses the new style immediately. Which notifier is actually
-                    // wired is decided in ScreenCapture.RunVideo from capture.Config, so it just works.
-                    ApplySetting("Notification", "Game Overlay", c => c.NotificationType = "overlay", live: true);
-                    break;
-                case IDC_NOTIFY_TOAST:
-                    ApplySetting("Notification", "Windows Toast", c => c.NotificationType = "windows_toast", live: true);
-                    break;
-                case IDC_NOTIFY_NONE:
-                    ApplySetting("Notification", "Sound Only", c => c.NotificationType = "none", live: true);
-                    break;
-                case IDC_PICK_FOLDER:
-                    PickClipsFolder();
-                    break;
-                case IDC_RESTART:
-                    Restart();
-                    break;
-                case IDC_EXIT:
-                    onExit();
-                    break;
-            }
+            OnMenuClicked(id);
         }
         finally
         {
             DestroyMenu(menu);
+        }
+    }
+
+    /// <summary>The whole menu, for the caller to show and destroy; 0 when Windows has no menu to give.</summary>
+    internal nint BuildMenu()
+    {
+        var menu = CreatePopupMenu();
+        if (menu == 0)
+            return 0;
+
+        AppendMenu(menu, MF_STRING, IDC_OPEN_FOLDER, "Open Clips Folder");
+        AppendMenu(menu, MF_STRING, IDC_OPEN_LAST_CLIP, "Open Last Clip");
+        AppendMenu(menu, MF_STRING, IDC_PICK_FOLDER, "Select Clips Folder...");
+        AppendMenu(menu, MF_STRING, IDC_OPEN_CONFIG, "Open Config");
+        AppendMenu(menu, MF_SEPARATOR, 0, "");
+        AppendSettingsMenus(menu);
+        AppendMenu(menu, MF_SEPARATOR, 0, "");
+        AppendMenu(menu, MF_STRING, IDC_OPEN_LOGS, "📄 Open Logs Folder");
+        AppendMenu(menu, MF_STRING, IDC_CHECK_UPDATES, "Check for Updates");
+        AppendMenu(menu, MF_STRING, IDC_RESTART, "Restart");
+        AppendMenu(menu, MF_STRING, IDC_EXIT, "Exit");
+        return menu;
+    }
+
+    internal void OnMenuClicked(uint id)
+    {
+        // Rows that come from a table are ranges of ids rather than cases: the base plus the row's index.
+        if (id >= BitrateIdBase && id - BitrateIdBase < TraySettings.BitratesMbps.Length)
+        {
+            var mbps = TraySettings.BitratesMbps[id - BitrateIdBase];
+            ApplySetting("Bitrate", $"{mbps} Mbps", c => c.VideoBitrateMbps = mbps, live: false);
+            return;
+        }
+
+        if (id >= HotkeyShortBase && id - HotkeyShortBase < TraySettings.Hotkeys.Length)
+        {
+            ApplyHotkeyChoice((int)(id - HotkeyShortBase), isShort: true);
+            return;
+        }
+
+        if (id >= HotkeyLongBase && id - HotkeyLongBase < TraySettings.Hotkeys.Length)
+        {
+            ApplyHotkeyChoice((int)(id - HotkeyLongBase), isShort: false);
+            return;
+        }
+
+        if (id >= LimitIdBase && id - LimitIdBase < ClippyConfig.SupportedClipLimitsGB.Length)
+        {
+            ApplyLimit(ClippyConfig.SupportedClipLimitsGB[id - LimitIdBase]);
+            return;
+        }
+
+        // The audio devices index into audioDevices exactly as drawn when the menu opened, so a device
+        // unplugged since then still resolves to the row the user saw.
+        if (id == IDC_AUDIO_DEFAULT)
+        {
+            ApplyAudioDeviceChoice("default", "Default (System)");
+            return;
+        }
+
+        if (id >= AudioDeviceIdBase && id - AudioDeviceIdBase < (uint)Math.Min(audioDevices.Count, MaxAudioDevices))
+        {
+            var (deviceId, deviceName) = audioDevices[(int)(id - AudioDeviceIdBase)];
+            ApplyAudioDeviceChoice(deviceId, deviceName);
+            return;
+        }
+
+        switch (id)
+        {
+            case IDC_OPEN_FOLDER:
+                OpenOutputFolder();
+                break;
+            case IDC_OPEN_LAST_CLIP:
+                OpenLastClip();
+                break;
+            case IDC_OPEN_CONFIG:
+                OpenConfig();
+                break;
+            case IDC_OPEN_LOGS:
+                OpenLogsFolder();
+                break;
+            case IDC_CHECK_UPDATES:
+                CheckForUpdates();
+                break;
+            case IDC_SHORT_15:
+                ApplySetting("Short clip", "15s", c => c.ShortClipSeconds = 15, live: true);
+                break;
+            case IDC_SHORT_30:
+                ApplySetting("Short clip", "30s", c => c.ShortClipSeconds = 30, live: true);
+                break;
+            case IDC_SHORT_60:
+                ApplySetting("Short clip", "60s", c => c.ShortClipSeconds = 60, live: true);
+                break;
+            case IDC_LONG_60:
+                ApplySetting("Long clip", "1m", c => c.LongClipSeconds = 60, live: true);
+                break;
+            case IDC_LONG_120:
+                ApplySetting("Long clip", "2m", c => c.LongClipSeconds = 120, live: true);
+                break;
+            case IDC_LONG_180:
+                ApplySetting("Long clip", "3m", c => c.LongClipSeconds = 180, live: true);
+                break;
+            case IDC_LONG_300:
+                ApplySetting("Long clip", "5m", c => c.LongClipSeconds = 300, live: true);
+                break;
+            case IDC_ENCODER_DIRECT:
+                ApplySetting("Encoder", "nvenc_direct", c => c.VideoEncoder = "nvenc_direct", live: false);
+                break;
+            case IDC_ENCODER_NVENC:
+                ApplySetting("Encoder", "h264_nvenc", c => c.VideoEncoder = "h264_nvenc", live: false);
+                break;
+            case IDC_ENCODER_X264:
+                ApplySetting("Encoder", "libx264", c => c.VideoEncoder = "libx264", live: false);
+                break;
+            case IDC_CODEC_HEVC:
+                // The codec reaches NVENC through the native bridge, which is opened once per
+                // session, so this takes effect on the next start for the same reason the encoder
+                // choice does.
+                ApplySetting("Codec", "HEVC (H.265)", c => c.VideoCodec = "hevc", live: false);
+                break;
+            case IDC_CODEC_H264:
+                ApplySetting("Codec", "H.264", c => c.VideoCodec = "h264", live: false);
+                break;
+            case IDC_NOTIFY_OVERLAY:
+                // Live: the next clip uses the new style immediately. Which notifier is actually
+                // wired is decided in ScreenCapture.RunVideo from capture.Config, so it just works.
+                ApplySetting("Notification", "Game Overlay", c => c.NotificationType = "overlay", live: true);
+                break;
+            case IDC_NOTIFY_TOAST:
+                ApplySetting("Notification", "Windows Toast", c => c.NotificationType = "windows_toast", live: true);
+                break;
+            case IDC_NOTIFY_NONE:
+                ApplySetting("Notification", "Sound Only", c => c.NotificationType = "none", live: true);
+                break;
+            case IDC_PICK_FOLDER:
+                PickClipsFolder();
+                break;
+            case IDC_RESTART:
+                Restart();
+                break;
+            case IDC_EXIT:
+                onExit();
+                break;
         }
     }
 
@@ -875,8 +830,8 @@ public sealed partial class TrayIcon : IDisposable
             (IDC_LONG_180, "3 minutes", config.LongClipSeconds == 180),
             (IDC_LONG_300, "5 minutes", config.LongClipSeconds == 300));
 
-        var bitrate = Submenu(menu, "Video Bitrate / RAM", [.. BitrateOptions
-            .Select(o => (o.Id, o.Label, config.VideoBitrateMbps == o.Mbps))]);
+        var bitrate = Submenu(menu, "Video Bitrate", [.. TraySettings.BitratesMbps
+            .Select((mbps, i) => (BitrateIdBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps == mbps))]);
 
         var encoder = Submenu(menu, "Video Encoder",
             (IDC_ENCODER_DIRECT, "Direct NVENC (0-copy VRAM, no ffmpeg)", config.VideoEncoder == "nvenc_direct"),
@@ -919,7 +874,7 @@ public sealed partial class TrayIcon : IDisposable
     }
 
     /// <summary>
-    /// One hotkey submenu: every key in <see cref="HotkeyChoices"/>, a separator before the keypad,
+    /// One hotkey submenu: every key in <see cref="TraySettings.Hotkeys"/>, a separator before the keypad,
     /// and a check mark on the key currently bound. The title names that key too.
     ///
     /// Built here rather than through <see cref="Submenu"/> because that helper takes a flat list of
@@ -932,12 +887,12 @@ public sealed partial class TrayIcon : IDisposable
         var idBase = isShort ? HotkeyShortBase : HotkeyLongBase;
 
         var sub = CreatePopupMenu();
-        for (var i = 0; i < HotkeyChoices.Length; i++)
+        for (var i = 0; i < TraySettings.Hotkeys.Length; i++)
         {
-            if (i == HotkeySeparatorAfter)
+            if (i == TraySettings.FirstKeypadRow)
                 AppendMenu(sub, MF_SEPARATOR, 0, "");
 
-            var (key, label) = HotkeyChoices[i];
+            var (key, label) = TraySettings.Hotkeys[i];
             var isCurrent = string.Equals(key, current, StringComparison.OrdinalIgnoreCase);
             AppendMenu(sub, MF_STRING | (isCurrent ? MF_CHECKED : 0), idBase + (uint)i, label);
         }
@@ -993,43 +948,14 @@ public sealed partial class TrayIcon : IDisposable
     /// <summary>
     /// Applies one key chosen from either hotkey menu: reject a clash with the other binding, then
     /// save, rebind live and say so.
-    ///
-    /// The clash check is not politeness. The hook reads its map on every keypress, and one key can
-    /// only mean one thing, so binding F9 to both clips would silently leave the short clip with no
-    /// hotkey at all -- the user would press it and get a 3-minute clip, or nothing, with no error
-    /// anywhere to notice.
     /// </summary>
     private void ApplyHotkeyChoice(int index, bool isShort)
     {
-        if (index < 0 || index >= HotkeyChoices.Length)
-            return;
-
-        var (key, label) = HotkeyChoices[index];
-
-        // Refuse anything the config cannot parse back: a binding written to the file that the
-        // loader then rejects is a dead hotkey that looks configured in the menu.
-        if (!ClippyConfig.TryParseHotkey(key, out _))
+        var (key, label) = TraySettings.Hotkeys[index];
+        if (TraySettings.HotkeyClash(config, key, isShort) is { } clash)
         {
-            Console.WriteLine($"Settings: '{key}' is not a bindable hotkey; ignored.");
-            ShowNotification("Clippy", $"'{key}' cannot be used as a hotkey");
-            return;
-        }
-
-        var other = isShort ? config.LongClipHotkey : config.ShortClipHotkey;
-        if (string.Equals(key, other, StringComparison.OrdinalIgnoreCase))
-        {
-            Console.WriteLine($"Settings: {key} is already bound to the other clip; ignored.");
-            ShowNotification("Clippy", "Hotkeys cannot be identical");
-            return;
-        }
-
-        // The other binding may have been edited in the file since startup. It would clash with this one
-        // at the next start, long after anyone remembers this click.
-        var onDisk = ClippyConfig.LoadFrom(ClippyConfig.Path);
-        if (string.Equals(key, isShort ? onDisk.LongClipHotkey : onDisk.ShortClipHotkey, StringComparison.OrdinalIgnoreCase))
-        {
-            Console.WriteLine($"Settings: {key} is bound to the other clip in the config file; ignored.");
-            ShowNotification("Clippy", $"{key} is already the key of the other clip in config.json");
+            Console.WriteLine($"Settings: {clash}");
+            ShowNotification("Clippy", clash);
             return;
         }
 

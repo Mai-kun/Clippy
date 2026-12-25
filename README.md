@@ -143,7 +143,7 @@ Double-click the tray icon next to the clock to open the clips folder (Windows);
 | **Open config.json** | open the settings file in a text editor |
 | **Short Clip Duration** | short clip length: 15 / 30 / 60 seconds |
 | **Long Clip Duration** | long clip length: 1 / 2 / 3 / 5 minutes |
-| **Video Bitrate / RAM** | bitrate: 2 to 50 Mbps |
+| **Video Bitrate** | bitrate: 2 to 50 Mbps; every row says how large a minute of clip gets |
 | **Video Encoder** | encoder: `nvenc_direct` (0-copy VRAM), `h264_nvenc` or `libx264` |
 | **Video Codec** | codec: `HEVC (H.265)` or `H.264` |
 | **Short Clip Hotkey** | independent hotkey (F1–F12, NumPad 0–9) |

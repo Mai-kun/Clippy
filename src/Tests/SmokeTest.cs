@@ -18,8 +18,6 @@ internal static class SmokeTest
         failures += Check("D3D11: hardware device", D3D11Device);
         failures += Check("WASAPI: endpoints + loopback recorder", Wasapi);
         failures += Check("Media Foundation: startup/shutdown", MediaFoundation);
-        failures += Check("Tray menu: bitrate options are consistent", BitrateOptions);
-        failures += Check("Tray menu: hotkey choices are unique, bindable and do not clash", HotkeyChoices);
         failures += Check("Notification: supported styles and fallback", NotificationTypes);
         failures += Check("Tray menu: last clip is the newest one", LastClip);
         failures += Check("Tray icon: comes back when the taskbar is recreated", TrayIconReturns);
@@ -31,7 +29,6 @@ internal static class SmokeTest
         failures += Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeyRepeat);
         failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
         failures += Check("Audio: the timeline stays on the capture clock", () => Expect(AudioTimelineSelfTest.Run(), 0, "failed timeline checks"));
-        failures += Check("Tray menu: a changed setting is written to the config file", TrayChangeIsSaved);
         failures += Check("Config, quota, logs and updates", () => Expect(ConfigSelfTest.Run(), 0, "failed checks"));
         failures += Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
 
@@ -51,90 +48,6 @@ internal static class SmokeTest
         {
             Console.WriteLine($"[FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
             return 1;
-        }
-    }
-
-    /// <summary>
-    /// The hotkey table has three ways to be wrong that no compiler can see and that all of them
-    /// only show up as a menu item that does nothing:
-    ///
-    ///   * two rows naming the same key, so one check mark wins and the other item is decoration;
-    ///   * two different names that parse to the SAME virtual key (which is why the keypad rows are
-    ///     checked against the parser rather than trusted), so the hook would bind one and ignore
-    ///     the other;
-    ///   * a command id that collides with another menu item -- the same failure the bitrate table
-    ///     has, where one of the two entries becomes unselectable while the other keeps its mark.
-    ///
-    /// The two id ranges are also checked against each other: the short and long menus sit in
-    /// separate blocks, and overlapping blocks would make "which clip is this key for?" a coin toss.
-    /// </summary>
-    private static void HotkeyChoices()
-    {
-        var choices = TrayIcon.HotkeyChoices;
-        if (choices.Length == 0)
-            throw new InvalidOperationException("a hotkey submenu would be empty");
-
-        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenVks = new HashSet<int>();
-        var ids = new HashSet<uint>();
-        var shortRange = TrayIcon.HotkeyChoices.Length;
-
-        for (var i = 0; i < choices.Length; i++)
-        {
-            var (key, label) = choices[i];
-            if (!seenKeys.Add(key))
-                throw new InvalidOperationException($"'{key}' is offered twice in the hotkey menus");
-
-            if (!ClippyConfig.TryParseHotkey(key, out var vk))
-                throw new InvalidOperationException($"'{key}' is in the menu but the config cannot parse it");
-
-            if (!seenVks.Add(vk))
-                throw new InvalidOperationException($"'{key}' maps to virtual key 0x{vk:X2}, which another choice already uses");
-
-            foreach (var id in new[] { TrayIcon.HotkeyShortBase + (uint)i, TrayIcon.HotkeyLongBase + (uint)i })
-            {
-                if (!ids.Add(id))
-                    throw new InvalidOperationException($"menu id {id} is used twice");
-                if (id >= TrayIcon.HotkeyShortBase && id < TrayIcon.HotkeyShortBase + choices.Length
-                    && id >= TrayIcon.HotkeyLongBase && id < TrayIcon.HotkeyLongBase + choices.Length)
-                    throw new InvalidOperationException($"menu id {id} falls into both hotkey ranges");
-            }
-        }
-
-        // The ranges must also stay clear of every id the rest of the menu already uses, or a
-        // hotkey row would quietly steal another menu's click.
-        foreach (var option in TrayIcon.BitrateOptions)
-        {
-            foreach (var id in new[] { TrayIcon.HotkeyShortBase, TrayIcon.HotkeyLongBase })
-            {
-                if (id <= option.Id && option.Id < id + (uint)shortRange)
-                    throw new InvalidOperationException($"hotkey range starting at {id} covers bitrate id {option.Id}");
-            }
-        }
-    }
-
-    /// <summary>
-    /// The tray's bitrate table has to satisfy two things that only fail at runtime, and both fail
-    /// silently: an id used twice makes one of the two rates unselectable while the other one still
-    /// gets its check mark, and a value outside the config's clamp is written to config.json and
-    /// then moved into the range on the next load, so the menu would offer a setting that does not stick.
-    /// </summary>
-    private static void BitrateOptions()
-    {
-        if (TrayIcon.BitrateOptions.Length == 0)
-            throw new InvalidOperationException("the bitrate submenu would be empty");
-
-        var ids = new HashSet<uint>();
-        foreach (var option in TrayIcon.BitrateOptions)
-        {
-            if (!ids.Add(option.Id))
-                throw new InvalidOperationException($"menu id {option.Id} is used twice");
-            if (option.Mbps < ClippyConfig.MinVideoBitrateMbps || option.Mbps > ClippyConfig.MaxVideoBitrateMbps)
-                throw new InvalidOperationException(
-                    $"{option.Mbps} Mbps is outside the {ClippyConfig.MinVideoBitrateMbps}-{ClippyConfig.MaxVideoBitrateMbps} range the config accepts");
-            if (option.Label.Length == 0 || !option.Label.StartsWith($"{option.Mbps} Mbps", StringComparison.Ordinal))
-                throw new InvalidOperationException($"label '{option.Label}' does not name {option.Mbps} Mbps");
-            Console.WriteLine($"       {option.Label}");
         }
     }
 
@@ -385,15 +298,6 @@ private static void FolderPickerApartment()
             throw new InvalidOperationException("the export was lost although the update did not happen");
         finish.Set();
     }
-
-    /// <summary>What a change does to the rest of the file is checked in ConfigSelfTest.</summary>
-    private static void TrayChangeIsSaved() => ConfigSelfTest.WithConfigFile("{ \"VideoBitrateMbps\": 6 } // mine", path =>
-    {
-        // The tray as the menu uses it, minus the icon: notifications go nowhere without one.
-        using var tray = new TrayIcon(ClippyConfig.LoadFrom(path), Path.GetTempPath, () => { });
-        tray.ApplySetting("Bitrate", "12 Mbps", c => c.VideoBitrateMbps = 12, live: false);
-        Expect(File.ReadAllText(path), "{ \"VideoBitrateMbps\": 12 } // mine", "file after a click");
-    });
 
     /// <summary>
     /// A clip the encoder closes at 29.96 s is a 30 s clip to the player. Truncating instead of

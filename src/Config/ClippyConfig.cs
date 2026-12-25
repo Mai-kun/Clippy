@@ -99,17 +99,17 @@ public sealed class ClippyConfig
     public bool UseHevc => string.Equals(VideoCodec, "hevc", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Video bitrate in Mbps, used by the hardware (NVENC) rate control. The ring buffer holds
-    /// ENCODED NAL units, so this value is close to a direct multiplier on its memory use:
-    /// The figures quoted in the tray menu are the ones to go by. Clamped to 2-50, because below 2
-    /// the picture falls apart and above 50 the buffer grows without any visible gain.
+    /// Video bitrate in Mbps, used by the hardware (NVENC) rate control. The replay holds encoded
+    /// video, so this is close to a direct multiplier on the memory of its head, on its disk tail and on
+    /// the size of a clip. Clamped to 2-50, because below 2 the picture falls apart and above 50 the
+    /// files grow without any visible gain.
     /// Ignored by the software fallback, which is CRF-controlled and quality-targeted by design.
     /// </summary>
     public int VideoBitrateMbps { get; set; } = 6;
 
     /// <summary>
-    /// The bitrate range this class accepts. Named rather than inlined at the clamp so the tray's
-    /// bitrate menu can be checked against the same numbers instead of a second copy of them.
+    /// The bitrate range this class accepts. Every value the tray offers lies inside it, or the next
+    /// load would silently replace what the menu wrote.
     /// </summary>
     public const int MinVideoBitrateMbps = 2;
     public const int MaxVideoBitrateMbps = 50;
@@ -276,6 +276,9 @@ public sealed class ClippyConfig
         config.synced = Values(config);
         return config;
     }
+
+    /// <summary>What the file holds by now, which may have been edited since; null when there is none.</summary>
+    internal ClippyConfig? OnDisk() => File.Exists(file) ? LoadFrom(file) : null;
 
     /// <summary>
     /// Reads the values out of the text. Null when it is not JSON at all, with <paramref name="problem"/>
