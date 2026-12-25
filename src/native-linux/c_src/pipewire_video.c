@@ -25,8 +25,6 @@ typedef struct {
     int width;
     int height;
     int fps;
-    double min_frame_interval;
-    double last_frame_time;
     FramePacing pacing;
 
     clippy_video_packet_cb callback;
@@ -59,8 +57,8 @@ static void encode_picture(PipeWireVideoStream* s, const uint8_t* pixels, uint32
 }
 
 // Runs on the loop thread, like on_video_process, so the two never encode at the same time and the
-// clock they read only goes forward. last_frame_time stays untouched: it throttles what the
-// compositor sends, and the first change after a pause must not be dropped for following a repeat.
+// clock they read only goes forward. The throttle does not count these repeats: the first change after
+// a pause must not be dropped for following one.
 static void on_keepalive(void* data, uint64_t expirations) {
     (void)expirations;
     PipeWireVideoStream* s = (PipeWireVideoStream*)data;
@@ -85,12 +83,10 @@ static void on_video_process(void* data) {
 
     double cur_time = monotonic_seconds();
 
-    // Throttle to target FPS
-    if (s->last_frame_time > 0.0 && (cur_time - s->last_frame_time) < s->min_frame_interval) {
+    if (!frame_pacing_admit(&s->pacing, cur_time, 1.0 / s->fps)) {
         pw_stream_queue_buffer(s->stream, b);
         return;
     }
-    s->last_frame_time = cur_time;
 
     uint8_t* data_ptr = (uint8_t*)buf->datas[0].data;
     int mapped = 0;
@@ -158,7 +154,6 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
     s->width = width;
     s->height = height;
     s->fps = fps > 0 ? fps : 60;
-    s->min_frame_interval = 1.0 / (s->fps + 2.0); // Allow slight jitter
     s->callback = cb;
     s->user_data = user_data;
 
