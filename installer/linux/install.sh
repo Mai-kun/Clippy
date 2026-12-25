@@ -120,19 +120,22 @@ AUTOSTART
     echo "systemd --user is unavailable -- XDG autostart entry created instead."
 fi
 
-# Global hotkeys through evdev need the input group; without it the recorder
-# still works, just without direct F8/F9 capture. No argument to id: the calling
-# user is the default, and $USER is not guaranteed to exist (set -u makes a bare
-# reference an error -- seen as "USER: unbound variable" in a clean env).
+# The ways to the F8/F9 hotkeys, the one that costs nothing first. A member of the
+# input group has them already. No argument to id: the calling user is the default,
+# and $USER is not guaranteed to exist (set -u makes a bare reference an error --
+# seen as "USER: unbound variable" in a clean env).
 if ! id -nG | grep -qw input; then
     cat <<HINT
 
-NOTE: for the global F8/F9 hotkeys through evdev, add yourself to the input group:
-    sudo usermod -aG input \$USER
-...and log out and back in. Alternatively, bind your compositor shortcuts
-(KDE Plasma: System Settings > Shortcuts; Niri: config.kdl) to:
+NOTE on the F8/F9 hotkeys: KDE Plasma and other desktops with the global shortcuts
+portal ask about them when Clippy starts, and on X11 they just work. Anywhere else,
+bind these commands in the shortcut settings of your compositor (Niri: config.kdl):
     clippy --save-short
     clippy --save-long
+The last resort is the input group. Clippy then reads the keyboard directly, but so
+can every other program you run:
+    sudo usermod -aG input \$USER      (then log in again)
+    sudo gpasswd -d \$USER input       (to undo it)
 HINT
 fi
 

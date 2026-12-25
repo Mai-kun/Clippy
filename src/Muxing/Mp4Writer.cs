@@ -152,8 +152,27 @@ internal sealed class Mp4Writer
     /// </summary>
     public void BuildToFile(string outputPath)
     {
-        using var file = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
-        BuildTo(file);
+        var file = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
+        try
+        {
+            using (file)
+                BuildTo(file);
+        }
+        catch
+        {
+            // Without its moov, which is written last, no player opens the file, and it would count
+            // against the clips quota.
+            try
+            {
+                File.Delete(outputPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.WriteLine($"Export: could not delete the unfinished {outputPath} ({ex.Message}).");
+            }
+
+            throw;
+        }
     }
 
     /// <summary>

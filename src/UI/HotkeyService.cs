@@ -268,10 +268,14 @@ public sealed class HotkeyService : IDisposable
 
         // One load, then a read: the map reference is swapped by Rebind, never mutated.
         if (Volatile.Read(ref bindings).TryGetValue(vk, out var seconds))
-        {
-            Interlocked.Exchange(ref pendingTicks, (long)(seconds * 1000));
-            work.Set();
-        }
+            Request(seconds);
+    }
+
+    /// <summary>Has a clip of this length saved on the export thread, as a key press does. Returns at once.</summary>
+    public void Request(double seconds)
+    {
+        Interlocked.Exchange(ref pendingTicks, (long)(seconds * 1000));
+        work.Set();
     }
 
     /// <summary>

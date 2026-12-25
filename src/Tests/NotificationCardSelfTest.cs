@@ -19,6 +19,7 @@ internal static class NotificationCardSelfTest
         failures += Check("Fade: in, hold, out, gone", FadeLifecycle);
         failures += Check("Fade: a new text in the middle of a fade ends up opaque", FadeInterrupted);
         failures += Check("Update card: says what is new, not how to install", UpdateSummary);
+        failures += Check("Recorder cards: a recorder that saves nothing says so in Sound Only mode too", RecorderCards);
 #if WINDOWS
         failures += Check("Windows: the card lands in the corner of the monitor it was given", Placement);
         failures += Check("Windows: border, paddings and bar as drawn", Pixels);
@@ -180,6 +181,32 @@ internal static class NotificationCardSelfTest
         Expect(UpdateService.ExtractChangeSummary("# 1.8.0\n\nUnified cards: the same on Windows and Linux.\n"),
             "Unified cards: the same on Windows and Linux.", "notes written by hand");
         Expect(UpdateService.ExtractChangeSummary("## What's Changed\n\n**Full Changelog**: https://x"), "", "notes without a change");
+    }
+
+    private static void RecorderCards()
+    {
+        var presenter = new LastCard();
+        NotificationCenter.SetPresenter(presenter);
+        try
+        {
+            NotificationCenter.RecorderNotice("Not Recording", "no encoder", notRecording: true);
+            Expect((presenter.Payload.Subtitle, presenter.Payload.ForceVisual), ("no encoder", true), "card without an encoder");
+            NotificationCenter.RecorderNotice("Recording Without NVENC", "old driver", notRecording: false);
+            Expect((presenter.Payload.Subtitle, presenter.Payload.ForceVisual), ("old driver", false), "card of a fallback");
+            NotificationCenter.ClipNotSaved("no encoder");
+            Expect((presenter.Payload.Subtitle, presenter.Payload.ForceVisual), ("no encoder", true), "card of a refused clip");
+        }
+        finally
+        {
+            NotificationCenter.SetPresenter(null);
+        }
+    }
+
+    private sealed class LastCard : INotificationPresenter
+    {
+        public NotificationPayload Payload { get; private set; } = new();
+        public void ShowOrUpdate(NotificationPayload payload) => Payload = payload;
+        public void Dispose() { }
     }
 
 #if WINDOWS

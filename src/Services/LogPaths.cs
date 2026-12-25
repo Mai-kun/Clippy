@@ -52,31 +52,49 @@ internal static class LogPaths
     }
 
     /// <summary>
-    /// A per-session log writer (the ffmpeg debug and timing logs) that starts over at
+    /// A per-session log writer (what ffmpeg says) that starts over at
     /// <see cref="MaxFileBytes"/> instead of growing for as long as the recorder runs.
+    ///
+    /// It never fails. Most of its lines arrive on a thread pool thread, where an exception ends the
+    /// process, and a recorder must not lose its replay to a folder it may not write to or a full disk.
+    /// A log that cannot be written is given up with one line on the console.
     /// </summary>
-    public static StreamWriter CreateCapped(string path) =>
-        new(new CappedFileStream(path)) { AutoFlush = true };
-
-    private sealed class CappedFileStream(string path)
-        : FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read)
+    public static StreamWriter CreateCapped(string path)
     {
-        public override void Write(ReadOnlySpan<byte> buffer)
+        try
         {
-            StartOverIfFull(buffer.Length);
-            base.Write(buffer);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            return new StreamWriter(new CappedFileStream(path)) { AutoFlush = true };
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Logs: no {Path.GetFileName(path)} this time ({ex.Message}).");
+            return new StreamWriter(Stream.Null);
+        }
+    }
 
+    /// <summary>Unbuffered, so that no byte is left over for Flush or Dispose to fail on.</summary>
+    private sealed class CappedFileStream(string path)
+        : FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: 0)
+    {
+        private bool failed;
+
+        /// <summary>The overload for spans arrives here too: FileStream sees to that in a derived class.</summary>
         public override void Write(byte[] buffer, int offset, int count)
         {
-            StartOverIfFull(count);
-            base.Write(buffer, offset, count);
-        }
-
-        private void StartOverIfFull(int incoming)
-        {
-            if (Position + incoming > MaxFileBytes)
-                SetLength(0); // also moves Position back to 0
+            if (failed)
+                return;
+            try
+            {
+                if (Position + count > MaxFileBytes)
+                    SetLength(0); // also moves Position back to 0
+                base.Write(buffer, offset, count);
+            }
+            catch (IOException ex)
+            {
+                failed = true;
+                Console.WriteLine($"Logs: {Path.GetFileName(Name)} ends here ({ex.Message}).");
+            }
         }
     }
 
@@ -101,7 +119,6 @@ internal static class LogPaths
     public static string Resolve(string? logDirectory, string mediaPath, string suffix)
     {
         var directory = logDirectory ?? Path.GetDirectoryName(mediaPath)!;
-        Directory.CreateDirectory(directory);
         return Path.Combine(directory, Path.GetFileNameWithoutExtension(mediaPath) + suffix);
     }
 

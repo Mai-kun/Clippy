@@ -110,7 +110,8 @@ if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
 // different second launch: its own predecessor started it and is STILL ALIVE, holding the lock
 // on its way out. Without patience the replacement kills itself as a duplicate, the predecessor
 // exits behind it, and nothing is left running -- which is exactly the dead-recorder-after-update
-// report. A handoff therefore waits up to 5 s for the lock before believing "already running".
+// report. A handoff therefore waits for the lock before believing "already running": on Windows for
+// longer than the predecessor may take to finish a clip, while on Linux that one has ended by then.
 var handoff = args.Contains("--updated", StringComparer.OrdinalIgnoreCase)
     || args.Contains("--restart-handoff", StringComparer.OrdinalIgnoreCase);
 #if LINUX
@@ -128,7 +129,7 @@ var ownsSpool = true;
 LinuxUserFolder.RemoveFormerSpool();
 #else
 var ownsSpool = args.All(IsRunOption) || args.FirstOrDefault() == "--record";
-if (ownsSpool && !WindowsSingleInstance.TryAcquire(handoff ? TimeSpan.FromSeconds(30) : TimeSpan.Zero))
+if (ownsSpool && !WindowsSingleInstance.TryAcquire(handoff ? TimeSpan.FromSeconds(120) : TimeSpan.Zero))
 {
     Console.WriteLine("Clippy is already running");
     using var alreadyRunning = new WindowsNotificationPresenter(ClippyConfig.Load, (_, _) => { });
@@ -406,7 +407,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-mp4                 MP4 writer self-test");
     Console.WriteLine("  --test-audio-timeline      audio time stamps: gaps, losses, clock drift");
     Console.WriteLine("  --test-card                notification card self-test");
-    Console.WriteLine("  --test-config              settings, clips quota, logs and updater self-test");
+    Console.WriteLine("  --test-config              settings, tray menu, clips quota, logs and updater self-test");
     Console.WriteLine("  --test-linux               what the Linux recorder does after a failure (Linux only)");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine();

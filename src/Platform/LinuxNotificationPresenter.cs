@@ -23,7 +23,12 @@ namespace Clippy;
 internal sealed class LinuxNotificationPresenter : INotificationPresenter, IDisposable
 {
     private readonly Func<ClippyConfig> config;
-    private readonly Lock gate = new(); // hotkeys, capture and updates report from threads of their own
+
+    /// <summary>
+    /// The hotkeys, the tray and an update's download announce things from threads of their own. The bus
+    /// connection can carry one call at a time, and the card must not be created twice.
+    /// </summary>
+    private readonly Lock gate = new();
     private LinuxOverlayNotification? overlay;
     private LinuxDbus? toastBus;
     private uint toastNotifyId;

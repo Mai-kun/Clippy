@@ -38,7 +38,8 @@ internal static class NotificationCenter
     /// pw-play on Linux) and stays at the export site, which already knows the config. The text is
     /// what the player wants -- length and disk cost -- not a path.
     /// </summary>
-    public static void ClipSaved(double clipSeconds, double megabytes)
+    /// <param name="soundIsDown">Sound is wanted and cannot be recorded, which nobody would hear before the next clip.</param>
+    public static void ClipSaved(double clipSeconds, double megabytes, bool soundIsDown = false)
     {
         // Rounded, not truncated: a 30 s clip that the encoder closed at 29.96 s is 30 s to the
         // player, and "0:29" reads as a clip that came up a second short -- i.e. as a recorder
@@ -48,9 +49,22 @@ internal static class NotificationCenter
         {
             Kind = NotificationKind.ClipSaved,
             Title = "Clip Saved",
-            Subtitle = $"{ClipStamp(total)} · {megabytes:F1} MB",
+            Subtitle = $"{ClipStamp(total)} · {megabytes:F1} MB{(soundIsDown ? " · no sound" : "")}",
         });
     }
+
+    /// <summary>
+    /// The recorder does something else than the settings ask for, or nothing at all. In that case no key
+    /// will save a clip, and it is shown in Sound Only mode as well.
+    /// </summary>
+    public static void RecorderNotice(string title, string reason, bool notRecording) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = title,
+        Subtitle = reason,
+        ForceVisual = notRecording,
+        HoldMs = 4500,
+    });
 
     /// <summary>
     /// A hotkey that saved nothing. Shown even in Sound Only mode: there the missing sound is the only
@@ -64,26 +78,13 @@ internal static class NotificationCenter
         ForceVisual = true,
     });
 
-    /// <summary>The keys are the only way to save a clip on Windows, so this too is shown in every mode.</summary>
+    /// <summary>Shown in every mode: a key that does nothing would only be noticed when a clip is missing.</summary>
     public static void HotkeysOff() => Dispatch(new NotificationPayload
     {
         Kind = NotificationKind.Info,
         Title = "Hotkeys Are Off",
-        Subtitle = "Windows refused them. Please restart Clippy.",
+        Subtitle = "Windows refused them. Save clips from the tray menu.",
         ForceVisual = true,
-    });
-
-    /// <summary>
-    /// Nothing is being recorded, and only the user can change that, or it has gone on for a while.
-    /// Forced: otherwise the first sign would be a hotkey that saves nothing.
-    /// </summary>
-    public static void NotRecording(string reason) => Dispatch(new NotificationPayload
-    {
-        Kind = NotificationKind.Info,
-        Title = "Clippy Is Not Recording",
-        Subtitle = reason,
-        ForceVisual = true,
-        HoldMs = 4500,
     });
 
     /// <summary>m:ss -- 6:05, not 365 s; zero-padded seconds so widths stay stable.</summary>
@@ -225,12 +226,26 @@ internal static class NotificationCenter
         ForceVisual = true,
     });
 
-    /// <summary>Ordinary information (an update is available; a setting changed). Not forced.</summary>
-    public static void Info(string title, string subtitle) => Dispatch(new NotificationPayload
+    /// <summary>Not forced: nobody asked, and the tray menu goes on offering it.</summary>
+    public static void UpdateAvailable(string version) => Dispatch(new NotificationPayload
     {
         Kind = NotificationKind.Info,
-        Title = title,
-        Subtitle = subtitle,
+        Title = "Clippy Update",
+        Subtitle = $"{version} is available. Choose Update to {version} in the tray menu.",
+        HoldMs = 4500,
+    });
+
+    /// <summary>
+    /// The answer to something the user just did. Shown in Sound Only mode as well, where a click that
+    /// has no visible effect would look like a broken menu.
+    /// </summary>
+    public static void Reply(string text, int holdMs = 4500) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Clippy",
+        Subtitle = text,
+        ForceVisual = true,
+        HoldMs = holdMs,
     });
 
     /// <summary>The live preview the tray menu fires when a notification mode is picked.</summary>

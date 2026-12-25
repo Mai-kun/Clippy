@@ -10,9 +10,9 @@ namespace Clippy;
 /// ponytail: raw PCM goes to the encoder, so there is no WAV header and nothing to patch. The mix
 /// format of the endpoint the recording starts on is passed through verbatim rather than resampled:
 /// typical endpoints are float32 48 kHz stereo, and 44.1 kHz or multichannel devices are handled by the
-/// MFT path (rate chosen per device, downmix to stereo). Only a device that replaces it later and
-/// differs is converted, to the format the encoder was started with. The -f/-ar/-ac arguments stay
-/// derived from that format for the ffmpeg fallback.
+/// MFT path (rate chosen per device, downmix to stereo). A device the MFT cannot take, one at 96 kHz
+/// for example, is converted, and so is one that replaces the first later and differs. The -f/-ar/-ac
+/// arguments stay derived from the resulting format for the ffmpeg fallback.
 ///
 /// Opening, losing, reopening and switching the device is <see cref="LoopbackSupervisor"/>'s job; this
 /// class only sees the packets of whichever recorder is current.
@@ -70,8 +70,12 @@ internal sealed class AudioCapture : IDisposable
     /// The raw config/tray value: null, empty or "default" follows the system default output; anything else
     /// is matched against the active endpoints' ID or friendly name.
     /// </param>
-    public AudioCapture(Stopwatch stopwatch, string? targetDeviceIdOrName = null)
-        : this(stopwatch, targetDeviceIdOrName, new WasapiEndpoints())
+    /// <param name="outputFormat">
+    /// The format of the capture this one replaces: a clip can hold only one sample rate, and the sound of
+    /// both ends up in the same history. Null for the first one, which takes the format of the device.
+    /// </param>
+    public AudioCapture(Stopwatch stopwatch, string? targetDeviceIdOrName = null, PcmFormat? outputFormat = null)
+        : this(stopwatch, targetDeviceIdOrName, new WasapiEndpoints(), outputFormat: outputFormat)
     {
     }
 
@@ -80,14 +84,20 @@ internal sealed class AudioCapture : IDisposable
         Stopwatch stopwatch,
         string? targetDeviceIdOrName,
         ILoopbackEndpoints endpoints,
-        LoopbackTimings? timings = null)
+        LoopbackTimings? timings = null,
+        PcmFormat? outputFormat = null)
     {
         this.stopwatch = stopwatch;
         supervisor = new LoopbackSupervisor(endpoints, targetDeviceIdOrName, OnDataAvailable, Report, timings);
 
         // The encoder is configured once, before the first packet, so the format has to be known here.
         // With no output device to ask, the common one: the clip gets its sound when a device appears.
-        OutputFormat = supervisor.Prepare()?.Format ?? PcmFormat.Float32(48000, 2);
+        // The same for a device whose format the system encoder refuses, which would otherwise have no
+        // sound at all on a machine without ffmpeg.
+        OutputFormat = outputFormat ??
+            (supervisor.Prepare()?.Format is { } format && MfAudioEncoder.Accepts(format)
+                ? format
+                : PcmFormat.Float32(48000, 2));
     }
 
     /// <summary>The console is hidden once the recorder lives in the tray, so the log gets it too.</summary>

@@ -155,10 +155,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     private Timer? videoRetryTimer;
     private Timer? memoryTrimTimer;
 
-    /// <summary>Serialises exports and answers a second trigger with busy instead of a queue.</summary>
-    private readonly object exportGate = new();
-    private bool exporting;
-
     public LinuxRecorder(PlatformRecordingOptions options)
     {
         this.options = options;
@@ -182,15 +178,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         // The .desktop entry is what makes the portal picker say "Clippy" instead of "an
         // unidentifiable application"; it is only written when missing or moved.
         LinuxDesktopIntegration.EnsureDesktopFile();
-
-        // Launched with --updated by the update flow's restart: confirm the new version visibly,
-        // even for a Sound Only user -- this is the one notification the update itself owes them.
-        // The summary of what changed travels in the marker file the apply wrote before the
-        // restart; a missing one degrades to the generic card.
-        if (options.Updated)
-        {
-            NotificationCenter.UpdateCompletedFromMarker(UpdateService.Version);
-        }
 
         // Not written into the config instead: the next change in the tray would save it for good.
         if (options.EncoderName != config.VideoEncoder)
@@ -220,8 +207,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // announces. Unset (and its window torn down) in Dispose.
             presenter = new LinuxNotificationPresenter(() => config);
             NotificationCenter.SetPresenter(presenter);
+
+            // Launched with --updated by the update flow's restart: confirm the new version visibly,
+            // even for a Sound Only user -- this is the one notification the update itself owes them.
+            // The summary of what changed travels in the marker file the apply wrote before the
+            // restart; a missing one degrades to the generic card.
+            if (options.Updated)
+                NotificationCenter.UpdateCompletedFromMarker(UpdateService.Version);
+
+            // Forced: with the mistake in the file, "none" may not even be what the user asked for.
             if (config.Problem is { } problem)
-                NotificationCenter.Info("Clippy settings", problem);
+                NotificationCenter.Reply(problem, holdMs: 8000);
 
             // The tray FIRST: the icon is the one promise the process must always keep, portal or
             // no portal. Exports against a not-yet-started video pipeline answer "nothing to
@@ -233,6 +229,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             {
                 tray = new LinuxTrayIcon(this);
                 tray.Start();
+                if (config.CheckForUpdates)
+                    _ = Task.Run(UpdateService.CheckInBackgroundAsync);
             }
 
             StartVideo();
@@ -265,8 +263,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             memoryTrimTimer = new Timer(_ => BackgroundMemoryTrim(),
                 null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
 
+            // What ends the session, the service or the terminal ends the recorder the way its own menu
+            // does. Only from here on, so that a start that hangs can still be killed.
+            using var terminated = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnSignal);
+            using var hungUp = PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnSignal);
+
             stopped.Wait();
             Console.WriteLine("Recording stopped.");
+
+            // A clip that is being written gets finished, and no other one begins: what an export reads
+            // is about to be taken down. Never given back.
+            UpdateService.ExportSlot.Wait(UpdateService.ExportWait);
 
             audio?.PrintSampleAccounting();
 
@@ -331,6 +338,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (!Monitor.TryEnter(portalGate, TimeSpan.FromSeconds(5)))
         {
             Console.WriteLine("Video: the monitor picker is already open.");
+            if (pickAgain)
+                NotificationCenter.Reply("The screen picker is already open.");
             return;
         }
         try
@@ -449,7 +458,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             {
                 Console.WriteLine("Video: recording continues without video until 'Select Screen' or a restart.");
                 noVideoReason = "Choose a screen in the tray: Select Screen";
-                NotificationCenter.NotRecording(noVideoReason);
+                NotificationCenter.RecorderNotice("Not Recording", noVideoReason, notRecording: true);
             }
             return;
         }
@@ -464,7 +473,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             noVideoReason = "The screen capture is restarting";
             // Not at once: during a login the first attempts usually fail.
             if (videoRetries == 3)
-                NotificationCenter.NotRecording("The screen capture does not start, still trying");
+                NotificationCenter.RecorderNotice("Not Recording", "The screen capture does not start, still trying", notRecording: true);
         }
         var delay = TimeSpan.FromSeconds(Math.Min(60, 3 << Math.Min(videoRetries++, 5)));
         videoRetryTimer = new Timer(_ => RetryVideo(), null, delay, Timeout.InfiniteTimeSpan);
@@ -653,6 +662,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         Stop("Ctrl+C received");
     }
 
+    private void OnSignal(PosixSignalContext context)
+    {
+        context.Cancel = true;
+        Stop($"{context.Signal} received");
+    }
+
     private void Stop(string reason)
     {
         Console.WriteLine($"Stopping: {reason}.");
@@ -661,7 +676,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     /// <summary>
     /// The single entry point every trigger funnels into. The IPC path needs the saved file's path
-    /// back (the CLI prints it), so the export runs on the caller's thread under the export gate;
+    /// back (the CLI prints it), so the export runs on the caller's thread while it holds the slot;
     /// evdev and signal threads get the same treatment and simply drop the return value. A request
     /// that arrives from somewhere else while an export is running is refused, never queued: a queue
     /// would silently turn ten key presses into ten delayed exports of the same window.
@@ -678,24 +693,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     }
 
     /// <summary>
-    /// One export under the export gate, answered as "OK path" or "ERR reason". Nothing may escape
+    /// One export in the export slot, answered as "OK path" or "ERR reason". Nothing may escape
     /// it: the X11, evdev, portal and timer triggers run on plain threads, where a full disk or a
     /// vanished clips folder would otherwise end the recorder along with the replay it holds.
     /// </summary>
     private string RunExport(double seconds)
     {
-        lock (exportGate)
+        if (!UpdateService.ExportSlot.Wait(0))
         {
-            if (exporting)
-            {
-                NotSaved("Another clip is being saved");
-                return "ERR busy: an export is already running";
-            }
-            exporting = true;
+            NotSaved("Another clip is being saved");
+            return "ERR busy: a clip is being written, or Clippy is about to close";
         }
-
-        // An update that is about to replace this process waits for the slot and then keeps it.
-        UpdateService.ExportSlot.Wait();
         try
         {
             var path = ExportClip(seconds);
@@ -711,8 +719,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         finally
         {
             UpdateService.ExportSlot.Release();
-            lock (exportGate)
-                exporting = false;
         }
     }
 
@@ -726,7 +732,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// <summary>
     /// Writes the last <paramref name="durationSeconds"/> still held in the rings to an MP4 file.
     /// Step-for-step the ScreenCapture.ExportClip algorithm: staleness, free space, hybrid slices,
-    /// keyframe snap, one shared zero, silence padding, Mp4Writer, notifications, quota.
+    /// ClipBuilder, notifications, quota.
     /// </summary>
     public string? ExportClip(double durationSeconds)
     {
@@ -791,134 +797,22 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                 return NotSaved("The screen capture is restarting");
             }
             (pipeline, sps, pps, vps) = (current, currentSps, currentPps, current.Vps);
-            videoPackets = DiskSpooler.SliceHybrid(videoRing!, videoSpool, from, to);
+            videoPackets = ClipBuilder.SliceFromKeyframe(videoRing!, videoSpool, from, to);
         }
-        var audioPackets = DiskSpooler.SliceHybrid(audioRing!, audioSpool, from, to);
+        var start = videoPackets.Count > 0 ? videoPackets[0].CaptureClockSeconds : from;
+        var audioPackets = DiskSpooler.SliceHybrid(audioRing!, audioSpool, start, to);
 
-        // An empty audio slice produces a VIDEO-ONLY mp4, not a refusal, exactly as on Windows.
-        if (videoPackets.Count == 0)
+        // An empty audio slice gives a clip without sound, not a refusal, exactly as on Windows.
+        var clip = ClipBuilder.Build(new StreamFormat(sps, pps, vps, pipeline.Width, pipeline.Height), videoPackets, audioPackets);
+        if (clip is null)
         {
-            Console.WriteLine("Export: video slice is empty, nothing to write.");
             ReleaseExportMemory();
             return NotSaved("Nothing has been recorded yet");
         }
-
-        var audioMissing = audioPackets.Count == 0;
-        Console.WriteLine($"Export: video slice {videoPackets.Count} pkts, " +
-            $"clock [{videoPackets[0].CaptureClockSeconds:F3} .. {videoPackets[^1].CaptureClockSeconds:F3}] s, " +
-            $"first is keyframe: {(videoPackets[0].IsKeyframe ? "True" : "False")}");
-        if (audioMissing)
-            Console.WriteLine("Export: no audio in range; writing a VIDEO-ONLY clip on purpose.");
-        else
-            Console.WriteLine($"Export: audio slice {audioPackets.Count} pkts, " +
-                $"clock [{audioPackets[0].CaptureClockSeconds:F3} .. {audioPackets[^1].CaptureClockSeconds:F3}] s");
-
-        // KNOWN AND EXPECTED: the clip advances to the first keyframe at or after the requested
-        // start, because a slice beginning on a P/B frame decodes as garbage until the next I-frame.
-        var start = videoPackets.FindIndex(p => p.IsKeyframe);
-        if (start < 0)
-        {
-            Console.WriteLine("Export: no keyframe in the requested window, refusing to write.");
-            ReleaseExportMemory();
-            return NotSaved("Nothing has been recorded yet");
-        }
-
-        var writer = new Mp4Writer();
-        writer.SetParameterSets(sps, pps, vps);
-        writer.SetDimensions(pipeline.Width, pipeline.Height);
-
-        // The encoder tells us which NAL classification applies: a VPS exists exactly when HEVC.
-        var hevc = vps is not null;
-
-        var videoTimes = new List<double>();
-        foreach (var packet in videoPackets.Skip(start))
-        {
-            if (!IsPictureNal(packet.Span, hevc))
-                continue;
-            videoTimes.Add(packet.CaptureClockSeconds);
-        }
-
-        var alignment = TrackAligner.Align(videoTimes, audioPackets.Select(p => p.CaptureClockSeconds).ToList());
-        Console.WriteLine($"[align] t0 (shared zero) = {alignment.Zero:F3} s, video {alignment.VideoTimes.Count} pictures, " +
-            $"audio {alignment.AudioTimes.Count} frames, lead-in {alignment.AudioLeadIn * 1000:F0} ms");
-
-        // One MP4 sample per access unit: the non-VCL NALs that PRECEDE a VCL belong to it.
-        var pending = new List<ReadOnlyMemory<byte>>();
-        var timeIndex = 0;
-        foreach (var packet in videoPackets.Skip(start))
-        {
-            var isVcl = IsPictureNal(packet.Span, hevc);
-            pending.Add(packet.Data.AsMemory(0, packet.Length));
-
-            if (isVcl && timeIndex < alignment.VideoTimes.Count)
-            {
-                writer.AddVideoSample(pending, alignment.VideoTimes[timeIndex++], packet.IsKeyframe);
-                pending.Clear();
-            }
-            else if (isVcl)
-            {
-                pending.Clear();
-            }
-        }
-
-        // The clip's zero is ALWAYS the video keyframe: audio recorded before it is DROPPED, and
-        // silence is inserted only when the first surviving audio packet is still after it.
-        var t0 = alignment.Zero;
-        var finalAudio = new List<byte[]>();
-        var finalAudioTimes = new List<double>();
-        var droppedAudioPackets = 0;
-        foreach (var packet in audioPackets)
-        {
-            var relative = packet.CaptureClockSeconds - t0;
-            if (relative < 0)
-            {
-                droppedAudioPackets++;
-                continue;
-            }
-
-            finalAudio.Add(packet.Span.ToArray());
-            finalAudioTimes.Add(relative);
-        }
-
-        var leadIn = finalAudioTimes.Count > 0 ? finalAudioTimes[0] : 0.0;
-        Console.WriteLine($"Export: t0 = video keyframe at {t0:F3}s; dropped {droppedAudioPackets} " +
-            $"audio packets recorded before it; first surviving audio at {leadIn * 1000:F1} ms");
-
-        if (leadIn > 0.0005 && finalAudio.Count > 0)
-        {
-            // The canonical silent stereo AAC-LC raw block; a zeroed payload would be invalid AAC.
-            const int headerLength = 7;
-            byte[] silentPayload = [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
-            var silentFrame = new byte[headerLength + silentPayload.Length];
-            finalAudio[0].AsSpan(0, headerLength).CopyTo(silentFrame);
-            silentPayload.CopyTo(silentFrame, headerLength);
-            var secondsPerFrame = 1024.0 / 48000.0;
-            var frames = (int)Math.Ceiling(leadIn / secondsPerFrame);
-            Console.WriteLine($"Export: padding audio head with {leadIn * 1000:F0} ms of silence " +
-                $"({frames} AAC frames) so both tracks start at the same instant");
-
-            for (var k = 0; k < frames; k++)
-                writer.AddAudioSample(silentFrame, k * secondsPerFrame);
-        }
-
-        for (var i = 0; i < finalAudio.Count; i++)
-            writer.AddAudioSample(finalAudio[i], finalAudioTimes[i]);
 
         var path = PlatformClipPath.ClipPath(outputDirectory, DateTime.Now);
-        try
-        {
-            writer.BuildToFile(path);
-        }
-        catch
-        {
-            // ClipPath only hands out free names, so whatever is there now is the half this export
-            // managed to write: unplayable, and counted against the clips quota if it stayed.
-            try { File.Delete(path); } catch (Exception) { /* the error that matters is on its way */ }
-            throw;
-        }
-        Console.WriteLine($"Export: wrote {path} ({writer.SampleCount} samples)");
-
-        var clipSeconds = ActualClipSeconds(alignment);
+        clip.Writer.BuildToFile(path);
+        Console.WriteLine($"Export: wrote {path} ({clip.Writer.SampleCount} samples)");
 
         // The heap keeps a whole clip's worth of buffers until the next collection otherwise; the
         // Windows path pays the same once-per-export pause, and malloc_trim is glibc's half of the
@@ -934,7 +828,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
             // The card says what the player actually wants to know -- length and disk cost -- through
             // the shared pipeline: the same words and the same card as on Windows.
-            NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path));
+            NotificationCenter.ClipSaved(clip.Seconds, FileMegabytes(path));
 
             // After the file exists, not before: a quota check that ran first could delete the clip
             // this export is about to write.
@@ -947,34 +841,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
 
         return path;
-    }
-
-    /// <summary>Same NAL classification as ScreenCapture: pictures end an access unit, everything else rides along.</summary>
-    private static bool IsPictureNal(ReadOnlySpan<byte> nal, bool hevc)
-    {
-        if (nal.Length < 2)
-            return false;
-        return hevc ? HevcNal.IsVcl(HevcNal.Type(nal)) : (nal[0] & 0x1F) is >= 1 and <= 5;
-    }
-
-    /// <summary>The clip's real length: last sample time plus one frame interval, video track winning.</summary>
-    private static double ActualClipSeconds(TrackAlignment alignment)
-    {
-        var videoEnd = 0.0;
-        if (alignment.VideoTimes.Count > 0)
-        {
-            var last = alignment.VideoTimes[^1];
-            var frame = alignment.VideoTimes.Count > 1
-                ? (alignment.VideoTimes[^1] - alignment.VideoTimes[0]) / (alignment.VideoTimes.Count - 1)
-                : 1.0 / 25.0;
-            videoEnd = last + (frame > 0 ? frame : 1.0 / 25.0);
-        }
-
-        var audioEnd = alignment.AudioTimes.Count > 0
-            ? alignment.AudioTimes[^1] + 1024.0 / 48000.0
-            : 0.0;
-
-        return Math.Max(videoEnd, audioEnd);
     }
 
     private static double FileMegabytes(string path)
@@ -1004,23 +870,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     private void BackgroundMemoryTrim()
     {
-        if (!Monitor.TryEnter(exportGate))
+        // An export cleans up after itself, and in the middle of one there is nothing to win.
+        if (UpdateService.ExportSlot.CurrentCount == 0)
             return;
-        try
-        {
-            if (exporting)
-                return;
-            PacketBufferPool.Trim();
-            GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
-            malloc_trim(0);
-        }
-        catch
-        {
-        }
-        finally
-        {
-            Monitor.Exit(exportGate);
-        }
+        PacketBufferPool.Trim();
+        GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
+        malloc_trim(0);
     }
 
     [LibraryImport("libc", SetLastError = true)]
@@ -1041,26 +896,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         var answer = RunExport(shortClip ? config.ShortClipSeconds : config.LongClipSeconds);
         return answer.StartsWith("OK ", StringComparison.Ordinal) ? answer[3..] : "";
     }
-
-    /// <summary>
-    /// Hot-swaps the captured audio device. The pipeline restarts in place against the same ring,
-    /// so the audio timeline continues on the shared clock and clips cut across the switch stay
-    /// in sync; the old pipeline's final frames are flushed by its Dispose.
-    /// </summary>
-    void LinuxTrayIcon.IHost.SetAudioDevice(string device)
-    {
-        Console.WriteLine($"Audio: switching to '{device}'.");
-        lock (audioRestartGate)
-        {
-            audio?.Dispose();
-            audio = null;
-            config.AudioDevice = device;
-            StartAudio();
-        }
-    }
-
-    /// <summary>The audio restart gate, shared by the device switch and the microphone toggle.</summary>
-    private readonly object audioRestartGate = new();
 
     /// <summary>
     /// Applies bitrate/codec/encoder changes by restarting the video pipeline in place: the old
@@ -1094,6 +929,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             if (!RestartVideo())
             {
                 Console.WriteLine("Video: the restarted pipeline failed; recording continues without video for now.");
+                NotificationCenter.Reply("The video could not be restarted. Choose another encoder or Restart.");
                 return;
             }
             Console.WriteLine($"Video: restarted [{(config.UseHevc ? "HEVC" : "H.264")}] at {bitrateMbps} Mbit/s " +
@@ -1143,9 +979,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (sinkCache is not null && DateTime.UtcNow - sinkCacheTime < SinkCacheTtl)
             return sinkCache;
 
+        // An empty list as well: a PC without a device would start a pactl for every query.
         var sinks = LinuxAudioPipeline.ListSinks();
-        if (sinks.Count == 0)
-            return sinks; // a failed probe is not cached: the next menu open retries
         sinkCache = sinks;
         sinkCacheTime = DateTime.UtcNow;
         return sinks;
@@ -1179,10 +1014,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
     }
 
+    private readonly object audioRestartGate = new();
+
     /// <summary>
     /// Rebuilds the audio pipeline in place against the CURRENT config (RecordMicrophone,
     /// MicrophoneDevice, AudioDevice): the ring and the shared clock survive the swap, so a clip
-    /// cut across the switch stays in sync -- the same hot-swap the audio device menu uses.
+    /// cut across the switch stays in sync, and the old pipeline's Dispose flushes its last frames.
     /// </summary>
     void LinuxTrayIcon.IHost.RestartAudio()
     {
@@ -1208,8 +1045,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             return micCache;
 
         var mics = LinuxAudioPipeline.ListSources();
-        if (mics.Count == 0)
-            return mics; // a failed probe is not cached: the next menu open retries
         micCache = mics;
         micCacheTime = DateTime.UtcNow;
         return mics;
@@ -1261,6 +1096,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // Staying alive is the right answer here: quitting without anything to come back as
             // would take the recorder away over a menu item that did not work.
             Console.WriteLine("Tray: restart needs a real executable path, which this run does not have; still running.");
+            NotificationCenter.Reply("Could not restart: the running program path is unknown.");
             return;
         }
 

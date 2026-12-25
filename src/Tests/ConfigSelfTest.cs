@@ -2,8 +2,9 @@ namespace Clippy;
 
 /// <summary>
 /// The code that writes, deletes or replaces the user's files -- settings, clips, logs, updates -- on
-/// both systems, and the hotkeys that are set in the config. Works in temporary folders and against a
-/// local server, so it needs no hardware, no desktop and no network, and can run next to a recorder.
+/// both systems, the tray menus that set it off (<see cref="TraySelfTest"/>), and the hotkeys that are
+/// set in the config. Works in temporary folders and against a local server, so it needs no hardware, no
+/// desktop and no network, and can run next to a recorder.
 /// </summary>
 internal static class ConfigSelfTest
 {
@@ -31,8 +32,10 @@ internal static class ConfigSelfTest
         failures += Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
         failures += Check("Config: the storage limit never moves to another folder", LimitStaysWithItsFolder);
         failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
+        failures += TraySelfTest.RunChecks();
         failures += Check("Clip naming: ISO stamp sorts chronologically and never collides", ClipNaming);
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
+        failures += Check("Logs: a session log that cannot be written is given up quietly", LogThatCannotBeWritten);
         failures += Check("Logs: threads that log at once lose no line", LogTogether);
         failures += Check("Logs: a crash is recorded although the disk or the console failed before", CrashLogKeepsTrying);
         failures += Check("Logs: rotation removes our own old logs and nothing else", LogRotation);
@@ -53,7 +56,7 @@ internal static class ConfigSelfTest
         return failures;
     }
 
-    private static int Check(string name, Action test)
+    internal static int Check(string name, Action test)
     {
         try
         {
@@ -68,7 +71,7 @@ internal static class ConfigSelfTest
         }
     }
 
-    private static void Expect<T>(T actual, T expected, string label)
+    internal static void Expect<T>(T actual, T expected, string label)
     {
         if (!EqualityComparer<T>.Default.Equals(actual, expected))
             throw new InvalidOperationException($"{label}: got '{actual}', expected '{expected}'");
@@ -242,17 +245,28 @@ internal static class ConfigSelfTest
 
         var wrong = Load("""
             { "ShortClipHotkey": "5", "VideoCodec": "av1", "NotificationType": "balloon", "MaxClipsFolderSizeGB": 15,
-              "LongClipSeconds": -1, "VideoBitrateMbps": 100 }
+              "LongClipSeconds": -1, "VideoBitrateMbps": 100, "VideoEncoder": "h264_nvnec" }
             """);
-        foreach (var name in new[] { "ShortClipHotkey", "VideoCodec", "NotificationType", "MaxClipsFolderSizeGB", "LongClipSeconds", "VideoBitrateMbps" })
+        foreach (var name in new[] { "ShortClipHotkey", "VideoCodec", "NotificationType", "MaxClipsFolderSizeGB", "LongClipSeconds", "VideoBitrateMbps", "VideoEncoder" })
             Named(wrong, name);
-        Expect((wrong.ShortClipHotkey, wrong.VideoCodec, wrong.NotificationType, wrong.MaxClipsFolderSizeGB, wrong.LongClipSeconds),
-            ("F8", "hevc", "overlay", 0, 180.0), "values in use");
+        Expect((wrong.ShortClipHotkey, wrong.VideoCodec, wrong.NotificationType, wrong.MaxClipsFolderSizeGB, wrong.LongClipSeconds, wrong.VideoEncoder),
+            ("F8", "hevc", "overlay", 0, 180.0, "nvenc_direct"), "values in use");
+        Named(Load("{ \"VideoEncoder\": null }"), "VideoEncoder");
 
         Expect(wrong.VideoBitrateMbps, ClippyConfig.MaxVideoBitrateMbps, "bitrate above the range");
         Expect(Load("{ \"VideoBitrateMbps\": 1 }").VideoBitrateMbps, ClippyConfig.MinVideoBitrateMbps, "bitrate below the range");
         Named(Load("{ \"ShortClipHotkey\": \"f9\" }"), "key of both clips");
         Expect(Load("{ \"ShortClipHotkey\": \"NumPad1\", \"VideoCodec\": \"H264\", \"MicrophoneDevice\": \"\" }").Problem, null, "problem with good values");
+        foreach (var limit in ClippyConfig.SupportedClipLimitsGB)
+            Expect(Load($"{{ \"MaxClipsFolderSizeGB\": {limit} }}").MaxClipsFolderSizeGB, limit, "a limit the tray offers");
+
+        // The last two worked in earlier versions or stood for the same thing: used, and not worth a word.
+        foreach (var (written, used) in ClippyConfig.SupportedVideoEncoders.Select(e => (e, e))
+            .Concat([("H264_NVENC", "h264_nvenc"), ("libx265", "libx264"), ("media_foundation", "nvenc_direct")]))
+        {
+            var config = Load($"{{ \"VideoEncoder\": \"{written}\" }}");
+            Expect((config.VideoEncoder, config.Problem), (used, null), $"encoder for {written}");
+        }
     }
 
     /// <summary>
@@ -324,8 +338,14 @@ internal static class ConfigSelfTest
             ];
 
             // The foreign files weigh more than this limit on their own; they must not count.
+            Expect(ClipsQuota.ExcessOver(folder, ours.Length * 1000), (0, 0L), "clips announced while under the limit");
             Expect(ClipsQuota.TrimTo(folder, ours.Length * 1000), 0, "clips removed while under the limit");
+            Expect(ClipsQuota.ExcessOver(folder, 2500), (4, 4000L), "clips announced for 2.5 clips' worth");
             Expect(ClipsQuota.TrimTo(folder, 2500), 4, "clips removed down to 2.5 clips' worth");
+            Expect(ClipsQuota.ExcessOver(folder, 2500), (0, 0L), "clips announced once they are gone");
+            Expect(ClipsQuota.ExcessOver(folder, 0), (2, 2000L), "clips announced when none may stay");
+            Expect(ClipsQuota.Excess(folder, 0), (0, 0L), "clips announced without a limit");
+            Expect(ClipsQuota.Excess(Path.Combine(folder, "missing"), 10), (0, 0L), "clips announced for no folder");
 
             foreach (var name in foreign)
                 if (!File.Exists(Path.Combine(folder, name)))
@@ -408,7 +428,7 @@ internal static class ConfigSelfTest
 
     /// <summary>
     /// Both log shapes, written well past the ceiling: the appended logs (update.log and friends) and
-    /// the per-session writers (ffmpeg debug/timing). Either one growing unbounded is how the logs
+    /// the per-session writers (what ffmpeg says). Either one growing unbounded is how the logs
     /// folder once reached gigabytes, so each must stay at or under MaxFileBytes and keep the newest
     /// line.
     /// </summary>
@@ -448,6 +468,39 @@ internal static class ConfigSelfTest
             Directory.Delete(folder, recursive: true);
         }
     }
+
+    /// <summary>
+    /// ffmpeg's lines arrive where an exception ends the process, so neither a folder that cannot be
+    /// created nor a disk that stops taking data in the middle may cause one.
+    /// </summary>
+    private static void LogThatCannotBeWritten() => InFolder(folder =>
+    {
+        // No folder can be created where a file is.
+        var file = Path.Combine(folder, "file");
+        File.WriteAllText(file, "");
+        using (var writer = LogPaths.CreateCapped(LogPaths.Resolve(Path.Combine(file, "logs"), "clip.mp4", ".log")))
+            writer.WriteLine("lost");
+
+        var path = OperatingSystem.IsWindows() ? Path.Combine(folder, "session.log") : "/dev/full";
+        using (var writer = LogPaths.CreateCapped(path))
+        {
+            // A lock held through another handle fails the write there, as a full disk would.
+            FileStream? reader = null;
+            if (OperatingSystem.IsWindows())
+            {
+                writer.WriteLine("kept");
+                reader = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                reader.Lock(0, long.MaxValue);
+            }
+
+            writer.WriteLine("lost");
+            reader?.Dispose();
+            writer.WriteLine("lost as well, so that the log has no hole in it");
+        }
+
+        if (OperatingSystem.IsWindows())
+            Expect(string.Join('|', File.ReadAllLines(path)), "kept", "lines in the log");
+    });
 
     private static void LogTogether() => InFolder(folder =>
     {
@@ -818,7 +871,7 @@ internal static class ConfigSelfTest
             throw new InvalidOperationException("the temporary file was left behind");
     });
 
-    private static void InFolder(Action<string> action)
+    internal static void InFolder(Action<string> action)
     {
         var folder = Directory.CreateTempSubdirectory("clippy-test-").FullName;
         try

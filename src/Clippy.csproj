@@ -80,7 +80,7 @@
     <Compile Remove="Capture\PcmFormat.cs" />
     <Compile Remove="Encoders\EncoderInterfaces.cs" />
     <Compile Remove="Encoders\FfmpegAudioEncoder.cs" />
-    <Compile Remove="Encoders\FfmpegStartupGate.cs" />
+    <Compile Remove="Encoders\FfmpegProcess.cs" />
     <Compile Remove="Encoders\FfmpegVideoEncoder.cs" />
     <Compile Remove="Encoders\MfAudioEncoder.cs" />
     <Compile Remove="Encoders\NvencDirectVideoEncoder.cs" />
