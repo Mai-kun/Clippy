@@ -396,6 +396,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             {
                 lastVideoStart = Environment.TickCount64;
                 videoRetry = VideoRetry.Portal;
+                sessionsWithoutPipeline = 0;
                 new Thread(() => WatchSession(opened)) { IsBackground = true, Name = "clippy-portal-session" }.Start();
                 return;
             }
