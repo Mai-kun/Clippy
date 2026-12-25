@@ -390,6 +390,16 @@ internal static partial class LinuxSelfTest
         if (display is null)
             return null;
 
+        using (var card = new LinuxOverlayNotification())
+        {
+            card.Start();
+            if (!card.IsReady)
+            {
+                Console.WriteLine("[SKIP] the card cannot be drawn here, see above");
+                return null;
+            }
+        }
+
         const int isViewable = 2;
         // Its connection is the one that notices the end of the server; a card between two shows is idle.
         using var service = new LinuxHotkeyService(_ => "", new ClippyConfig());
