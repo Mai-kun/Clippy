@@ -468,14 +468,18 @@ internal static partial class LinuxSelfTest
         try
         {
             LinuxHotkeyService.SocketPaths = [own, former];
-            var service = new LinuxHotkeyService(trigger => $"OK {trigger}", new ClippyConfig());
+            var clips = 0;
+            var service = new LinuxHotkeyService(trigger => $"OK {trigger} {++clips}", new ClippyConfig());
             service.StartIpc();
             LinuxHotkeyService.SocketPaths = [own, "/nowhere"];
-            if (LinuxHotkeyService.SendCommand("SHORT") != "Short")
+            if (LinuxHotkeyService.SendCommand("SHORT") != "Short 1")
                 return "no answer to a client of this version";
             LinuxHotkeyService.SocketPaths = [former, "/nowhere"];
-            if (LinuxHotkeyService.SendCommand("LONG") != "Long")
+            if (LinuxHotkeyService.SendCommand("LONG") != "Long 2")
                 return "no answer to a client of an earlier version";
+            // The compositor's shortcut and a key seen by Clippy itself can be the same press.
+            if (LinuxHotkeyService.SendCommand("LONG") != "Long 2")
+                return "a command that repeats another one saved a second clip";
             LinuxHotkeyService.SocketPaths = [own, former];
             service.Dispose();
             if (Directory.GetFileSystemEntries(folder, "*.sock", SearchOption.AllDirectories) is [var left, ..])

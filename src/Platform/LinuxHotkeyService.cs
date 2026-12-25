@@ -50,8 +50,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     private Thread? acceptThread;
     private volatile bool stopped;
 
-    // Per-trigger debounce bookkeeping: lastDispatchTicks[i] is when trigger i was last dispatched.
-    private readonly long[] lastDispatchTicks = new long[3];
+    // Per trigger: when it was last dispatched, and what came of it.
+    private readonly (long Ticks, string Answer)[] last = new (long, string)[3];
     private readonly object dispatchGate = new();
 
     public LinuxHotkeyService(Func<Trigger, string> handle, ClippyConfig config)
@@ -80,28 +80,30 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// purpose: it eats double delivery, not a deliberate second press. handle() runs on the calling
     /// thread, the way the IPC path needs its return value and the other threads simply drop it. The
     /// window starts again when it returns, because the presses that waited in this source meanwhile
-    /// come through now, and nobody wants the same clip once more.
+    /// come through now, and nobody wants the same clip once more. A dropped request gets the answer of
+    /// the one it repeats.
     /// </summary>
-    private void Dispatch(Trigger trigger, string source)
+    private string Dispatch(Trigger trigger, string source)
     {
         if (stopped)
-            return;
+            return "ERR Clippy is about to close";
         lock (dispatchGate)
         {
             var now = Environment.TickCount64;
-            var since = now - lastDispatchTicks[(int)trigger];
+            var since = now - last[(int)trigger].Ticks;
             if (since < DebounceMs)
             {
                 Console.WriteLine($"Hotkeys: {trigger} from {source} dropped -- the same trigger fired {since} ms ago (debounce {DebounceMs} ms).");
-                return;
+                return last[(int)trigger].Answer;
             }
-            lastDispatchTicks[(int)trigger] = now;
+            last[(int)trigger] = (now, "OK the clip is being saved");
         }
 
         var answer = handle(trigger);
         lock (dispatchGate)
-            lastDispatchTicks[(int)trigger] = Environment.TickCount64;
+            last[(int)trigger] = (Environment.TickCount64, answer);
         Console.WriteLine($"Hotkeys: {trigger} ({source}) -> {answer}");
+        return answer;
     }
 
     /// <summary>
@@ -187,8 +189,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                     var command = ReadLine(connection);
                     var answer = command switch
                     {
-                        "SHORT" => handle(Trigger.Short),
-                        "LONG" => handle(Trigger.Long),
+                        "SHORT" => Dispatch(Trigger.Short, "command"),
+                        "LONG" => Dispatch(Trigger.Long, "command"),
                         "STOP" => handle(Trigger.Stop),
                         _ => "ERR unknown command",
                     };
