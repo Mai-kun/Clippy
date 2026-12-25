@@ -283,10 +283,13 @@ if (args.FirstOrDefault() == "--record")
     var videoSeconds = args.Length > 1 && double.TryParse(args[1], CultureInfo.InvariantCulture, out var parsed) && parsed > 0
         ? parsed
         : 60;
-    // The clip is cut when the recording is over, and it has to fit into memory for that.
-    if (videoSeconds > 30 * 60)
+    // The clip is cut when the recording is over. It has to fit into memory for that and into the 4 GB of an
+    // MP4 file, which a high bitrate reaches first; found out only then, the recording would be lost.
+    var longest = Math.Min(30 * 60, 30_000 / config.VideoBitrateMbps);
+    if (videoSeconds > longest)
     {
-        Console.Error.WriteLine("--record saves one clip at the end, and that can be 30 minutes long at most.");
+        Console.Error.WriteLine("--record saves one clip at the end. " +
+            $"At {config.VideoBitrateMbps} Mbit/s it can be {longest} seconds long at most.");
         return 1;
     }
     var videoPath = PlatformClipPath.ClipPath(

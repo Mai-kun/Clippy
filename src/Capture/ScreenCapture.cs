@@ -917,9 +917,11 @@ internal sealed partial class ScreenCapture : IDisposable
             //
             // With an explicit --record N the file IS the point of the run, so that mode still writes.
             // Everything else is a hotkey or an --export-at, both of which are deliberate.
-            if (duration is { } requested)
+            if (duration is not null)
             {
-                if (ExportClip(requested.TotalSeconds, stoppedAt) is null && videoPath is not null)
+                // From the first picture on, which is a few milliseconds older than the timer above. It is
+                // the only keyframe for up to two seconds, and a clip that missed it would start that late.
+                if (ExportClip(stoppedAt, stoppedAt) is null && videoPath is not null)
                     exitCode = 1;
             }
             else

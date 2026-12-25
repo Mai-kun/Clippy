@@ -266,9 +266,11 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // With an explicit --record N the file IS the point of the run; the infinite mode exits
             // without saving, exactly like the Windows tray path, because every save there was an
             // explicit trigger.
-            if (options.Duration is { } requested)
+            if (options.Duration is not null)
             {
-                if (ExportClip(requested.TotalSeconds) is null)
+                // From the first picture on: it is older than the timer above, and a clip that missed it
+                // would only start at the next keyframe.
+                if (ExportClip(stopwatch.Elapsed.TotalSeconds) is null)
                     exitCode = 1;
             }
             else
