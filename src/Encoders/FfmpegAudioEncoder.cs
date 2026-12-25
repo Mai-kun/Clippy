@@ -9,8 +9,8 @@ namespace Clippy;
 /// Why a separate process: one ffmpeg with two live inputs deadlocked. With both open at once it
 /// read 6 audio packets out of ~450 while video flowed perfectly, because the demuxer interleaves
 /// reads and one side starves the other. Two processes have one input each, so neither blocks the
-/// other. PTS still come from -use_wallclock_as_timestamps, the same system clock as the video, so
-/// both files start at the same wallclock zero and the final -c copy mux needs no offset.
+/// other. Time stamps do not come from ffmpeg at all: <see cref="AudioTimeline"/> derives them from the
+/// capture clock the video uses.
 ///
 /// ponytail: WASAPI delivers 10 ms packets, so a bounded queue (default 512, ~5 s) absorbs bursts
 /// without unbounded growth. Overflow is counted, never silent.
@@ -54,12 +54,9 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         this.queueLimit = queueLimit;
     }
 
-    public static FfmpegAudioEncoder Start(string path, AudioCapture format, Stopwatch stopwatch, RingBuffer ring, double masterZeroSeconds, int queueLimit = 512, string? logDirectory = null)
+    /// <param name="clipPath">Only names the logs; the encoded stream leaves through stdout.</param>
+    public static FfmpegAudioEncoder Start(string clipPath, AudioCapture format, Stopwatch stopwatch, RingBuffer ring, double masterZeroSeconds, int queueLimit = 512, string? logDirectory = null)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        if (File.Exists(path))
-            File.Delete(path);
-
         var startInfo = new ProcessStartInfo
         {
             FileName = FfmpegLocator.Executable,
@@ -71,8 +68,8 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         var arguments = new List<string>
         {
             "-hide_banner", "-loglevel", "debug", "-y",
-            // Identical mechanism to video: each buffer is stamped by the wallclock at read time,
-            // which is what puts both files on one timeline. Demuxer option, so it precedes -i.
+            // Demuxer option, so it precedes -i. It keeps ffmpeg from guessing at a rate; its stamps
+            // are not used, because ADTS carries none.
             "-use_wallclock_as_timestamps", "1",
             "-thread_queue_size", "1024",
         };
@@ -81,7 +78,6 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         [
             "-i", "-",
             "-vn",
-            // Re-encoded here, muxed later with -c copy, so the encoder only has to be cheap.
             "-c:a", "aac", "-b:a", "192k",
             // Raw ADTS elementary stream, not an m4a container. Phase 4: no container timestamps at
             // all, so there is nothing to disagree with the video stream about where time starts.
@@ -97,10 +93,10 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start ffmpeg. Is it installed and on PATH?");
 
-        // Distinct names on purpose. Both encoders are handed the same media path, so the video and
+        // Distinct names on purpose. Both encoders are handed the same clip path, so the video and
         // audio logs used to be the same file: the second StreamWriter opened with append:false
         // truncated what the first had just written, and the audio ffmpeg log was lost every run.
-        var debugLogPath = LogPaths.Resolve(logDirectory, path, ".audio-ffmpeg-debug.log");
+        var debugLogPath = LogPaths.Resolve(logDirectory, clipPath, ".audio-ffmpeg-debug.log");
         var debugLog = LogPaths.CreateCapped(debugLogPath);
         var gate = new FfmpegStartupGate();
         process.ErrorDataReceived += (_, e) =>
@@ -113,7 +109,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         };
         process.BeginErrorReadLine();
 
-        var timingLog = LogPaths.CreateCapped(LogPaths.Resolve(logDirectory, path, ".audio-timing.csv"));
+        var timingLog = LogPaths.CreateCapped(LogPaths.Resolve(logDirectory, clipPath, ".audio-timing.csv"));
         var encoder = new FfmpegAudioEncoder(
             process,
             process.StandardInput.BaseStream,

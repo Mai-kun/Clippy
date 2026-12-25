@@ -57,8 +57,10 @@ internal sealed partial class ScreenCapture : IDisposable
     private readonly double masterZeroSeconds =
         System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
 
-    // Video mode: ffmpeg is started lazily on the first frame, when the true capture size is known.
-    // ffmpeg stamps frames on read, so no warm-up buffer and no frame-rate guess are needed.
+    /// <summary>
+    /// Null for --capture, which encodes nothing. No file is ever written here: the folder is where the
+    /// clips go, and the name is what the logs of the ffmpeg encoders are called after.
+    /// </summary>
     private string? videoPath;
 
     /// <summary>The tray, when one was created, so Capture can wire up the live hotkey rebind.</summary>
@@ -68,11 +70,8 @@ internal sealed partial class ScreenCapture : IDisposable
     private bool withAudio;
     private AudioCapture? audio;
     private IAudioEncoder? audioEncoder;
-    private string? videoOnlyPath;
-    private string? audioOnlyPath;
     private bool audioCaptureOnly;
     private int discardedAudioBuffers;
-    private double videoStartSeconds;
     private readonly object exportGate = new();
 
     /// <summary>
@@ -560,13 +559,6 @@ internal sealed partial class ScreenCapture : IDisposable
     private const long MinFreeSpaceBytes = 300L * 1024 * 1024;
 
     /// <summary>
-    /// The Stopwatch origin expressed in the QPC scale (100 ns units since boot). Video frames carry
-    /// the compositor's SystemRelativeTime and audio packets carry WASAPI's qpcPosition, both on that
-    /// scale, so subtracting this once puts every timestamp onto the shared Stopwatch.
-    /// </summary>
-    private double? stopwatchZeroQpcSeconds;
-
-    /// <summary>
     /// True when this NAL unit is a picture -- the only kind that ends an access unit and consumes a
     /// capture time. Codec-dependent, and both branches live here so the timeline, the sample writer
     /// and the encoder cannot drift apart: they all mean "one picture", and for HEVC that is every
@@ -618,10 +610,6 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     private static double FirstOrNaN(IReadOnlyList<double> values) => values.Count > 0 ? values[0] : double.NaN;
-
-    private double StopwatchZeroQpcSeconds =>
-        stopwatchZeroQpcSeconds ??= (System.Diagnostics.Stopwatch.GetTimestamp() -
-            (long)(stopwatch.Elapsed.TotalSeconds * System.Diagnostics.Stopwatch.Frequency)) / 10_000_000.0;
 
     // Phase 6 hotkeys and the optional timed mid-recording export (the same call, different trigger).
     private bool hotkeysEnabled;
@@ -804,18 +792,12 @@ internal sealed partial class ScreenCapture : IDisposable
         return capture.Capture(duration);
     }
 
-    /// <summary>Records a raw video stream: every captured frame is piped to ffmpeg.</summary>
+    /// <summary>Records into the replay rings; a clip is cut from them on request.</summary>
     public static int RunVideo(TimeSpan? duration, string outputPath, string encoderName, string fpsMode = "passthrough", bool withAudio = false, bool audioCaptureOnly = false, bool hotkeys = false, double? exportAt = null, double? exportDuration = null, ClippyConfig? config = null, bool tray = false, bool updated = false)
     {
-        // Without audio there is no mux, so the encoder writes a raw Annex B stream. Naming that file
-        // .mp4 would be actively misleading: the bytes are correct but the extension lies.
-        var videoPath = withAudio
-            ? outputPath
-            : Path.ChangeExtension(outputPath, ".h264");
-
-        using var capture = new ScreenCapture(Path.GetDirectoryName(videoPath)!, config, waitForDisplay: tray && duration is null)
+        using var capture = new ScreenCapture(Path.GetDirectoryName(outputPath)!, config, waitForDisplay: tray && duration is null)
         {
-            videoPath = videoPath,
+            videoPath = outputPath,
             videoEncoder = encoderName,
             fpsMode = fpsMode,
             withAudio = withAudio,
@@ -908,7 +890,7 @@ internal sealed partial class ScreenCapture : IDisposable
             audioRing = new RingBuffer(RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
 
             encoder = StartVideoEncoder(
-                withAudio ? Path.ChangeExtension(videoPath, ".video.h264") : videoPath,
+                videoPath,
                 videoWidth,
                 videoHeight,
                 videoEncoder ?? config.VideoEncoder,
@@ -1021,9 +1003,7 @@ internal sealed partial class ScreenCapture : IDisposable
                 audioSpool?.Dispose();
                 audioSpool = null;
 
-                if (withAudio && videoOnlyPath is not null && audioOnlyPath is not null)
-                    MuxVideoAndAudio(videoOnlyPath, audioOnlyPath, videoPath!);
-                else if (audioCaptureOnly)
+                if (audioCaptureOnly)
                     Console.WriteLine($"Bisection run: {discardedAudioBuffers} WASAPI buffers received and discarded; no mux.");
             }
             catch (Exception ex)
@@ -1036,102 +1016,6 @@ internal sealed partial class ScreenCapture : IDisposable
         }
 
         return exitCode;
-    }
-
-    /// <summary>
-    /// Combines the two recordings into the final file.
-    ///
-    /// No -itsoffset: both ffmpeg processes stamped their packets with the same system clock
-    /// (-use_wallclock_as_timestamps) starting at the same instant, so both files already share one
-    /// zero. An offset here would paper over a real misalignment instead of measuring it, so the
-    /// start_time of each input is compared instead and reported.
-    ///
-    /// Since phase 4 the clip is built by slicing the rings, and neither encoder writes a file, so this
-    /// whole path is normally reached with nothing to mux. It still has to be SAFE when that happens:
-    /// the first version threw an unhandled InvalidOperationException out of ffmpeg's "No such file",
-    /// which crashed the recorder during shutdown -- after the recording was already complete. A
-    /// missing input is a normal outcome here, not an error worth taking the process down for.
-    /// </summary>
-    private void MuxVideoAndAudio(string videoInput, string audioInput, string output)
-    {
-        if (!File.Exists(videoInput) || !File.Exists(audioInput))
-        {
-            var missing = !File.Exists(videoInput)
-                ? Path.GetFileName(videoInput)
-                : Path.GetFileName(audioInput);
-            Console.WriteLine($"Mux skipped: {missing} was not produced; the clip is written from the rings.");
-            return;
-        }
-
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "ffmpeg",
-            UseShellExecute = false,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
-        foreach (var argument in new[]
-        {
-            "-hide_banner", "-loglevel", "error", "-y",
-            "-i", videoInput,
-            "-i", audioInput,
-            // -c copy: both streams are already encoded, and re-encoding here would add delay.
-            // -shortest: without it a long silent tail would pad the file.
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-c", "copy", "-shortest",
-            "-movflags", "+faststart",
-            output,
-        })
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        using var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to start ffmpeg for muxing.");
-        var stderr = process.StandardError.ReadToEnd();
-        if (!process.WaitForExit(120_000))
-        {
-            process.Kill(entireProcessTree: true);
-            throw new InvalidOperationException("Mux ffmpeg did not exit within 120s and was killed.");
-        }
-
-        if (process.ExitCode != 0)
-            throw new InvalidOperationException($"Mux ffmpeg exited with {process.ExitCode}: {stderr.Trim()}");
-
-        // Report the two start times so A/V alignment is a measured number, not an assumption.
-        var starts = new[] { videoInput, audioInput }
-            .Select(path => $"{(Path.GetFileNameWithoutExtension(path))}={ReadStartSeconds(path):F4}s")
-            .ToArray();
-        Console.WriteLine($"Muxed -> {output} (stream start times: {string.Join(", ", starts)})");
-    }
-
-    private static double ReadStartSeconds(string path)
-    {
-        var probe = new ProcessStartInfo
-        {
-            FileName = "ffprobe",
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
-        foreach (var argument in new[]
-        {
-            "-v", "error",
-            "-show_entries", "format=start_time",
-            "-of", "csv=p=0",
-            path,
-        })
-        {
-            probe.ArgumentList.Add(argument);
-        }
-
-        using var process = Process.Start(probe)!;
-        var text = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        return double.TryParse(text.Trim(), System.Globalization.CultureInfo.InvariantCulture, out var value)
-            ? value
-            : double.NaN;
     }
 
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object _)
@@ -1212,15 +1096,10 @@ internal sealed partial class ScreenCapture : IDisposable
 
             if (videoPath is not null)
             {
-                // The video origin on the shared Stopwatch, taken before anything else in this frame.
-                // AudioCapture needs it at construction to prepend the right amount of silence, and the
-                // GPU copy below costs milliseconds that would otherwise land in the measured gap.
                 // A flag, NOT currentFrame == 1: any early return above that drops frame 1 would keep
                 // audio.Start() below from ever being called -- silent clips.
                 var isFirstFrame = !firstFrameEncoded;
                 firstFrameEncoded = true;
-                if (isFirstFrame)
-                    videoStartSeconds = stopwatch.Elapsed.TotalSeconds;
 
                 // Hand the frame over the way this encoder can take it.
                 //
@@ -1235,27 +1114,24 @@ internal sealed partial class ScreenCapture : IDisposable
                 if (!audioInitialised)
                 {
                     // The video encoder is already running: it was built before StartCapture, which is
-                    // the whole point of the move. Only the audio side is left, and it still waits for
-                    // the first frame because videoStartSeconds is stamped there and AudioCapture needs it.
+                    // the whole point of the move. Only the audio side is left, and it starts with the
+                    // first frame.
                     audioInitialised = true;
 
                     if (withAudio)
                     {
-                        videoOnlyPath = Path.ChangeExtension(videoPath, ".video.h264");
                         if (audioCaptureOnly)
                         {
-                            audio = new AudioCapture(stopwatch, videoStartSeconds, config.AudioDevice);
+                            audio = new AudioCapture(stopwatch, config.AudioDevice);
                             audio.Sink = (buffer, qpc) => Interlocked.Increment(ref discardedAudioBuffers);
                             audioEncoder = null;
-                            audioOnlyPath = null;
                             Console.WriteLine($"Audio: capture-only [{audio.Format}], buffers will be discarded");
                         }
                         else
                         {
-                            audioOnlyPath = Path.ChangeExtension(videoPath, ".audio.aac");
-                            audio = new AudioCapture(stopwatch, videoStartSeconds, config.AudioDevice);
+                            audio = new AudioCapture(stopwatch, config.AudioDevice);
                             ArgumentNullException.ThrowIfNull(audioRing);
-                            audioEncoder = StartAudioEncoder(config, audio, audioOnlyPath, stopwatch, audioRing, masterZeroSeconds, logsDirectory);
+                            audioEncoder = StartAudioEncoder(config, audio, videoPath, stopwatch, audioRing, masterZeroSeconds, logsDirectory);
                             audio.Sink = (buffer, qpc) => audioEncoder!.Write(buffer, qpc);
                             audioEncoder.WaitForReady(TimeSpan.FromSeconds(15));
                             audioEncoder.StartDrain(audioRing);
@@ -1263,9 +1139,6 @@ internal sealed partial class ScreenCapture : IDisposable
                         }
                     }
                 }
-
-                // SystemRelativeTime is Windows' own capture timestamp: the same clock ffmpeg reads
-                // -use_wallclock_as_timestamps against, so it is the reference for PTS verification.
 
                 // Startup cross-check: the compositor's own QPC for the first video frame, against
                 // the first audio packet's QPC. Their difference is the whole A/V offset, measured
@@ -1275,8 +1148,7 @@ internal sealed partial class ScreenCapture : IDisposable
                     Console.WriteLine($"[start] first VIDEO frame: sysRelTicks={frame.SystemRelativeTime.Ticks} " +
                         $"qpc={(frame.SystemRelativeTime.Ticks / 1e7):F6} " +
                         $"arrivalStopwatch={stopwatch.Elapsed.TotalSeconds:F3} " +
-                        $"arrivalQpc={(System.Diagnostics.Stopwatch.GetTimestamp() / 1e7):F6} " +
-                        $"stopwatchZeroQpc={StopwatchZeroQpcSeconds:F6}");
+                        $"arrivalQpc={(System.Diagnostics.Stopwatch.GetTimestamp() / 1e7):F6}");
                 }
 
                 // Enqueue before Write so the queue order is exactly the byte order into ffmpeg.
@@ -1596,7 +1468,7 @@ internal sealed partial class ScreenCapture : IDisposable
             return;
 
         encoder = StartVideoEncoder(
-            videoOnlyPath ?? videoPath,
+            videoPath,
             newWidth,
             newHeight,
             videoEncoder ?? config.VideoEncoder,
@@ -1616,7 +1488,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// ffmpeg-encoded clip is exactly the kind of surprise that costs an afternoon.
     /// </summary>
     private IVideoEncoder StartVideoEncoder(
-        string path, int width, int height, string? preferred,
+        string clipPath, int width, int height, string? preferred,
         Stopwatch clock, string fpsMode, string? logs)
     {
         var wanted = preferred ?? config.VideoEncoder;
@@ -1649,7 +1521,7 @@ internal sealed partial class ScreenCapture : IDisposable
         }
 
         return FfmpegVideoEncoder.StartWithFallback(
-            path, width, height, wanted, config.VideoBitrateMbps, clock, fpsMode, logs);
+            clipPath, width, height, wanted, config.VideoBitrateMbps, clock, fpsMode, logs);
     }
 
     /// <summary>
@@ -1754,7 +1626,7 @@ internal sealed partial class ScreenCapture : IDisposable
     private static IAudioEncoder StartAudioEncoder(
         ClippyConfig config,
         AudioCapture audio,
-        string audioPath,
+        string clipPath,
         Stopwatch stopwatch,
         RingBuffer ring,
         double masterZeroSeconds,
@@ -1781,7 +1653,7 @@ internal sealed partial class ScreenCapture : IDisposable
             }
         }
 
-        return FfmpegAudioEncoder.Start(audioPath, audio, stopwatch, ring, masterZeroSeconds, logDirectory: logsDirectory);
+        return FfmpegAudioEncoder.Start(clipPath, audio, stopwatch, ring, masterZeroSeconds, logDirectory: logsDirectory);
     }
 }
 

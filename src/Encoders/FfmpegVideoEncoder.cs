@@ -15,11 +15,10 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
 {
     private readonly Process process;
     private readonly Stream stdin;
-    private readonly string outputPath;
-    private readonly string? logDirectory;
     private readonly Stopwatch stopwatch;
     private readonly StreamWriter timingLog;
     private readonly StreamWriter debugLog;
+    private readonly string debugLogPath;
     private readonly FfmpegStartupGate gate;
     private int frameCount;
     private int startedWrites;
@@ -28,34 +27,22 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     private FfmpegVideoEncoder(
         Process process,
         Stream stdin,
-        string outputPath,
-        string? logDirectory,
         Stopwatch stopwatch,
         StreamWriter timingLog,
         StreamWriter debugLog,
+        string debugLogPath,
         FfmpegStartupGate gate)
     {
         this.process = process;
         this.stdin = stdin;
-        this.outputPath = outputPath;
-        // Kept so teardown reopens the very log Start opened; the name is derived from it.
-        this.logDirectory = logDirectory;
         this.stopwatch = stopwatch;
         this.timingLog = timingLog;
         this.debugLog = debugLog;
+        this.debugLogPath = debugLogPath;
         // The SAME instance the stderr handler feeds, otherwise WaitForReady would wait on a gate
         // that never receives anything.
         this.gate = gate;
     }
-
-    public string OutputPath => outputPath;
-
-    /// <summary>Log sidecars follow the media's name so a clip and its evidence stay a visible pair.</summary>
-    public static string TimingLogPath(string outputPath, string? logDirectory = null) =>
-        LogPaths.Resolve(logDirectory, outputPath, ".video-timing.csv");
-
-    public static string DebugLogPath(string outputPath, string? logDirectory = null) =>
-        LogPaths.Resolve(logDirectory, outputPath, ".video-ffmpeg-debug.log");
 
     /// <summary>
     /// Rate-control arguments for the chosen encoder.
@@ -97,8 +84,9 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         };
     }
 
+    /// <param name="clipPath">Only names the logs; the encoded stream leaves through stdout.</param>
     public static FfmpegVideoEncoder Start(
-        string outputPath,
+        string clipPath,
         int width,
         int height,
         string encoder,
@@ -107,15 +95,10 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         string fpsMode = "vfr",
         string? logDirectory = null)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
-        if (File.Exists(outputPath))
-            File.Delete(outputPath);
-
         // Per-frame ground truth for PTS verification: swCaptureMs is the Stopwatch reading when the
         // frame arrived, swWriteDoneMs is when the last byte hit ffmpeg's stdin, systemTimeMs is the
         // WGC SystemRelativeTime (Windows' own capture clock), so pipeline delay is measurable.
-        var timingPath = TimingLogPath(outputPath, logDirectory);
-        var timingLog = LogPaths.CreateCapped(timingPath);
+        var timingLog = LogPaths.CreateCapped(LogPaths.Resolve(logDirectory, clipPath, ".video-timing.csv"));
         timingLog.WriteLine("frame,swCaptureMs,swWriteDoneMs,systemTimeMs,payloadBytes");
 
         var startInfo = new ProcessStartInfo
@@ -131,7 +114,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         foreach (var argument in new[]
         {
             // debug level is the only level that prints per-packet timing ("*** dropping frame N at ts M"),
-            // which is how the frame loss below was diagnosed. It is written to <clip>.ffmpeg-debug.log.
+            // which is how the frame loss below was diagnosed. It is written to <clip>.video-ffmpeg-debug.log.
             "-hide_banner", "-loglevel", "debug", "-y",
             // passthrough (the default) keeps every wallclock PTS exactly as WGC produced it.
             // vfr instead resamples onto the 1/25 grid implied by the rawvideo 25 tbr default and
@@ -181,12 +164,12 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start ffmpeg. Is it installed and on PATH?");
 
-        // ffmpeg's debug log is the evidence for where frames go; it goes to the log directory and
-        // keeps the media's name so the two are still obviously a pair. It must be created through
-        // the same helper Dispose reads it back with, or teardown looks for a file nobody wrote.
+        // ffmpeg's debug log is the evidence for where frames go; it goes to the log directory under
+        // the name this run was given, and Dispose reads it back to say why ffmpeg stopped.
         // The handler must be attached before BeginErrorReadLine, and the async reader owns stderr
         // from then on, so Dispose must not call ReadToEnd.
-        var debugLog = LogPaths.CreateCapped(DebugLogPath(outputPath, logDirectory));
+        var debugLogPath = LogPaths.Resolve(logDirectory, clipPath, ".video-ffmpeg-debug.log");
+        var debugLog = LogPaths.CreateCapped(debugLogPath);
         var gate = new FfmpegStartupGate();
         process.ErrorDataReceived += (_, e) =>
         {
@@ -199,7 +182,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         process.BeginErrorReadLine();
 
         var stdin = process.StandardInput.BaseStream;
-        return new FfmpegVideoEncoder(process, stdin, outputPath, logDirectory, stopwatch, timingLog, debugLog, gate);
+        return new FfmpegVideoEncoder(process, stdin, stopwatch, timingLog, debugLog, debugLogPath, gate);
     }
 
     /// <summary>
@@ -215,7 +198,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     /// vanishing, which is the difference between "records at 30 fps in software" and "crashes".
     /// </summary>
     public static FfmpegVideoEncoder StartWithFallback(
-        string outputPath,
+        string clipPath,
         int width,
         int height,
         string encoder,
@@ -228,7 +211,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
 
         // Already a software encoder: there is nothing to fall back to.
         if (encoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase))
-            return Start(outputPath, width, height, encoder, bitrateMbps, stopwatch, fpsMode, logDirectory);
+            return Start(clipPath, width, height, encoder, bitrateMbps, stopwatch, fpsMode, logDirectory);
 
         // Ask the driver, not ffmpeg, for the cheap half of the question. ffmpeg needs ~9 seconds to
         // admit there is no NVIDIA driver at all (it retries every CUDA DLL), which is too long to
@@ -237,7 +220,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         {
             Console.WriteLine($"Video: {encoder} needs an NVIDIA driver, which this machine does not have. " +
                               $"Falling back to {software} -- recording works, just on the CPU.");
-            return Start(outputPath, width, height, software, bitrateMbps, stopwatch, fpsMode, logDirectory);
+            return Start(clipPath, width, height, software, bitrateMbps, stopwatch, fpsMode, logDirectory);
         }
 
         // Driver present is not the same as NVENC usable: an old chip, a disabled discrete GPU or a
@@ -248,10 +231,10 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         if (!encoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase) && !EncoderOpens(encoder))
         {
             Console.WriteLine($"Video: falling back to {software} -- recording works, just on the CPU.");
-            return Start(outputPath, width, height, software, bitrateMbps, stopwatch, fpsMode, logDirectory);
+            return Start(clipPath, width, height, software, bitrateMbps, stopwatch, fpsMode, logDirectory);
         }
 
-        var attempt = Start(outputPath, width, height, encoder, bitrateMbps, stopwatch, fpsMode, logDirectory);
+        var attempt = Start(clipPath, width, height, encoder, bitrateMbps, stopwatch, fpsMode, logDirectory);
         if (attempt.Probe(TimeSpan.FromMilliseconds(700)))
         {
             Console.WriteLine($"Video: encoder {encoder} started.");
@@ -262,7 +245,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             $"(ffmpeg exited immediately). Falling back to {software}.");
         attempt.Dispose();
 
-        return Start(outputPath, width, height, software, bitrateMbps, stopwatch, fpsMode, logDirectory);
+        return Start(clipPath, width, height, software, bitrateMbps, stopwatch, fpsMode, logDirectory);
     }
 
     /// <summary>
@@ -552,7 +535,7 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
             return;
         disposed = true;
 
-        // Closing stdin is ffmpeg's end-of-stream signal; it then finalises the mp4 moov atom.
+        // Closing stdin is ffmpeg's end-of-stream signal; it then hands over the last pictures and exits.
         try
         {
             stdin.Close();
@@ -572,7 +555,6 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         process.WaitForExit();
 
         // Release the file handles before reading: a live StreamWriter locks its file exclusively.
-        var debugPath = DebugLogPath(outputPath, logDirectory);
         // The stderr reader thread writes debugLog under lock(debugLog); Dispose must take the same
         // lock or it can dispose the writer mid-write.
         lock (debugLog)
@@ -586,20 +568,20 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         string stderr = "";
         try
         {
-            stderr = File.Exists(debugPath)
-                ? string.Join(Environment.NewLine, File.ReadAllLines(debugPath))
+            stderr = File.Exists(debugLogPath)
+                ? string.Join(Environment.NewLine, File.ReadAllLines(debugLogPath))
                 : "";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Console.WriteLine($"ffmpeg log {debugPath} could not be read: {ex.GetType().Name}.");
+            Console.WriteLine($"ffmpeg log {debugLogPath} could not be read: {ex.GetType().Name}.");
         }
 
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"ffmpeg exited with {process.ExitCode}: {stderr}");
 
         if (stderr.Length > 0)
-            Console.WriteLine($"ffmpeg log: {debugPath}");
+            Console.WriteLine($"ffmpeg log: {debugLogPath}");
 
         process.Dispose();
     }

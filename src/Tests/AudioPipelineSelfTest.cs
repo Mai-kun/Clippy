@@ -268,7 +268,7 @@ internal static class AudioPipelineSelfTest
             Devices = { ["speakers"] = Stereo, ["headset"] = PcmFormat.Float32(44100, 8) },
             MakePacket = format => MemoryMarshal.AsBytes(Enumerable.Repeat(0.9f, format.SampleRate / 100 * format.Channels).ToArray().AsSpan()).ToArray(),
         };
-        var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), 0, "speakers", endpoints, Fast);
+        var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), "speakers", endpoints, Fast);
         Require(capture.OutputFormat == Stereo, $"the encoder would be built for {capture.OutputFormat}");
 
         var frames = 0;

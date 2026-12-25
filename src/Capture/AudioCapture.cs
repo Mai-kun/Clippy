@@ -21,10 +21,6 @@ internal sealed class AudioCapture : IDisposable
 {
     private readonly Stopwatch stopwatch;
     private readonly LoopbackSupervisor supervisor;
-    // Wallclock reading (same Stopwatch as the video) of the first video frame written. Audio that
-    // starts later must be shifted back onto the video's origin, otherwise the muxer rebases each
-    // stream to its own zero and the real A/V offset is lost. Measured per run, never hardcoded.
-    private readonly double videoStartSeconds;
 
     public delegate void AudioDataHandler(ReadOnlySpan<byte> buffer, long qpcPosition);
 
@@ -74,21 +70,19 @@ internal sealed class AudioCapture : IDisposable
     /// The raw config/tray value: null, empty or "default" follows the system default output; anything else
     /// is matched against the active endpoints' ID or friendly name.
     /// </param>
-    public AudioCapture(Stopwatch stopwatch, double videoStartSeconds, string? targetDeviceIdOrName = null)
-        : this(stopwatch, videoStartSeconds, targetDeviceIdOrName, new WasapiEndpoints())
+    public AudioCapture(Stopwatch stopwatch, string? targetDeviceIdOrName = null)
+        : this(stopwatch, targetDeviceIdOrName, new WasapiEndpoints())
     {
     }
 
     /// <summary>For the self-test, which has no device to plug in and out.</summary>
     internal AudioCapture(
         Stopwatch stopwatch,
-        double videoStartSeconds,
         string? targetDeviceIdOrName,
         ILoopbackEndpoints endpoints,
         LoopbackTimings? timings = null)
     {
         this.stopwatch = stopwatch;
-        this.videoStartSeconds = videoStartSeconds;
         supervisor = new LoopbackSupervisor(endpoints, targetDeviceIdOrName, OnDataAvailable, Report, timings);
 
         // The encoder is configured once, before the first packet, so the format has to be known here.
@@ -142,7 +136,7 @@ internal sealed class AudioCapture : IDisposable
         long bytes = 0;
         var buffers = 0;
         var firstMs = -1.0;
-        using var capture = new AudioCapture(stopwatch, 0)
+        using var capture = new AudioCapture(stopwatch)
         {
             Sink = (buffer, qpc) =>
             {
@@ -239,10 +233,8 @@ internal sealed class AudioCapture : IDisposable
         // constant offset between the video flash and the audio beep on the ring-buffer export.
         if (Interlocked.Increment(ref packetsSeen) == 1)
         {
-            var gapSeconds = stopwatch.Elapsed.TotalSeconds - videoStartSeconds;
             UpdateService.LogDiagnostic($"Audio: first WASAPI packet received ({buffer.Length} bytes), capture is running.");
-            Console.WriteLine($"[sync] first WASAPI callback at {stopwatch.Elapsed.TotalSeconds:F3}s " +
-                $"(video origin {videoStartSeconds:F3}s, gap {gapSeconds:F3}s; not prepended)");
+            Console.WriteLine($"[sync] first WASAPI callback at {stopwatch.Elapsed.TotalSeconds:F3}s");
             Console.WriteLine($"[start] first AUDIO packet: qpcPosition={qpcPosition} " +
                 $"qpc={(qpcPosition / 1e7):F6} " +
                 $"arrivalStopwatch={stopwatch.Elapsed.TotalSeconds:F3} " +
