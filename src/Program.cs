@@ -375,7 +375,7 @@ static int PrintUsage()
     Console.WriteLine("  --export-dur=SECONDS       its length in seconds");
     Console.WriteLine();
     Console.WriteLine("Diagnostics:");
-    Console.WriteLine("  --smoke                    end-to-end smoke test (Windows only)");
+    Console.WriteLine("  --smoke                    checks devices, tray, config, updates and sound; records nothing (Windows only)");
     Console.WriteLine("  --audio-probe              list audio devices and capture from one (Windows only)");
     Console.WriteLine("  --test-update              update self-test (checks, zip extraction, download)");
     Console.WriteLine("  --test-update-apply <url>  apply a local archive (file://) or URL through the real");
@@ -385,6 +385,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-ring                ring buffer self-test");
     Console.WriteLine("  --test-mp4                 MP4 writer self-test");
     Console.WriteLine("  --test-audio-timeline      audio time stamps: gaps, losses, clock drift");
+    Console.WriteLine("  --test-card                notification card self-test");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");

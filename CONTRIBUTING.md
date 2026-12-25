@@ -30,17 +30,22 @@ For day-to-day development a plain `dotnet build` is enough and much faster than
 Run these from the publish (or build) output directory; every one must exit with code 0:
 
 ```powershell
-.\Clippy.exe --smoke
-.\Clippy.exe --test-parsers
-.\Clippy.exe --test-ring
-.\Clippy.exe --test-mp4
-.\Clippy.exe --test-audio-timeline
-.\Clippy.exe --test-card
-.\Clippy.exe --test-nvenc-native   # needs an NVIDIA GPU
+foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--smoke') {
+    .\Clippy.exe $t | Out-Host
+    "$t exited with $LASTEXITCODE"
+}
+.\Clippy.exe --test-nvenc-native | Out-Host   # needs an NVIDIA GPU
 ```
 
-- `--smoke` is an end-to-end check of the whole pipeline — run it for any change.
-- `--test-mp4` shells out to `ffprobe`, so make sure `ffmpeg`/`ffprobe` are on your `PATH`.
+`Clippy.exe` is a windowed program: without the pipe PowerShell does not wait for it and shows neither
+its output nor its exit code. On Linux run `./Clippy --test-ring` and so on; `--smoke` and
+`--test-nvenc-native` exist only on Windows.
+
+- `--smoke` checks the parts one by one: graphics and audio devices, tray menu, config file, updates,
+  clip names, storage limit, sound. It does **not** record. After a change in capture, encoding or
+  export, also save a clip and play it.
+- `--test-mp4` shells out to `ffprobe` and skips its deepest checks without it, so make sure
+  `ffmpeg`/`ffprobe` are on your `PATH`.
 - `--test-nvenc-native` requires an NVIDIA GPU; skip it only if you genuinely cannot run it.
 
 ## Guidelines

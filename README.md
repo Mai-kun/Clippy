@@ -180,8 +180,8 @@ Day to day you just click the shortcut. For automation and diagnostics:
 | `--tray`, `--minimized` | show the tray icon during `--record`; a normal start always has it |
 | `--encoder=NAME` | override the video encoder for this run |
 | `--export-at=S` `--export-dur=S` | automatically cut a clip during a test recording |
-| `--smoke` | end-to-end subsystem integrity check |
-| `--test-parsers`, `--test-ring`, `--test-mp4`, `--test-audio-timeline`, `--test-card` | built-in self-tests for containers, the buffer and the notification card |
+| `--smoke` | checks devices, tray, config, updates and sound one by one, without recording (Windows) |
+| `--test-parsers`, `--test-ring`, `--test-mp4`, `--test-audio-timeline`, `--test-card` | built-in self-tests for containers, the buffer, audio time stamps and the notification card |
 | `--test-nvenc-native` | 30-frame hardware test through direct NVENC in VRAM |
 
 ---
