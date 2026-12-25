@@ -953,7 +953,7 @@ internal sealed partial class ScreenCapture : IDisposable
                     audioEncoder?.Dispose();
                     audioEncoder = null;
 
-                    // Close ffmpeg's stdin after the last frame so it finalises the mp4 container.
+                    // Closing ffmpeg's stdin after the last frame is what makes it finish and exit.
                     encoder?.Dispose();
                     encoder = null;
                 }

@@ -372,7 +372,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
                 // Mix the mic over the system sound at full volume both ways: normalize=0 keeps
                 // the levels the user set in their desktop, duration=first ends with the system
                 // sound, dropout_transition=0 stops amix from swelling the gain when a stream
-                // drops. The mix is re-encoded here, muxed later with -c copy.
+                // drops. The mix is encoded here.
                 "-filter_complex", "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
                 "-map", "[a]",
             })
@@ -383,7 +383,6 @@ internal sealed class LinuxAudioPipeline : IDisposable
 
         foreach (var argument in new[]
         {
-            // Re-encoded here, muxed later with -c copy, so the encoder only has to be cheap.
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
             // Raw ADTS elementary stream on stdout, like the Windows audio path: the ring slices
             // these frames in memory.
