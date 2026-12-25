@@ -49,7 +49,7 @@ Unpack the archive and run `./install.sh`. No sudo needed: it installs to `~/.lo
 
 > `ffmpeg.exe` is **not** required: direct access to the NVENC chip (`clippy_nvenc.dll`) plus Windows Media Foundation for system-audio encoding make Clippy fully self-contained. Only without NVENC (e.g. AMD/Intel GPUs) does it need ffmpeg: drop `ffmpeg.exe` next to the exe or put it on your PATH.
 
-Once started, Clippy quietly appears in the system tray next to the clock. Launch any game — hit **F8** right after a spectacular moment to save the last 30 seconds, or **F9** for the last 3 minutes.
+Once started, Clippy quietly appears in the system tray next to the clock. Launch any game — hit **F8** right after a spectacular moment to save the last 30 seconds, or **F9** for the last 3 minutes. What is recorded is your main display, the one Windows calls the primary monitor.
 
 To quit: right-click the tray icon → **Exit**.
 

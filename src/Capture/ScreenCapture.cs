@@ -871,6 +871,10 @@ internal sealed partial class ScreenCapture : IDisposable
     private bool deviceLost = true;
     private readonly RecoveryBackoff recovery = new();
     private bool failureShown;
+
+    /// <summary>The monitor that is captured, and whether the last check found another one in its place.</summary>
+    private nint capturedMonitor;
+    private bool monitorChanged;
     private int healthCheckRunning;
     private bool frameFailed;
 
@@ -950,6 +954,12 @@ internal sealed partial class ScreenCapture : IDisposable
                     captureLost = true;
                 }
 
+                if (!captureLost && PrimaryMonitorChanged())
+                {
+                    UpdateService.LogDiagnostic("Capture: another monitor is the primary one now; recording that one.");
+                    captureLost = true;
+                }
+
                 if (!captureLost)
                 {
                     KeepAlive();
@@ -1014,7 +1024,7 @@ internal sealed partial class ScreenCapture : IDisposable
             throw new PlatformNotSupportedException("Windows.Graphics.Capture is unavailable on this system.");
 
         // Outside the lock: this sleeps between its own tries while the display settles.
-        var target = CaptureInterop.CreateItemForPrimaryMonitor();
+        var target = CaptureInterop.CreateItemForPrimaryMonitor(out var monitor);
         lock (sync)
         {
             if (disposed || stopped.IsSet)
@@ -1023,8 +1033,22 @@ internal sealed partial class ScreenCapture : IDisposable
             // From here on the new item can be lost as well.
             captureLost = false;
             RestoreCapture(target);
+            capturedMonitor = monitor;
             problem = null;
         }
+    }
+
+    /// <summary>
+    /// After a sleep the monitors come back one by one, and the capture starts on the first of them. Nothing
+    /// ends that capture when the real primary monitor follows, nor when the player chooses another one.
+    /// Twice in a row, because in between Windows can name a monitor that is gone a moment later.
+    /// </summary>
+    private bool PrimaryMonitorChanged()
+    {
+        var primary = CaptureInterop.PrimaryMonitor();
+        var changedBefore = monitorChanged;
+        monitorChanged = primary != 0 && primary != capturedMonitor;
+        return monitorChanged && changedBefore;
     }
 
     private void KeepAlive()
@@ -1505,7 +1529,7 @@ internal static partial class CaptureInterop
         return IsMonitorEnumerated(monitor) ? monitor : 0;
     }
 
-    public static GraphicsCaptureItem CreateItemForPrimaryMonitor()
+    public static GraphicsCaptureItem CreateItemForPrimaryMonitor(out nint monitor)
     {
         // WGC re-validates the HMONITOR against its own view of the display topology, and that view
         // can disagree with user32's for a while: right after the monitor sleeps, after an HDR or
@@ -1518,14 +1542,10 @@ internal static partial class CaptureInterop
         var lastProblem = "the primary monitor was never fetched.";
         for (var attempt = 0; ; attempt++)
         {
-            var monitor = MonitorFromPoint(new Point { X = 0, Y = 0 }, MonitorDefaultToPrimary);
+            monitor = PrimaryMonitor();
             if (monitor == 0)
             {
-                lastProblem = "user32 returned no primary HMONITOR.";
-            }
-            else if (!IsMonitorEnumerated(monitor))
-            {
-                lastProblem = $"HMONITOR {monitor} is not in the live display enumeration (topology is changing).";
+                lastProblem = "there is no primary HMONITOR in the live display enumeration (the topology may be changing).";
             }
             else
             {
