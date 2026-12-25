@@ -1062,6 +1062,7 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             var newDevice = CreateD3D11Device(out var newContext);
             var (oldDevice, oldContext, oldDirect3D) = (d3d11Device, d3d11Context, direct3DDevice);
+            ReleaseStagingTexture();
             d3d11Device = newDevice;
             d3d11Context = newContext;
             direct3DDevice = CaptureInterop.CreateDirect3DDevice(newDevice);
@@ -1268,26 +1269,39 @@ internal sealed partial class ScreenCapture : IDisposable
     private bool codecSwapShown;
     private bool nvencRefusalShown;
 
-    /// <summary>Stages a GPU texture into system RAM as tightly packed BGRA rows.</summary>
+    // What CopyTextureToCpu copies through and into.
+    private ID3D11Texture2D? stagingTexture;
+    private byte[] pixels = [];
+
+    /// <summary>
+    /// Stages a GPU texture into system RAM as tightly packed BGRA rows. The caller holds sync, and the
+    /// result is good until the next call: a new array for each picture would be 2 GB of garbage a second
+    /// at 4K.
+    /// </summary>
     private byte[] CopyTextureToCpu(ID3D11Texture2D texture, out int width, out int height)
     {
         var description = texture.Description;
-        var stagingDescription = description;
-        stagingDescription.Usage = ResourceUsage.Staging;
-        stagingDescription.BindFlags = BindFlags.None;
-        stagingDescription.CPUAccessFlags = CpuAccessFlags.Read;
-        stagingDescription.MiscFlags = ResourceOptionFlags.None;
+        width = checked((int)description.Width);
+        height = checked((int)description.Height);
+        var rowLength = checked(width * 4);
+        if (stagingTexture is null || stagingTexture.Description.Width != description.Width ||
+            stagingTexture.Description.Height != description.Height)
+        {
+            var stagingDescription = description;
+            stagingDescription.Usage = ResourceUsage.Staging;
+            stagingDescription.BindFlags = BindFlags.None;
+            stagingDescription.CPUAccessFlags = CpuAccessFlags.Read;
+            stagingDescription.MiscFlags = ResourceOptionFlags.None;
+            ReleaseStagingTexture();
+            stagingTexture = d3d11Device.CreateTexture2D(stagingDescription);
+            pixels = new byte[checked(rowLength * height)];
+        }
 
-        using var stagingTexture = d3d11Device.CreateTexture2D(stagingDescription);
         d3d11Context.CopyResource(stagingTexture, texture);
 
         var mapped = d3d11Context.Map(stagingTexture, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
         try
         {
-            width = checked((int)description.Width);
-            height = checked((int)description.Height);
-            var rowLength = checked(width * 4);
-            var pixels = new byte[checked(rowLength * height)];
             for (var row = 0; row < height; row++)
             {
                 Marshal.Copy(
@@ -1305,16 +1319,24 @@ internal sealed partial class ScreenCapture : IDisposable
         }
     }
 
+    /// <summary>Has to come before the device it was created on goes.</summary>
+    private void ReleaseStagingTexture()
+    {
+        stagingTexture?.Dispose();
+        stagingTexture = null;
+    }
+
     private void SavePng(ID3D11Texture2D texture, string path)
     {
-        var pixels = CopyTextureToCpu(texture, out var width, out var height);
-        PngWriter.Write(path, width, height, pixels);
+        var picture = CopyTextureToCpu(texture, out var width, out var height);
+        PngWriter.Write(path, width, height, picture);
     }
 
     public void Dispose()
     {
         StopEncoders();
         CloseCapture();
+        ReleaseStagingTexture();
         direct3DDevice.Dispose();
         d3d11Context.Dispose();
         d3d11Device.Dispose();
