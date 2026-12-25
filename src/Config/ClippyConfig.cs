@@ -78,6 +78,12 @@ public sealed class ClippyConfig
     public string VideoEncoder { get; set; } = "nvenc_direct";
 
     /// <summary>
+    /// The only encoder values this class accepts, always in this spelling afterwards; anything else falls
+    /// back to the default. All but the first need ffmpeg.
+    /// </summary>
+    public static readonly string[] SupportedVideoEncoders = ["nvenc_direct", "h264_nvenc", "h264_qsv", "h264_amf", "libx264"];
+
+    /// <summary>
     /// Which video codec the encoder produces: "hevc" (H.265, the default) or "h264".
     ///
     /// Only the direct NVENC bridge honours it -- it is the path that talks to the encoder without
@@ -364,6 +370,12 @@ public sealed class ClippyConfig
         Check(nameof(MaxClipsFolderSizeGB), SupportedClipLimitsGB.Contains(MaxClipsFolderSizeGB), () => MaxClipsFolderSizeGB = 0);
         Check(nameof(OutputFolder), !string.IsNullOrWhiteSpace(OutputFolder), () => OutputFolder = "clips");
         Check(nameof(LogsFolder), !string.IsNullOrWhiteSpace(LogsFolder), () => LogsFolder = "logs");
+        // Two names that still mean something and are not worth a message: any "libx..." is a wish for the
+        // CPU, whose codec is decided elsewhere, and media_foundation is an encoder that no longer exists.
+        VideoEncoder = VideoEncoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase) ? "libx264"
+            : VideoEncoder.Equals("media_foundation", StringComparison.OrdinalIgnoreCase) ? "nvenc_direct"
+            : SupportedVideoEncoders.FirstOrDefault(e => e.Equals(VideoEncoder, StringComparison.OrdinalIgnoreCase)) ?? VideoEncoder;
+        Check(nameof(VideoEncoder), SupportedVideoEncoders.Contains(VideoEncoder), () => VideoEncoder = "nvenc_direct");
         // A codec this build cannot produce falls back to the default rather than reaching the
         // encoder: a typo in a config file must not stop the recorder, same as everywhere else.
         Check(nameof(VideoCodec), SupportedVideoCodecs.Contains(VideoCodec, StringComparer.OrdinalIgnoreCase),

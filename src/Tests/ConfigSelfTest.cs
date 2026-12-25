@@ -242,12 +242,13 @@ internal static class ConfigSelfTest
 
         var wrong = Load("""
             { "ShortClipHotkey": "5", "VideoCodec": "av1", "NotificationType": "balloon", "MaxClipsFolderSizeGB": 15,
-              "LongClipSeconds": -1, "VideoBitrateMbps": 100 }
+              "LongClipSeconds": -1, "VideoBitrateMbps": 100, "VideoEncoder": "h264_nvnec" }
             """);
-        foreach (var name in new[] { "ShortClipHotkey", "VideoCodec", "NotificationType", "MaxClipsFolderSizeGB", "LongClipSeconds", "VideoBitrateMbps" })
+        foreach (var name in new[] { "ShortClipHotkey", "VideoCodec", "NotificationType", "MaxClipsFolderSizeGB", "LongClipSeconds", "VideoBitrateMbps", "VideoEncoder" })
             Named(wrong, name);
-        Expect((wrong.ShortClipHotkey, wrong.VideoCodec, wrong.NotificationType, wrong.MaxClipsFolderSizeGB, wrong.LongClipSeconds),
-            ("F8", "hevc", "overlay", 0, 180.0), "values in use");
+        Expect((wrong.ShortClipHotkey, wrong.VideoCodec, wrong.NotificationType, wrong.MaxClipsFolderSizeGB, wrong.LongClipSeconds, wrong.VideoEncoder),
+            ("F8", "hevc", "overlay", 0, 180.0, "nvenc_direct"), "values in use");
+        Named(Load("{ \"VideoEncoder\": null }"), "VideoEncoder");
 
         Expect(wrong.VideoBitrateMbps, ClippyConfig.MaxVideoBitrateMbps, "bitrate above the range");
         Expect(Load("{ \"VideoBitrateMbps\": 1 }").VideoBitrateMbps, ClippyConfig.MinVideoBitrateMbps, "bitrate below the range");
@@ -255,6 +256,14 @@ internal static class ConfigSelfTest
         Expect(Load("{ \"ShortClipHotkey\": \"NumPad1\", \"VideoCodec\": \"H264\", \"MicrophoneDevice\": \"\" }").Problem, null, "problem with good values");
         foreach (var limit in ClippyConfig.SupportedClipLimitsGB)
             Expect(Load($"{{ \"MaxClipsFolderSizeGB\": {limit} }}").MaxClipsFolderSizeGB, limit, "a limit the tray offers");
+
+        // The last two worked in earlier versions or stood for the same thing: used, and not worth a word.
+        foreach (var (written, used) in ClippyConfig.SupportedVideoEncoders.Select(e => (e, e))
+            .Concat([("H264_NVENC", "h264_nvenc"), ("libx265", "libx264"), ("media_foundation", "nvenc_direct")]))
+        {
+            var config = Load($"{{ \"VideoEncoder\": \"{written}\" }}");
+            Expect((config.VideoEncoder, config.Problem), (used, null), $"encoder for {written}");
+        }
     }
 
     /// <summary>
