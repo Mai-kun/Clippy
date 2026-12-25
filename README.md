@@ -88,7 +88,9 @@ Next to `Clippy.exe` you'll find `config.example.json` — a commented sample of
 | `VideoBitrateMbps` | `6` | Target video bitrate in Mbps (2–50) |
 | `MaxClipsFolderSizeGB` | `0` | Disk quota for clips in GB. `0` = unlimited (10 / 20 / 30 / 50) |
 | `AudioEncoder` | `media_foundation` | Audio codec: `media_foundation` (Windows AAC) / `ffmpeg` |
-| `AudioDevice` | `default` | Which system output to capture: `default` (follows Windows) or an exact device name/ID from the tray **Audio Device** menu |
+| `AudioDevice` | `default` | Which system output to capture: `default` (follows the system) or an exact device name/ID from the tray **Audio Device** menu |
+| `RecordMicrophone` | `false` | Linux only: mix the microphone into the recorded sound |
+| `MicrophoneDevice` | `default` | Linux only: which microphone, `default` or a name from the tray **Microphone** menu |
 
 ### Disk-space guard
 
@@ -151,6 +153,7 @@ Double-click the tray icon next to the clock to open the clips folder (Windows);
 | **Long Clip Hotkey** | independent hotkey (F1–F12, NumPad 0–9) |
 | **Select Clips Folder...** | pick the clips folder via the system dialog |
 | **Clips Storage Limit** | disk quota: Unlimited / 10 / 20 / 30 / 50 GB |
+| **Notifications** | how a saved clip is announced: Game Overlay, Windows Toast (**System Notification** on Linux) or Sound Only; **Play Sound** turns the sound on or off |
 | **Audio Device** | which system output to capture: Default (System) or any active device — for multi-device setups where the default is not what you hear |
 | **Check for Updates** | check GitHub for a new version and install it. Once one is known, the row reads **Update to v1.10.0** |
 | **Restart** | soft-restart Clippy |

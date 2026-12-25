@@ -99,7 +99,7 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdNotifyOverlay = 1501;
     private const uint IdNotifyToast = 1502;
     private const uint IdNotifyNone = 1503;
-    private const uint IdNotifySound = 1504;        // "Play Sound Notification" checkmark (Linux keeps the sound separate from the visual style)
+    private const uint IdNotifySound = 1504;
     private const uint IdPickFolder = 1601;
     private const uint IdLimitBase = 1610;          // + index into ClippyConfig.SupportedClipLimitsGB
     private const uint IdMicEnabled = 1701;         // "Record Microphone" checkmark (Linux-only)
@@ -511,9 +511,9 @@ internal sealed class LinuxTrayIcon : IDisposable
             RadioInt(IdCodecH264, "H.264  (wider compatibility)", config.UseHevc ? 1 : 0, 0)));
         root.Children.Add(Submenu(IdSubNotifications, "Notifications",
             RadioInt(IdNotifyOverlay, "Game Overlay (Medal style)", config.UseOverlayNotification ? 1 : 0, 1),
-            RadioInt(IdNotifyToast, "Windows Toast", config.UseWindowsToastNotification ? 1 : 0, 1),
+            RadioInt(IdNotifyToast, "System Notification", config.UseWindowsToastNotification ? 1 : 0, 1),
             RadioInt(IdNotifyNone, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification ? 1 : 0, 1),
-            Check(IdNotifySound, "Play Sound Notification", config.PlaySoundNotification)));
+            Check(IdNotifySound, "Play Sound", config.PlaySoundNotification)));
         root.Children.Add(HotkeySubmenu(IdSubShortHotkey, "Short Clip Hotkey", isShort: true));
         root.Children.Add(HotkeySubmenu(IdSubLongHotkey, "Long Clip Hotkey", isShort: false));
         root.Children.Add(Submenu(IdSubQuota, "Clips Storage Limit",
@@ -885,14 +885,14 @@ internal sealed class LinuxTrayIcon : IDisposable
                     NotificationCenter.NotificationModePreview("Overlay Enabled — clip notifications will appear here");
                 break;
             case IdNotifyToast:
-                if (Save("Notifications: Windows Toast", c => c.NotificationType = "windows_toast"))
-                    NotificationCenter.NotificationModePreview("System Toast Enabled — clip notifications will appear here");
+                if (Save("Notifications: System Notification", c => c.NotificationType = "windows_toast"))
+                    NotificationCenter.NotificationModePreview("System Notification Enabled — clip notifications will appear here");
                 break;
             case IdNotifyNone: Save("Notifications: Sound Only", c => c.NotificationType = "none"); break;
             case IdNotifySound:
             {
                 var on = !config.PlaySoundNotification;
-                Save($"Play sound notification {(on ? "on" : "off")}", c => c.PlaySoundNotification = on);
+                Save($"Play sound {(on ? "on" : "off")}", c => c.PlaySoundNotification = on);
                 if (on)
                 {
                     // Let the user hear exactly what a saved clip will play, straight from the

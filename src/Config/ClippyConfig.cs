@@ -183,15 +183,14 @@ public sealed class ClippyConfig
     public string AudioDevice { get; set; } = "default";
 
     /// <summary>
-    /// Mix the microphone over the system sound into the same audio track. Off by default: a
-    /// commentary track is a deliberate choice, not something a screen recorder should assume.
-    /// On Linux this switches the audio ffmpeg to a two-input amix (see LinuxAudioPipeline); a
+    /// Mix the microphone over the system sound into the same audio track. Linux only. Off by default: a
+    /// commentary track is a deliberate choice, not something a screen recorder should assume. A
     /// microphone that fails to open rolls back to system-sound-only for that run.
     /// </summary>
     public bool RecordMicrophone { get; set; } = false;
 
     /// <summary>
-    /// Which microphone records when <see cref="RecordMicrophone"/> is on. "default" (the default)
+    /// Which microphone records when <see cref="RecordMicrophone"/> is on. Linux only. "default" (the default)
     /// follows the system's default input; any other value is the source's technical name, as
     /// offered by the tray's Microphone menu (real inputs only -- *.monitor loopbacks are never
     /// listed). An unknown value degrades to no-mic rather than killing the audio track.

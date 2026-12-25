@@ -277,7 +277,7 @@ internal static class TraySelfTest
                     var length = GetMenuStringW(from, (uint)i, text, text.Length, MF_BYPOSITION);
                     var label = new string(text, 0, length);
                     rows.Add(new Row((int)GetMenuItemID(from, i), label, (state & MF_CHECKED) != 0, (state & MF_GRAYED) == 0,
-                        inSubmenu, Toggles: false));
+                        inSubmenu, Toggles: label == "Play Sound"));
                 }
             }
         }

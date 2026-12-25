@@ -96,6 +96,7 @@ public sealed partial class TrayIcon : IDisposable
     private const uint IDC_NOTIFY_OVERLAY = 1501;
     private const uint IDC_NOTIFY_TOAST = 1502;
     private const uint IDC_NOTIFY_NONE = 1503;
+    private const uint IDC_NOTIFY_SOUND = 1504;
     // Two contiguous command-id ranges, one per clip, over the one table of keys: the id is the range's
     // base plus the index in TraySettings.Hotkeys. Adding a key is then a new table row and nothing else,
     // and the menu and the handler cannot disagree about what a command means.
@@ -754,6 +755,13 @@ public sealed partial class TrayIcon : IDisposable
             case IDC_NOTIFY_NONE:
                 ApplySetting("Notification: Sound Only.", c => c.NotificationType = "none");
                 break;
+            case IDC_NOTIFY_SOUND:
+                var on = !config.PlaySoundNotification;
+                ApplySetting($"Sound: {(on ? "on" : "off")}.", c => c.PlaySoundNotification = on);
+                // What a saved clip will sound like, custom file included.
+                if (on)
+                    ExportNotification.PlayExportSaved(config.CustomSoundPath);
+                break;
             case IDC_PICK_FOLDER:
                 PickClipsFolder();
                 break;
@@ -816,6 +824,8 @@ public sealed partial class TrayIcon : IDisposable
             new(IDC_NOTIFY_OVERLAY, "Game Overlay (Medal style)", config.UseOverlayNotification),
             new(IDC_NOTIFY_TOAST, "Windows Toast", config.UseWindowsToastNotification),
             new(IDC_NOTIFY_NONE, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification));
+        AppendMenu(notifications, MF_SEPARATOR, 0, "");
+        AppendMenu(notifications, MF_STRING | (config.PlaySoundNotification ? MF_CHECKED : 0), IDC_NOTIFY_SOUND, "Play Sound");
 
         // Two independent submenus instead of three presets. The binding currently in force is named in
         // the title and carries the check mark, so the answer to "what is F9 doing right now?" is on

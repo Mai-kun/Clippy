@@ -88,6 +88,8 @@
 | `MaxClipsFolderSizeGB` | `0` | Лимит диска для клипов, ГБ. `0` = без лимита (10 / 20 / 30 / 50) |
 | `AudioEncoder` | `media_foundation` | Аудиокодек: `media_foundation` (системный AAC Windows) / `ffmpeg` |
 | `AudioDevice` | `default` | Какое устройство вывода записывать: `default` (за системой) или точное имя/ID устройства из меню трея **Audio Device** |
+| `RecordMicrophone` | `false` | Только Linux: подмешивать микрофон к записываемому звуку |
+| `MicrophoneDevice` | `default` | Только Linux: какой микрофон, `default` или имя из меню трея **Microphone** |
 
 ### Защита диска от переполнения
 
@@ -150,6 +152,7 @@ Clippy непрерывно хранит историю за последние 
 | **Long Clip Hotkey** | независимый выбор горячей клавиши (F1–F12, NumPad 0–9) |
 | **Select Clips Folder...** | диалог выбора папки для клипов через системный проводник |
 | **Clips Storage Limit** | квота дискового пространства: Unlimited / 10 / 20 / 30 / 50 ГБ |
+| **Notifications** | как сообщать о сохранённом клипе: Game Overlay, Windows Toast (на Linux **System Notification**) или Sound Only; **Play Sound** включает и выключает звук |
 | **Audio Device** | какое устройство вывода записывать: Default (System) или любое активное устройство — для систем с несколькими устройствами, где дефолтное не то, что вы слышите |
 | **Check for Updates** | проверить новую версию на GitHub и установить её. Когда она уже известна, строка называется **Update to v1.10.0** |
 | **Restart** | мягкий перезапуск Clippy |
