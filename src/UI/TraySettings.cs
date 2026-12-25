@@ -52,6 +52,10 @@ internal static class TraySettings
             : null;
     }
 
+    public static readonly (int Seconds, string Label)[] ShortClips = [(15, "15 seconds"), (30, "30 seconds"), (60, "60 seconds")];
+
+    public static readonly (int Seconds, string Label)[] LongClips = [(60, "1 minute"), (120, "2 minutes"), (180, "3 minutes"), (300, "5 minutes")];
+
     /// <summary>The row that saves a clip, with the key that does the same.</summary>
     public static string SaveLabel(double seconds, string key)
     {

@@ -70,13 +70,10 @@ public sealed partial class TrayIcon : IDisposable
     // One id per selectable value across the settings submenus. They are grouped by hundreds so a
     // mis-numbered id lands in an obvious neighbourhood rather than silently colliding with an
     // unrelated action.
-    private const uint IDC_SHORT_15 = 1101;
-    private const uint IDC_SHORT_30 = 1102;
-    private const uint IDC_SHORT_60 = 1103;
-    private const uint IDC_LONG_60 = 1201;
-    private const uint IDC_LONG_120 = 1202;
-    private const uint IDC_LONG_180 = 1203;
-    private const uint IDC_LONG_300 = 1204;
+    /// <summary>Plus the index in <see cref="TraySettings.ShortClips"/>.</summary>
+    private const uint ShortClipIdBase = 1101;
+    /// <summary>Plus the index in <see cref="TraySettings.LongClips"/>.</summary>
+    private const uint LongClipIdBase = 1201;
     /// <summary>Plus the index in <see cref="TraySettings.BitratesMbps"/>.</summary>
     private const uint BitrateIdBase = 1300;
     private const uint IDC_ENCODER_DIRECT = 1403;
@@ -686,6 +683,20 @@ public sealed partial class TrayIcon : IDisposable
     internal void OnMenuClicked(uint id)
     {
         // Rows that come from a table are ranges of ids rather than cases: the base plus the row's index.
+        if (id >= ShortClipIdBase && id - ShortClipIdBase < TraySettings.ShortClips.Length)
+        {
+            var (seconds, label) = TraySettings.ShortClips[id - ShortClipIdBase];
+            ApplySetting($"Short clip: {label}.", c => c.ShortClipSeconds = seconds);
+            return;
+        }
+
+        if (id >= LongClipIdBase && id - LongClipIdBase < TraySettings.LongClips.Length)
+        {
+            var (seconds, label) = TraySettings.LongClips[id - LongClipIdBase];
+            ApplySetting($"Long clip: {label}.", c => c.LongClipSeconds = seconds);
+            return;
+        }
+
         if (id >= BitrateIdBase && id - BitrateIdBase < TraySettings.BitratesMbps.Length)
         {
             var mbps = TraySettings.BitratesMbps[id - BitrateIdBase];
@@ -749,27 +760,6 @@ public sealed partial class TrayIcon : IDisposable
             case IDC_CHECK_UPDATES:
                 _ = Task.Run(() => UpdateService.CheckAndReportAsync(userInitiated: true));
                 break;
-            case IDC_SHORT_15:
-                ApplySetting("Short clip: 15 seconds.", c => c.ShortClipSeconds = 15);
-                break;
-            case IDC_SHORT_30:
-                ApplySetting("Short clip: 30 seconds.", c => c.ShortClipSeconds = 30);
-                break;
-            case IDC_SHORT_60:
-                ApplySetting("Short clip: 60 seconds.", c => c.ShortClipSeconds = 60);
-                break;
-            case IDC_LONG_60:
-                ApplySetting("Long clip: 1 minute.", c => c.LongClipSeconds = 60);
-                break;
-            case IDC_LONG_120:
-                ApplySetting("Long clip: 2 minutes.", c => c.LongClipSeconds = 120);
-                break;
-            case IDC_LONG_180:
-                ApplySetting("Long clip: 3 minutes.", c => c.LongClipSeconds = 180);
-                break;
-            case IDC_LONG_300:
-                ApplySetting("Long clip: 5 minutes.", c => c.LongClipSeconds = 300);
-                break;
             case IDC_ENCODER_DIRECT:
                 ApplySetting("Encoder: Direct NVENC.", c => c.VideoEncoder = "nvenc_direct", needsRestart: true);
                 break;
@@ -828,16 +818,11 @@ public sealed partial class TrayIcon : IDisposable
     /// </summary>
     private void AppendSettingsMenus(nint menu)
     {
-        var shortClip = Submenu(menu, "Short Clip Duration",
-            new(IDC_SHORT_15, "15 seconds", config.ShortClipSeconds == 15),
-            new(IDC_SHORT_30, "30 seconds", config.ShortClipSeconds == 30),
-            new(IDC_SHORT_60, "60 seconds", config.ShortClipSeconds == 60));
+        var shortClip = Submenu(menu, "Short Clip Duration", [.. TraySettings.ShortClips
+            .Select((clip, i) => new Row(ShortClipIdBase + (uint)i, clip.Label, config.ShortClipSeconds == clip.Seconds))]);
 
-        var longClip = Submenu(menu, "Long Clip Duration",
-            new(IDC_LONG_60, "1 minute", config.LongClipSeconds == 60),
-            new(IDC_LONG_120, "2 minutes", config.LongClipSeconds == 120),
-            new(IDC_LONG_180, "3 minutes", config.LongClipSeconds == 180),
-            new(IDC_LONG_300, "5 minutes", config.LongClipSeconds == 300));
+        var longClip = Submenu(menu, "Long Clip Duration", [.. TraySettings.LongClips
+            .Select((clip, i) => new Row(LongClipIdBase + (uint)i, clip.Label, config.LongClipSeconds == clip.Seconds))]);
 
         var bitrate = Submenu(menu, "Video Bitrate", [.. TraySettings.BitratesMbps
             .Select((mbps, i) => new Row(BitrateIdBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps == mbps))]);

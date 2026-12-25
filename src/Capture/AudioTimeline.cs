@@ -41,8 +41,8 @@ internal sealed class AudioTimeline
     private const int DriftPackets = 1000;
     private const double DriftStepSeconds = 0.005;
 
-    // Enough for the longest clip the tray offers, 5 minutes, plus the slack of the replay history and
-    // the 45 s segment it is trimmed by. About a second of encoding, well within what the queue holds.
+    // Enough for the longest clip the tray offers, plus the slack of the replay history and the segment
+    // it is trimmed by. About a second of encoding, well within what the queue holds.
     public const double MaxSilenceSeconds = 360;
 
     private readonly int sampleRate;

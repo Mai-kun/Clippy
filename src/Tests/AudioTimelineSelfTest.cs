@@ -55,8 +55,8 @@ internal static class AudioTimelineSelfTest
     private const int PacketFrames = 480;
     private const double PacketSeconds = PacketFrames / (double)Rate;
 
-    /// <summary>A 5-minute clip, the longest in the tray menu: no jump in the timeline may fall into it.</summary>
-    private const double LongestClipSeconds = 300;
+    /// <summary>The longest clip in the tray menu: no jump in the timeline may fall into it.</summary>
+    private static readonly double LongestClipSeconds = TraySettings.LongClips.Max(clip => clip.Seconds);
 
     /// <summary>
     /// Stands in for the encoder: counts samples the way it does and reports the clip time at which each

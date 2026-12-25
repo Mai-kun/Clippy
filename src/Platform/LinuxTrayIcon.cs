@@ -84,13 +84,8 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdSaveShort = 1009;          // Save Last 30 Seconds (F8)
     private const uint IdSaveLong = 1010;           // Save Last 3 Minutes (F9)
 
-    private const uint IdShort15 = 1101;
-    private const uint IdShort30 = 1102;
-    private const uint IdShort60 = 1103;
-    private const uint IdLong60 = 1201;
-    private const uint IdLong120 = 1202;
-    private const uint IdLong180 = 1203;
-    private const uint IdLong300 = 1204;
+    private const uint IdShortClipBase = 1101;      // + index into TraySettings.ShortClips
+    private const uint IdLongClipBase = 1201;       // + index into TraySettings.LongClips
     private const uint IdBitrateBase = 1300;        // + index into TraySettings.BitratesMbps
     private const uint IdEncoderHardware = 1403;
     private const uint IdEncoderCpu = 1402;
@@ -488,14 +483,11 @@ internal sealed class LinuxTrayIcon : IDisposable
         Sep();
 
         root.Children.Add(Submenu(IdSubShortDuration, "Short Clip Duration",
-            Radio(IdShort15, "15 seconds", config.ShortClipSeconds, 15),
-            Radio(IdShort30, "30 seconds", config.ShortClipSeconds, 30),
-            Radio(IdShort60, "60 seconds", config.ShortClipSeconds, 60)));
+            [.. TraySettings.ShortClips.Select((clip, i) =>
+                Radio(IdShortClipBase + (uint)i, clip.Label, config.ShortClipSeconds, clip.Seconds))]));
         root.Children.Add(Submenu(IdSubLongDuration, "Long Clip Duration",
-            Radio(IdLong60, "1 minute", config.LongClipSeconds, 60),
-            Radio(IdLong120, "2 minutes", config.LongClipSeconds, 120),
-            Radio(IdLong180, "3 minutes", config.LongClipSeconds, 180),
-            Radio(IdLong300, "5 minutes", config.LongClipSeconds, 300)));
+            [.. TraySettings.LongClips.Select((clip, i) =>
+                Radio(IdLongClipBase + (uint)i, clip.Label, config.LongClipSeconds, clip.Seconds))]));
         root.Children.Add(Submenu(IdSubBitrate, "Video Bitrate",
             [.. TraySettings.BitratesMbps.Select((mbps, i) =>
                 RadioInt(IdBitrateBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps, mbps))]));
@@ -783,6 +775,22 @@ internal sealed class LinuxTrayIcon : IDisposable
 
         // Rows that come from a table are ranges of ids rather than cases: the base plus the row's index.
         // id - uint is long in C#, so the arithmetic comes back to int explicitly.
+        var shortClipIndex = id - (int)IdShortClipBase;
+        if (shortClipIndex >= 0 && shortClipIndex < TraySettings.ShortClips.Length)
+        {
+            var (seconds, label) = TraySettings.ShortClips[shortClipIndex];
+            Save($"Short clip duration {label}", c => c.ShortClipSeconds = seconds);
+            return;
+        }
+
+        var longClipIndex = id - (int)IdLongClipBase;
+        if (longClipIndex >= 0 && longClipIndex < TraySettings.LongClips.Length)
+        {
+            var (seconds, label) = TraySettings.LongClips[longClipIndex];
+            Save($"Long clip duration {label}", c => c.LongClipSeconds = seconds);
+            return;
+        }
+
         var bitrateIndex = id - (int)IdBitrateBase;
         if (bitrateIndex >= 0 && bitrateIndex < TraySettings.BitratesMbps.Length)
         {
@@ -868,13 +876,6 @@ internal sealed class LinuxTrayIcon : IDisposable
                     config.Save();
                 OpenPath(host.ConfigPath);
                 break;
-            case IdShort15: Save("Short clip duration 15 s", c => c.ShortClipSeconds = 15); break;
-            case IdShort30: Save("Short clip duration 30 s", c => c.ShortClipSeconds = 30); break;
-            case IdShort60: Save("Short clip duration 60 s", c => c.ShortClipSeconds = 60); break;
-            case IdLong60: Save("Long clip duration 1 m", c => c.LongClipSeconds = 60); break;
-            case IdLong120: Save("Long clip duration 2 m", c => c.LongClipSeconds = 120); break;
-            case IdLong180: Save("Long clip duration 3 m", c => c.LongClipSeconds = 180); break;
-            case IdLong300: Save("Long clip duration 5 m", c => c.LongClipSeconds = 300); break;
             case IdEncoderHardware: SaveEncoding("Video encoder NVENC", c => c.VideoEncoder = "nvenc_direct"); break;
             case IdEncoderCpu: SaveEncoding("Video encoder CPU", c => c.VideoEncoder = "libx264"); break;
             case IdCodecHevc: SaveEncoding("Video codec HEVC", c => c.VideoCodec = "hevc"); break;
