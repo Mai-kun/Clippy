@@ -73,7 +73,7 @@ Next to `Clippy.exe` you'll find `config.example.json` — a commented sample of
 | Parameter | Default | Description |
 |---|---|---|
 | `OutputFolder` | `clips` | Folder for saved clips |
-| `LogsFolder` | `logs` | Folder for debug logs (last 10 sessions kept) |
+| `LogsFolder` | `logs` | Folder for debug logs. At startup only the 10 newest session logs are kept; no other file in the folder is touched |
 | `ShortClipSeconds` | `30` | Short clip length (F8) |
 | `LongClipSeconds` | `180` | Long clip length (F9) |
 | `ShortClipHotkey` | `F8` | Short clip hotkey (F1–F12, NumPad 0–9) |

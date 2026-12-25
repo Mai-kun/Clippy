@@ -10,9 +10,6 @@ namespace Clippy;
 /// </summary>
 internal static class CrashLog
 {
-    private static readonly object Gate = new();
-    private static bool broken;
-
     public static string Path { get; } =
         System.IO.Path.Combine(LogPaths.LogsDirectory, "clippy-error.log");
 
@@ -20,27 +17,19 @@ internal static class CrashLog
     {
         try
         {
-            lock (Gate)
-            {
-                if (broken)
-                    return;
-
-                var dir = System.IO.Path.GetDirectoryName(Path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
-
-                LogPaths.AppendCapped(
-                    Path,
-                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}{Environment.NewLine}");
-            }
+            Directory.CreateDirectory(LogPaths.LogsDirectory);
+            LogPaths.AppendCapped(
+                Path,
+                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {UpdateService.CurrentVersion} {message}" +
+                Environment.NewLine + Environment.NewLine);
 
             // Also on the console, which is free and covers the case where it is not hidden.
             Console.Error.WriteLine($"[clippy] {message}");
         }
         catch
         {
-            // An unwritable log directory must not turn a recoverable failure into a fatal one.
-            broken = true;
+            // An unwritable log must not turn a recoverable failure into a fatal one. The next message
+            // tries again: a full disk does not stay full.
         }
     }
 }

@@ -1,3 +1,5 @@
+using System.IO.Enumeration;
+
 namespace Clippy;
 
 /// <summary>
@@ -9,7 +11,7 @@ namespace Clippy;
 /// </summary>
 internal static class LogPaths
 {
-    /// <summary>How many log files to keep. Enough to compare a good run against a bad one.</summary>
+    /// <summary>How many session logs to keep. Enough to compare a good run against a bad one.</summary>
     public const int KeepFiles = 10;
 
     /// <summary>
@@ -19,16 +21,34 @@ internal static class LogPaths
     public const long MaxFileBytes = 10 * 1024 * 1024;
 
     /// <summary>
+    /// The files a session leaves behind, named after the moment or the clip they belong to, so each run
+    /// adds new ones. The last kind comes from versions before 1.4.7. The long-lived logs are not here:
+    /// they have a ceiling of their own.
+    /// </summary>
+    private static readonly string[] SessionLogs =
+    [
+        "*.video-timing.csv", "*.audio-timing.csv", "*.video-ffmpeg-debug.log", "*.audio-ffmpeg-debug.log",
+        "frame-??????*-????????-?????????.png",
+        "events-????????-?????????.csv",
+    ];
+
+    private static readonly Lock AppendGate = new();
+
+    /// <summary>
     /// Appends to a long-lived log (update.log, audio.log, clippy-error.log), starting the file over
-    /// once it has reached <see cref="MaxFileBytes"/>.
+    /// once it has reached <see cref="MaxFileBytes"/>. Audio, capture and update threads log at the same
+    /// moments, and a second writer is refused the file, which would lose its line.
     /// ponytail: start-over, not roll-to-.old -- the oldest history is dropped at the ceiling. Keep
     /// one previous file if a report ever needs what came just before the reset.
     /// </summary>
     public static void AppendCapped(string path, string text)
     {
-        if (new FileInfo(path) is { Exists: true, Length: >= MaxFileBytes })
-            File.Delete(path);
-        File.AppendAllText(path, text);
+        lock (AppendGate)
+        {
+            if (new FileInfo(path) is { Exists: true, Length: >= MaxFileBytes })
+                File.Delete(path);
+            File.AppendAllText(path, text);
+        }
     }
 
     /// <summary>
@@ -85,10 +105,11 @@ internal static class LogPaths
     }
 
     /// <summary>
-    /// Deletes all but the newest <see cref="KeepFiles"/> files in the log directory.
+    /// Deletes all but the newest <see cref="KeepFiles"/> session logs in the log directory. LogsFolder
+    /// may name any folder, the one with the clips included, so every other file is left alone.
     ///
-    /// Sorted by write time rather than name: the names carry a timestamp, but a file copied in from
-    /// elsewhere does not, and a rotation that keeps the wrong ten files is worse than none.
+    /// Sorted by write time rather than name: the names start with whatever the media was called, and a
+    /// rotation that keeps the wrong ten files is worse than none.
     /// </summary>
     public static int Rotate(string logDirectory, int keep = KeepFiles)
     {
@@ -98,6 +119,7 @@ internal static class LogPaths
         try
         {
             var files = new DirectoryInfo(logDirectory).GetFiles()
+                .Where(f => SessionLogs.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, f.Name)))
                 .OrderByDescending(f => f.LastWriteTimeUtc)
                 .Skip(keep)
                 .ToList();

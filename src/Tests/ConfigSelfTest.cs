@@ -18,6 +18,8 @@ internal static class ConfigSelfTest
         failures += Check("Clip naming: the exporter's own copy agrees", () => ClipNaming(ScreenCapture.ClipPath));
 #endif
         failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
+        failures += Check("Logs: threads that log at once lose no line", LogTogether);
+        failures += Check("Logs: rotation removes our own old logs and nothing else", LogRotation);
         failures += Check("Update: a check that failed does not claim to be up to date", UpdateCheckFailure);
         failures += Check("Update: a stalled download fails, a slow one does not", DownloadStall);
         Console.WriteLine(failures == 0 ? "CONFIG SELFTEST: OK" : $"CONFIG SELFTEST: FAILED ({failures})");
@@ -342,6 +344,58 @@ internal static class ConfigSelfTest
         }
     }
 
+    private static void LogTogether() => InFolder(folder =>
+    {
+        var path = Path.Combine(folder, "together.log");
+        var threads = Enumerable.Range(0, 8).Select(t => new Thread(() =>
+        {
+            for (var i = 0; i < 100; i++)
+            {
+                try { LogPaths.AppendCapped(path, $"{t}:{i}{Environment.NewLine}"); }
+                catch (IOException) { /* what a lost line looks like; the count below notices */ }
+            }
+        })).ToList();
+        threads.ForEach(t => t.Start());
+        threads.ForEach(t => t.Join());
+        Expect(File.ReadAllLines(path).Distinct().Count(), 800, "lines written");
+    });
+
+    /// <summary>
+    /// LogsFolder can be set to a folder that is full of other things. Every foreign file here is older
+    /// than every log, so a rotation that goes by age alone takes those first.
+    /// </summary>
+    private static void LogRotation() => InFolder(folder =>
+    {
+        var clock = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+        string Add(string name)
+        {
+            File.WriteAllText(Path.Combine(folder, name), "x");
+            File.SetLastWriteTimeUtc(Path.Combine(folder, name), clock = clock.AddMinutes(1));
+            return name;
+        }
+
+        string[] foreign =
+        [
+            "clippy-error.log", "update.log", "audio.log", "clip_2026-10-10_21-14-33.mp4", "holiday.mp4",
+            "notes.txt", "events-2025.csv", "frame-0001.png", "frame-000001.png", "timing.csv", "debug.log",
+        ];
+        foreach (var name in foreign)
+            Add(name);
+
+        const string clip = "clip_2026-10-10_21-14-33";
+        string[] ours =
+        [
+            Add("events-20260101-101112131.csv"), Add("frame-000060-20260101-101112131.png"),
+            Add(clip + ".video-timing.csv"), Add(clip + ".audio-timing.csv"),
+            Add(clip + ".video-ffmpeg-debug.log"), Add(clip + ".audio-ffmpeg-debug.log"),
+            Add(clip + "-2.video-timing.csv"), Add(clip + "-2.audio-timing.csv"),
+        ];
+
+        Expect(LogPaths.Rotate(folder, keep: 2), 6, "logs removed");
+        Expect(string.Join(' ', Directory.GetFiles(folder).Select(Path.GetFileName).Order(StringComparer.Ordinal)),
+            string.Join(' ', foreign.Concat(ours[^2..]).Order(StringComparer.Ordinal)), "files left");
+    });
+
     /// <summary>A refused connection and an error answer; neither is news about the version.</summary>
     private static void UpdateCheckFailure()
     {
@@ -434,18 +488,22 @@ internal static class ConfigSelfTest
         }
     }
 
-    internal static void WithConfigFile(string? content, Action<string> action)
+    internal static void WithConfigFile(string? content, Action<string> action) => InFolder(folder =>
     {
-        var folder = Path.Combine(Path.GetTempPath(), $"clippy-config-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, "config.json");
+        if (content is not null)
+            File.WriteAllText(path, content);
+        action(path);
+        if (File.Exists(path + ".tmp"))
+            throw new InvalidOperationException("the temporary file was left behind");
+    });
+
+    private static void InFolder(Action<string> action)
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-test-").FullName;
         try
         {
-            var path = Path.Combine(folder, "config.json");
-            if (content is not null)
-                File.WriteAllText(path, content);
-            action(path);
-            if (File.Exists(path + ".tmp"))
-                throw new InvalidOperationException("the temporary file was left behind");
+            action(folder);
         }
         finally
         {
