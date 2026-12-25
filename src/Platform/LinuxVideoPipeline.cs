@@ -427,8 +427,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             var res = LinuxNativeBridge.VideoStart(
                 pipeWireFd,
                 startNode,
-                Width,
-                Height,
+                sourceWidth,
+                sourceHeight,
                 (int)Framerate,
                 bitrateBps,
                 isHevc,
