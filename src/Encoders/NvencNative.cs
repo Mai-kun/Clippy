@@ -96,7 +96,8 @@ internal static unsafe class NvencNativeSpike
 
     public static int Run()
     {
-        Console.WriteLine($"clippy_nvenc.dll, built against NVENC API {NvencNative.MaxVersion():X}");
+        var api = NvencNative.MaxVersion();
+        Console.WriteLine($"clippy_nvenc.dll, built against NVENC API {api & 0xFFFFFF}.{api >> 24}");
         Console.WriteLine($"target {Width}x{Height} @ {Fps}fps, {Bitrate / 1_000_000} Mbit/s, {Frames} frames");
         Console.WriteLine();
 
@@ -124,14 +125,23 @@ internal static unsafe class NvencNativeSpike
         ID3D11Texture2D texture = device.CreateTexture2D(desc);
         Console.WriteLine("[ok] BGRA texture created");
 
+        var h264 = Encode(device, context, texture, hevc: false);
+        var hevc = Encode(device, context, texture, hevc: true); // the default codec
+        return h264 && hevc ? 0 : 1;
+    }
+
+    private static bool Encode(ID3D11Device device, ID3D11DeviceContext context, ID3D11Texture2D texture, bool hevc)
+    {
+        var codec = hevc ? "HEVC" : "H.264";
+        Console.WriteLine();
         void* ctx = null;
-        int rc = NvencNative.Open((void*)device.NativePointer, Width, Height, Fps, Bitrate, hevc: false, &ctx);
+        int rc = NvencNative.Open((void*)device.NativePointer, Width, Height, Fps, Bitrate, hevc, &ctx);
         if (rc != 0)
         {
-            Console.WriteLine($"[FAIL] Nvenc_Open returned {rc}: {NvencNative.ErrorText}");
-            return 1;
+            Console.WriteLine($"[FAIL] {codec}: Nvenc_Open returned {rc}: {NvencNative.ErrorText}");
+            return false;
         }
-        Console.WriteLine("[ok] NVENC session open (H.264, preset P1, low-latency tuning, CBR, 1 IDR per second)");
+        Console.WriteLine($"[ok] NVENC session open ({codec}, preset P1, CBR, 1 IDR per second)");
 
         var outBuf = new byte[8 * 1024 * 1024];
         int totalBytes = 0, framesOut = 0, keyframes = 0, emptyFrames = 0;
@@ -139,9 +149,13 @@ internal static unsafe class NvencNativeSpike
 
         // Reused across frames: a per-frame allocation here would put GC pauses in the middle of the
         // timing the encoder is being measured on.
-        var parser = new AnnexBParser();
-        int nalCount = 0, sliceNalCount = 0;
-        int capturedBytes = 0;
+        var parser = new AnnexBParser(hevc);
+        int nalCount = 0, pictureNalCount = 0;
+        void Count(ReadOnlySpan<byte> nal, bool isIdr, double time)
+        {
+            nalCount++;
+            if (hevc ? HevcNal.IsVcl(HevcNal.Type(nal)) : (nal[0] & 0x1F) is >= 1 and <= 5) pictureNalCount++;
+        }
 
         for (int i = 0; i < Frames; i++)
         {
@@ -160,7 +174,7 @@ internal static unsafe class NvencNativeSpike
             {
                 Console.WriteLine($"[FAIL] frame {i}: Nvenc_EncodeTexture returned {written}: {NvencNative.ErrorText}");
                 NvencNative.Close(ctx);
-                return 1;
+                return false;
             }
             if (written == 0) { emptyFrames++; continue; }
 
@@ -177,21 +191,16 @@ internal static unsafe class NvencNativeSpike
                 {
                     Console.WriteLine("[FAIL] stream does not begin with a 4-byte Annex B start code");
                     NvencNative.Close(ctx);
-                    return 1;
+                    return false;
                 }
             }
 
-            // The real check. Bytes that merely look like H.264 are not the question; bytes the
+            // The real check. Bytes that merely look like video are not the question; bytes the
             // project's own parser turns back into NAL units are.
-            capturedBytes += written;
-            parser.Append(outBuf.AsSpan(0, written), i / (double)Fps, (nal, len, isSlice, _) =>
-            {
-                nalCount++;
-                if (isSlice) sliceNalCount++;
-            });
+            parser.Append(outBuf.AsSpan(0, written), i / (double)Fps, Count);
         }
 
-        parser.Flush((double)Frames / Fps, (_, _, _, _) => nalCount++);
+        parser.Flush((double)Frames / Fps, Count);
 
         // A picture larger than the buffer has to say so, because that text is what makes the live
         // encoder grow its buffer. It used to be overwritten with "no bitstream after 500 attempts".
@@ -213,18 +222,19 @@ internal static unsafe class NvencNativeSpike
         Console.WriteLine($"frames out      {framesOut}   (empty: {emptyFrames})");
         Console.WriteLine($"keyframes       {keyframes}   (forced at frame {ForcedIdrFrame}: {(forcedIdrHonoured ? "yes" : "NO")})");
         Console.WriteLine($"bytes encoded   {totalBytes:N0}   (mean {totalBytes / Math.Max(1, framesOut):N0} per frame)");
-        Console.WriteLine($"bitrate actual  {totalBytes * 8.0 / Frames:F0} bit/s");
-        Console.WriteLine($"NAL units       {nalCount}   (VCL: {sliceNalCount})");
+        Console.WriteLine($"bitrate actual  {totalBytes * 8.0 * Fps / Frames:N0} bit/s");
+        Console.WriteLine($"NAL units       {nalCount}   (pictures: {pictureNalCount})");
         Console.WriteLine($"small buffer    {(tooSmallReported ? "reported" : "NOT reported")}: {tooSmallError}");
 
         Console.WriteLine();
         // Exactly two: the opening IDR and the forced one, which also restarts the driver's own period.
-        bool pass = framesOut == Frames && nalCount > 0 && sliceNalCount > 0 && keyframes == 2 && forcedIdrHonoured
+        // One picture NAL per frame: the export writes every one of them as a picture of its own.
+        bool pass = framesOut == Frames && pictureNalCount == Frames && keyframes == 2 && forcedIdrHonoured
                     && tooSmallReported;
         Console.WriteLine(pass
-            ? $"[PASS] {framesOut}/{Frames} frames encoded, {nalCount} NAL units parsed by AnnexBParser"
-            : "[FAIL] see the counts above");
-        return pass ? 0 : 1;
+            ? $"[PASS] {codec}: {framesOut}/{Frames} frames encoded, {nalCount} NAL units parsed by AnnexBParser"
+            : $"[FAIL] {codec}: see the counts above");
+        return pass;
     }
 
     /// <summary>
