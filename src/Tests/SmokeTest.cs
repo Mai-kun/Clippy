@@ -28,7 +28,6 @@ internal static class SmokeTest
         failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
         failures += Check("Overlay: layout, fade and drawn pixels", () => Expect(NotificationCardSelfTest.Run(), 0, "failed card checks"));
         failures += Check("Clip stamp: duration rounds to the nearest second", ClipDurationRounding);
-        failures += Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeyRepeat);
         failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
         failures += Check("Audio: the timeline stays on the capture clock", () => Expect(AudioTimelineSelfTest.Run(), 0, "failed timeline checks"));
         failures += Check("Tray menu: a changed setting is written to the config file", TrayChangeIsSaved);
@@ -252,101 +251,6 @@ private static void FolderPickerApartment()
         // Windows 10 sends the same message on a DPI change, with the icon still in place.
         if (!tray.HasIconAfterTaskbarCreatedForTest(iconLost: false))
             throw new InvalidOperationException("the icon was lost to a TaskbarCreated that did not remove it");
-    }
-
-    /// <summary>
-    /// The events Windows sends for a held key, fed to the hook's own handler with a made-up clock. No
-    /// hook is installed and no key is sent, so this is safe to run on a desktop somebody is using.
-    /// </summary>
-    private static void HotkeyRepeat()
-    {
-        const int down = 0x0100, up = 0x0101, sysDown = 0x0104, sysUp = 0x0105;
-        const int f7 = 0x76, f8 = 0x77, f9 = 0x78;
-
-        var saved = new List<double>();
-        using var exported = new AutoResetEvent(false);
-        var config = new ClippyConfig();
-        var hotkeys = new HotkeyService(seconds =>
-        {
-            lock (saved)
-                saved.Add(seconds);
-            exported.Set();
-        }, config);
-        hotkeys.StartWorker();
-
-        long now = 1_000_000;
-        void Press(int message, int vk) => hotkeys.OnKey(message, vk, now);
-        void ExpectSaved(int count, string label)
-        {
-            while (exported.WaitOne(60)) { }
-            lock (saved)
-                Expect(saved.Count, count, label);
-        }
-
-        // Given time to export between repeats, as a real hold does: repeats that arrive during an
-        // export collapse into one and would hide the problem.
-        void Hold(int message, int vk)
-        {
-            Press(message, vk);
-            now += 1000; // the longest initial delay Windows offers
-            for (var i = 0; i < 20; i++, now += 33)
-            {
-                Press(message, vk);
-                exported.WaitOne(5);
-            }
-        }
-
-        Hold(down, f8);
-        ExpectSaved(1, "clips from one held key");
-        Press(up, f8);
-        now += 50;
-        Press(down, f8);
-        ExpectSaved(2, "clips after releasing and pressing again");
-        Press(up, f8);
-
-        // With Alt held the messages are the SYS ones.
-        now += 50;
-        Hold(sysDown, f8);
-        Press(sysUp, f8);
-        now += 50;
-        Press(down, f8);
-        ExpectSaved(4, "clips after Alt+key and the key again");
-
-        // That last key-up never arrives, as when the lock screen takes the keyboard.
-        now += 5000;
-        Press(down, f8);
-        ExpectSaved(5, "clips after a lost key-up");
-        Press(up, f8);
-
-        // Rebinding to a key that is being held must neither fire on its repeats nor leave it stuck.
-        Press(down, f7);
-        config.ShortClipHotkey = "F7";
-        hotkeys.Rebind(config);
-        now += 33;
-        Press(down, f7);
-        ExpectSaved(5, "clips from repeats of a key bound while held");
-        Press(up, f7);
-        now += 33;
-        Press(down, f7);
-        ExpectSaved(6, "clips from the new key");
-        Press(down, f8);
-        ExpectSaved(6, "clips from the old key");
-        Press(down, f9);
-        ExpectSaved(7, "clips from the other key while one is held");
-        lock (saved)
-            Expect((int)saved[^1], 180, "length of the long clip");
-        Press(up, f9);
-
-        // The same key for both lengths, spelled differently: the short clip is the documented winner.
-        config.ShortClipHotkey = "f9";
-        hotkeys.Rebind(config);
-        now += 33;
-        Press(down, f9);
-        ExpectSaved(8, "clips from a key bound to both lengths");
-        lock (saved)
-            Expect((int)saved[^1], 30, "length of the clip from a key bound to both");
-
-        Console.WriteLine("       a held key, Alt+key, a lost key-up and a rebind: one clip per press");
     }
 
     /// <summary>

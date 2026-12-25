@@ -64,6 +64,15 @@ internal static class NotificationCenter
         ForceVisual = true,
     });
 
+    /// <summary>The keys are the only way to save a clip on Windows, so this too is shown in every mode.</summary>
+    public static void HotkeysOff() => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Hotkeys Are Off",
+        Subtitle = "Windows refused them. Please restart Clippy.",
+        ForceVisual = true,
+    });
+
     /// <summary>m:ss -- 6:05, not 365 s; zero-padded seconds so widths stay stable.</summary>
     internal static string ClipStamp(int totalSeconds) => $"{totalSeconds / 60}:{totalSeconds % 60:D2}";
 

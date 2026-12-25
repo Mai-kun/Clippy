@@ -2,8 +2,8 @@ namespace Clippy;
 
 /// <summary>
 /// The code that writes, deletes or replaces the user's files -- settings, clips, logs, updates -- on
-/// both systems. Works in temporary folders and against a local server, so it needs no hardware, no
-/// desktop and no network, and can run next to a recorder.
+/// both systems, and the hotkeys that are set in the config. Works in temporary folders and against a
+/// local server, so it needs no hardware, no desktop and no network, and can run next to a recorder.
 /// </summary>
 internal static class ConfigSelfTest
 {
@@ -41,6 +41,8 @@ internal static class ConfigSelfTest
         failures += Check("Update: a file that differs from its checksum is refused", DownloadChecksum);
         failures += Check("Update: a stalled download fails, a slow one does not", DownloadStall);
 #if WINDOWS
+        failures += Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeySelfTest.HeldKeys);
+        failures += Check("Hotkey: a keypad digit is the same key without Num Lock", HotkeySelfTest.NumPadKeys);
         failures += Check("Update: the portable script replaces the program and only the program", PortableApply);
         failures += Check("Update: the portable script puts the old version back when a file is in use", PortableRollback);
 #endif

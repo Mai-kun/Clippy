@@ -10,6 +10,13 @@ namespace Clippy;
 /// least possible work -- map the key, write a field, signal an event -- and a DEDICATED worker
 /// thread performs the export. Not a pool thread: an export takes seconds, and the pool is shared
 /// with everything else in the process.
+///
+/// Two things are on purpose. The key always goes on to the program in front: taking F9 away from all
+/// of them would be worse than a clip nobody asked for. And Shift, Ctrl or Alt make no difference,
+/// because in a game one of them is often held at the very moment that is worth a clip.
+///
+/// While a program that runs as administrator is in front, Windows keeps the keyboard from every hook of
+/// a process without those rights. The README says what to do then.
 /// </summary>
 public sealed class HotkeyService : IDisposable
 {
@@ -18,6 +25,9 @@ public sealed class HotkeyService : IDisposable
     private const int WM_KEYUP = 0x0101;
     private const int WM_SYSKEYDOWN = 0x0104;
     private const int WM_SYSKEYUP = 0x0105;
+    private const int WM_TIMER = 0x0113;
+
+    private const uint HookRenewalMs = 60_000;
 
     /// <summary>
     /// How long a key may go without a repeat and still count as held. Windows waits at most a second
@@ -62,6 +72,7 @@ public sealed class HotkeyService : IDisposable
     // users download crashes.
     private HookProcDelegate? hookProc;
     private IntPtr hook = IntPtr.Zero;
+    private volatile bool disposed;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Msg
@@ -76,6 +87,9 @@ public sealed class HotkeyService : IDisposable
 
     [DllImport("user32.dll")]
     private static extern int GetMessage(out Msg msg, IntPtr hWnd, uint min, uint max);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetTimer(IntPtr hWnd, IntPtr id, uint elapseMs, IntPtr callback);
 
     [DllImport("user32.dll")]
     private static extern bool TranslateMessage(ref Msg msg);
@@ -156,22 +170,45 @@ public sealed class HotkeyService : IDisposable
         hookReady.Reset();
         // Stored in the field so it stays alive for as long as the OS holds the pointer.
         hookProc = HookProc;
-        hook = SetWindowsHookEx(WH_KEYBOARD_LL, hookProc, GetModuleHandle(null), 0);
+        var error = InstallHook(hookProc);
         hookReady.Set();
 
-        if (hook == IntPtr.Zero)
+        if (error != 0)
         {
-            Console.WriteLine(
-                $"SetWindowsHookEx failed for WH_KEYBOARD_LL (error {Marshal.GetLastWin32Error()}).");
-            return;
+            UpdateService.LogDiagnostic($"Hotkeys: Windows refused the keyboard hook (error {error}). Trying again every minute.");
+            NotificationCenter.HotkeysOff();
         }
 
+        // Windows drops a hook that answered too slowly, on a machine out of breath for a moment, and
+        // tells nobody: the keys would be dead until the next start. There is no way to ask, so the hook
+        // is simply set again.
+        SetTimer(IntPtr.Zero, 0, HookRenewalMs, IntPtr.Zero);
+
         // Standard message pump. Without it the hook callback is never invoked.
-        while (GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0)
+        while (GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0 && !disposed)
         {
+            if (msg.message == WM_TIMER)
+                InstallHook(hookProc);
+
             TranslateMessage(ref msg);
             DispatchMessage(ref msg);
         }
+    }
+
+    /// <summary>
+    /// Sets the hook, in place of the one there may be. The new one comes first, so that no key falls in
+    /// between; a key that both of them see is a repeat to <see cref="OnKey"/>. Returns the Windows error, or 0.
+    /// </summary>
+    private int InstallHook(HookProcDelegate procedure)
+    {
+        var installed = SetWindowsHookEx(WH_KEYBOARD_LL, procedure, GetModuleHandle(null), 0);
+        if (installed == IntPtr.Zero)
+            return Marshal.GetLastWin32Error();
+
+        if (hook != IntPtr.Zero)
+            UnhookWindowsHookEx(hook);
+        hook = installed;
+        return 0;
     }
 
     private void WorkerLoop()
@@ -237,12 +274,37 @@ public sealed class HotkeyService : IDisposable
         }
     }
 
+    /// <summary>
+    /// The virtual key of a key event, with the digits of the keypad always as NumPad0 to NumPad9. With
+    /// Num Lock off, or Shift held, Windows calls them Insert, End, Left and so on. Their scan codes do not
+    /// change, and the real Insert and arrow keys have the same ones but with the extended flag.
+    /// </summary>
+    internal static int KeyOf(int vk, int scanCode, int flags)
+    {
+        const int extended = 1;
+        if ((flags & extended) != 0)
+            return vk;
+
+        return scanCode switch
+        {
+            >= 0x47 and <= 0x49 => 0x67 + (scanCode - 0x47), // 7 8 9
+            >= 0x4B and <= 0x4D => 0x64 + (scanCode - 0x4B), // 4 5 6
+            >= 0x4F and <= 0x51 => 0x61 + (scanCode - 0x4F), // 1 2 3
+            0x52 => 0x60,                                    // 0
+            _ => vk,
+        };
+    }
+
     private IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam)
     {
         try
         {
+            // KBDLLHOOKSTRUCT starts with the virtual key, the scan code and the flags.
             if (code >= 0)
-                OnKey(wParam.ToInt32(), Marshal.ReadInt32(lParam), Environment.TickCount64);
+            {
+                var vk = KeyOf(Marshal.ReadInt32(lParam), Marshal.ReadInt32(lParam, 4), Marshal.ReadInt32(lParam, 8));
+                OnKey(wParam.ToInt32(), vk, Environment.TickCount64);
+            }
         }
         catch (Exception ex)
         {
@@ -256,6 +318,7 @@ public sealed class HotkeyService : IDisposable
 
     public void Dispose()
     {
+        disposed = true;
         if (hook != IntPtr.Zero)
         {
             UnhookWindowsHookEx(hook);
