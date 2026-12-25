@@ -11,6 +11,7 @@
 #if NVENCAPI_MAJOR_VERSION != 12 || NVENCAPI_MINOR_VERSION != 2
 #error "nvEncodeAPI.h must declare NVENC API 12.2, see the comment at NVENCAPI_MAJOR_VERSION"
 #endif
+#define MIN_DRIVER "550.54.14" // the first one that speaks 12.2
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -164,7 +165,12 @@ int nvenc_cuda_is_supported(int is_hevc) {
         sp.apiVersion = NVENCAPI_VERSION;
 
         void* enc = NULL;
-        if (api.nvEncOpenEncodeSessionEx(&sp, &enc) == NV_ENC_SUCCESS) {
+        NVENCSTATUS opened = api.nvEncOpenEncodeSessionEx(&sp, &enc);
+        if (opened == NV_ENC_ERR_INVALID_VERSION) {
+            fprintf(stderr, "[libclippy_linux] the NVIDIA driver is too old for native encoding, "
+                            "version " MIN_DRIVER " or newer is needed\n");
+        }
+        if (opened == NV_ENC_SUCCESS) {
             uint32_t count = 0;
             const GUID* guid = is_hevc ? &NV_ENC_CODEC_HEVC_GUID : &NV_ENC_CODEC_H264_GUID;
             if (api.nvEncGetEncodePresetCount(enc, *guid, &count) == NV_ENC_SUCCESS && count > 0) {

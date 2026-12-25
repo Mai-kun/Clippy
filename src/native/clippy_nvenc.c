@@ -24,10 +24,11 @@
 
 // A newer API version makes the driver refuse to open a session on every GPU whose last driver is
 // older than that version: anything above 13.0 locks out the GTX 900 and 10xx cards. A new header
-// has to keep 12.2, or raise the driver version in the system requirements on purpose.
+// has to keep 12.2, or raise MIN_DRIVER here and in nvenc_cuda.c on purpose.
 #if NVENCAPI_MAJOR_VERSION != 12 || NVENCAPI_MINOR_VERSION != 2
 #error "nvEncodeAPI.h must declare NVENC API 12.2, see the comment at NVENCAPI_MAJOR_VERSION"
 #endif
+#define MIN_DRIVER "551.76" // the first one that speaks 12.2
 
 typedef struct NvencContext
 {
@@ -159,7 +160,16 @@ int Nvenc_Open(void* pD3DDevice, int width, int height, int fps, int bitrateBps,
     sp.device = pD3DDevice;
     sp.apiVersion = NVENCAPI_VERSION;
     st = c->api.nvEncOpenEncodeSessionEx(&sp, &c->encoder);
-    if (st != NV_ENC_SUCCESS) { SetApiError(c, "nvEncOpenEncodeSessionEx", st); Nvenc_Close(c); return -5; }
+    if (st != NV_ENC_SUCCESS)
+    {
+        SetApiError(c, "nvEncOpenEncodeSessionEx", st);
+        // What a driver answers to a client that is newer than itself. "15 (no detail from driver)" tells
+        // the user nothing, and this is the one failure here that the user can fix.
+        if (st == NV_ENC_ERR_INVALID_VERSION)
+            SetError("the NVIDIA driver is too old, Clippy needs version " MIN_DRIVER " or newer");
+        Nvenc_Close(c);
+        return -5;
+    }
 
     // Preset selection is read back from the driver rather than hardcoded. Two reasons, both found
     // the hard way: the preset names in this header are the current P1..P7 set, while an older SDK
