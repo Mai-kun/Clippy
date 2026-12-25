@@ -112,17 +112,12 @@ internal static class Mp4WriterSelfTest
             return $"tracks no longer share a moment: video {firstVideoAbsolute:R} vs audio {firstAudioAbsolute:R}";
         }
 
-        if (aligned.AudioLeadIn != 0.0)
-        {
-            return $"no lead-in is due when audio is earlier, got {aligned.AudioLeadIn:R}";
-        }
-
         return null;
     }
 
     /// <summary>
-    /// The mirror case: audio starts LATER, so the gap is real and is reported as a lead-in for
-    /// ExportClip to fill with silent frames. Video is still kept whole.
+    /// The mirror case: audio starts LATER, so the gap is real, and ClipBuilder fills it with silent
+    /// frames up to the first audio time. Video is still kept whole.
     /// </summary>
     private static string? SharedZeroAudioLate()
     {
@@ -152,10 +147,10 @@ internal static class Mp4WriterSelfTest
             return "a negative audio time survived alignment";
         }
 
-        // The gap is real, so it is reported as a lead-in for ExportClip to fill with silence.
-        if (Math.Abs(aligned.AudioLeadIn - 0.4) > 1e-9)
+        // The gap is real, so it is there in front of the first sound.
+        if (Math.Abs(aligned.AudioTimes[0] - 0.4) > 1e-9)
         {
-            return $"expected a 0.4 s lead-in to be reported, got {aligned.AudioLeadIn:R}";
+            return $"expected 0.4 s in front of the first sound, got {aligned.AudioTimes[0]:R}";
         }
 
         return null;

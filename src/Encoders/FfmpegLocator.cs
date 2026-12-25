@@ -9,15 +9,20 @@ namespace Clippy;
 /// </summary>
 internal static class FfmpegLocator
 {
-    private static readonly string FileName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+    private static string FileName(string program) => OperatingSystem.IsWindows() ? $"{program}.exe" : program;
 
     /// <summary>
     /// What to hand to ProcessStartInfo: the full path of the copy next to the binary when there is one,
-    /// else the bare "ffmpeg" for the system PATH. Looked up every time: somebody who is told that ffmpeg
+    /// else the bare name for the system PATH. Looked up every time: somebody who is told that ffmpeg
     /// is missing puts it there while the program runs.
     /// </summary>
-    public static string Executable =>
-        Path.Combine(AppContext.BaseDirectory, FileName) is var bundled && File.Exists(bundled) ? bundled : "ffmpeg";
+    private static string Find(string program) =>
+        Path.Combine(AppContext.BaseDirectory, FileName(program)) is var bundled && File.Exists(bundled) ? bundled : program;
+
+    public static string Executable => Find("ffmpeg");
+
+    /// <summary>Only the self-tests read a clip back with it.</summary>
+    public static string ProbeExecutable => Find("ffprobe");
 
     /// <summary>Whether there is an ffmpeg to start. Only looks for the file, so a menu can ask.</summary>
     public static bool Present => IsIn(AppContext.BaseDirectory, Environment.GetEnvironmentVariable("PATH"));
@@ -25,25 +30,7 @@ internal static class FfmpegLocator
     internal static bool IsIn(string programFolder, string? path) =>
         (path ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Prepend(programFolder)
-            .Any(folder => File.Exists(Path.Combine(folder.Trim('"'), FileName)));
-
-    /// <summary>
-    /// The full path of a bundled ffprobe.exe, or null when there is none next to the binary.
-    /// </summary>
-    public static string? BundledProbePath => Path.Combine(AppContext.BaseDirectory, "ffprobe.exe");
-
-    /// <summary>
-    /// The ffprobe to shell out to: the bundled copy when present, else the bare name for PATH.
-    /// Same precedence rule as ffmpeg, so a portable folder carries both or neither.
-    /// </summary>
-    public static string ProbeExecutable
-    {
-        get
-        {
-            var bundled = BundledProbePath;
-            return File.Exists(bundled) ? bundled : "ffprobe";
-        }
-    }
+            .Any(folder => File.Exists(Path.Combine(folder.Trim('"'), FileName("ffmpeg"))));
 
     /// <summary>
     /// Whether ffprobe can actually be launched, checked once.

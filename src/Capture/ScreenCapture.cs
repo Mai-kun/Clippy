@@ -586,8 +586,7 @@ internal sealed partial class ScreenCapture : IDisposable
             //
             // The spool's limit is a DISK SPAN, not the total history: its cutoff runs on evicted
             // packet time, which already sits RamHeadSeconds behind the wall clock (the RAM head
-            // holds everything newer). 145 s of disk + 45 s of RAM = the same 190 s total replay
-            // depth the old all-RAM ring had, give or take one 45 s segment of granularity.
+            // holds everything newer).
             videoSpool = new DiskSpooler("video", () => History() - RamHeadSeconds);
             audioSpool = new DiskSpooler("audio", () => History() - RamHeadSeconds);
             videoRing = new RingBuffer(RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };

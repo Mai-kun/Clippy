@@ -15,10 +15,7 @@ internal delegate void NalSpanHandler(ReadOnlySpan<byte> nal, bool isKeyframe, d
 /// </summary>
 internal sealed class AnnexBParser
 {
-    /// <summary>
-    /// True when the stream is HEVC and the two-byte NAL header applies. Left false for H.264,
-    /// which is every path except the NVENC bridge in HEVC mode.
-    /// </summary>
+    /// <summary>True when the stream is HEVC and the two-byte NAL header applies.</summary>
     private readonly bool hevc;
 
     public AnnexBParser(bool hevc = false) => this.hevc = hevc;

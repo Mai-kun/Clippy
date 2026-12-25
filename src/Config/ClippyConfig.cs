@@ -86,11 +86,10 @@ public sealed class ClippyConfig
     /// <summary>
     /// Which video codec the encoder produces: "hevc" (H.265, the default) or "h264".
     ///
-    /// Only the direct NVENC bridge honours it -- it is the path that talks to the encoder without
-    /// an ffmpeg process in between, so it is also the one that can ask for NV_ENC_CODEC_HEVC_GUID.
-    /// The ffmpeg-backed encoders keep producing H.264 whatever this says, and the muxer follows the
-    /// bytes rather than this setting: a file is written as hvc1 only when the encoder actually
-    /// handed over a VPS. So a fallback to ffmpeg yields a correct H.264 clip, never a broken HEVC one.
+    /// On Windows only the direct NVENC bridge honours it: the ffmpeg-backed encoders keep producing
+    /// H.264 whatever this says. On Linux every encoder does. The muxer follows the bytes rather than
+    /// this setting: a file is written as hvc1 only when the encoder actually handed over a VPS. So a
+    /// fallback to the other codec yields a correct clip, never a broken one.
     ///
     /// HEVC buys roughly twice the detail per bit, so the same picture survives a bitrate about
     /// half the size: at 3 Mbit/s it matches what H.264 needed 6 Mbit/s for.
@@ -100,7 +99,7 @@ public sealed class ClippyConfig
     /// <summary>The only codec values this class accepts; anything else falls back to the default.</summary>
     public static readonly string[] SupportedVideoCodecs = ["hevc", "h264"];
 
-    /// <summary>True when the config asks for HEVC, which is the only codec the NVENC bridge can switch.</summary>
+    /// <summary>True when the config asks for HEVC.</summary>
     [JsonIgnore]
     public bool UseHevc => string.Equals(VideoCodec, "hevc", StringComparison.OrdinalIgnoreCase);
 

@@ -779,8 +779,7 @@ public sealed partial class TrayIcon : IDisposable
                 ApplySetting("Codec: H.264.", c => c.VideoCodec = "h264", needsRestart: true);
                 break;
             case IDC_NOTIFY_OVERLAY:
-                // Live: the next clip uses the new style immediately. Which notifier is actually
-                // wired is decided in ScreenCapture.RunVideo from capture.Config, so it just works.
+                // Live: the presenter asks the config for every card it is given.
                 ApplySetting("Notification: Game Overlay.", c => c.NotificationType = "overlay");
                 break;
             case IDC_NOTIFY_TOAST:
@@ -809,7 +808,7 @@ public sealed partial class TrayIcon : IDisposable
     }
 
     /// <summary>
-    /// The five settings submenus, each with a check mark on the value the config currently holds.
+    /// The settings submenus, each with a check mark on the value the config currently holds.
     ///
     /// Built fresh on every right-click, which is what makes them live: change the config and the
     /// next menu shows the new state with no cache to invalidate. MF_POPUP takes a real HMENU as its
@@ -818,13 +817,13 @@ public sealed partial class TrayIcon : IDisposable
     /// </summary>
     private void AppendSettingsMenus(nint menu)
     {
-        var shortClip = Submenu(menu, "Short Clip Duration", [.. TraySettings.ShortClips
+        Submenu(menu, "Short Clip Duration", [.. TraySettings.ShortClips
             .Select((clip, i) => new Row(ShortClipIdBase + (uint)i, clip.Label, config.ShortClipSeconds == clip.Seconds))]);
 
-        var longClip = Submenu(menu, "Long Clip Duration", [.. TraySettings.LongClips
+        Submenu(menu, "Long Clip Duration", [.. TraySettings.LongClips
             .Select((clip, i) => new Row(LongClipIdBase + (uint)i, clip.Label, config.LongClipSeconds == clip.Seconds))]);
 
-        var bitrate = Submenu(menu, "Video Bitrate", [.. TraySettings.BitratesMbps
+        Submenu(menu, "Video Bitrate", [.. TraySettings.BitratesMbps
             .Select((mbps, i) => new Row(BitrateIdBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps == mbps))]);
 
         // The program does not come with ffmpeg. Without it these two rows could only stop the recording,
@@ -832,7 +831,7 @@ public sealed partial class TrayIcon : IDisposable
         var ffmpeg = FfmpegLocator.Present;
         var needs = ffmpeg ? "" : " - needs ffmpeg.exe";
         var direct = config.VideoEncoder == "nvenc_direct" || !ffmpeg;
-        var encoder = Submenu(menu, "Video Encoder",
+        Submenu(menu, "Video Encoder",
             new(IDC_ENCODER_DIRECT, "Direct NVENC (0-copy VRAM, no ffmpeg)", direct),
             new(IDC_ENCODER_NVENC, $"NVIDIA NVENC via ffmpeg (h264_nvenc){needs}", !direct && config.VideoEncoder == "h264_nvenc", ffmpeg),
             new(IDC_ENCODER_X264, $"CPU x264 (libx264){needs}", !direct && config.VideoEncoder == "libx264", ffmpeg));
@@ -841,7 +840,7 @@ public sealed partial class TrayIcon : IDisposable
         // bridge can be told which one to open. HEVC carries about twice the detail per bit, so the
         // same picture survives roughly half the bitrate -- which is what halves the RAM head and the
         // clip size. Through ffmpeg the clips are H.264 whatever the config says.
-        var codec = Submenu(menu, "Video Codec",
+        Submenu(menu, "Video Codec",
             new(IDC_CODEC_HEVC, direct ? "HEVC / H.265  (sharper at the same bitrate)" : "HEVC / H.265 (Direct NVENC only)",
                 direct && config.UseHevc, direct),
             new(IDC_CODEC_H264, "H.264  (wider compatibility)", !direct || !config.UseHevc));
@@ -860,19 +859,13 @@ public sealed partial class TrayIcon : IDisposable
         // the title and carries the check mark, so the answer to "what is F9 doing right now?" is on
         // screen without opening anything -- which the old preset list could not do, since it showed
         // which PAIR was picked rather than what either key was actually bound to.
-        var shortKey = AppendHotkeySubmenu(menu, "Short Clip Hotkey", isShort: true);
-        var longKey = AppendHotkeySubmenu(menu, "Long Clip Hotkey", isShort: false);
+        AppendHotkeySubmenu(menu, "Short Clip Hotkey", isShort: true);
+        AppendHotkeySubmenu(menu, "Long Clip Hotkey", isShort: false);
 
-        var quota = Submenu(menu, "Clips Storage Limit", [.. ClippyConfig.SupportedClipLimitsGB
+        Submenu(menu, "Clips Storage Limit", [.. ClippyConfig.SupportedClipLimitsGB
             .Select((gb, i) => new Row(LimitIdBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB == gb))]);
 
-        var audioDevicesMenu = AppendAudioSubmenu(menu);
-
-        // Keep the handles alive until after the parent menu is shown; the OS reads them during
-        // TrackPopupMenuEx, not during AppendMenu.
-        _ = shortClip; _ = longClip; _ = bitrate; _ = encoder; _ = codec;
-        _ = notifications; _ = shortKey; _ = longKey; _ = quota;
-        _ = audioDevicesMenu;
+        AppendAudioSubmenu(menu);
     }
 
     /// <summary>
@@ -883,7 +876,7 @@ public sealed partial class TrayIcon : IDisposable
     /// items and cannot express the separator, and because the id of every row is derived from its
     /// index -- see <see cref="HotkeyShortBase"/>.
     /// </summary>
-    private nint AppendHotkeySubmenu(nint parent, string title, bool isShort)
+    private void AppendHotkeySubmenu(nint parent, string title, bool isShort)
     {
         var current = isShort ? config.ShortClipHotkey : config.LongClipHotkey;
         var idBase = isShort ? HotkeyShortBase : HotkeyLongBase;
@@ -900,7 +893,6 @@ public sealed partial class TrayIcon : IDisposable
         }
 
         AppendMenu(parent, MF_POPUP, (nuint)sub, $"{title} (now {current})");
-        return sub;
     }
 
     /// <summary>
@@ -908,7 +900,7 @@ public sealed partial class TrayIcon : IDisposable
     /// The list is rebuilt on every open so a USB headset plugged in since the last time shows up
     /// without a restart, and the same list is kept for the menu-return ids, which index into it.
     /// </summary>
-    private nint AppendAudioSubmenu(nint parent)
+    private void AppendAudioSubmenu(nint parent)
     {
         var current = config.AudioDevice;
         var isDefault = string.IsNullOrWhiteSpace(current)
@@ -944,7 +936,6 @@ public sealed partial class TrayIcon : IDisposable
         }
 
         AppendMenu(parent, MF_POPUP, (nuint)sub, "Audio Device");
-        return sub;
     }
 
     /// <summary>

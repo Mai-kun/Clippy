@@ -27,7 +27,10 @@ namespace Clippy;
 /// </summary>
 internal sealed class DiskSpooler : IDisposable
 {
-    /// <summary>Nominal length of one on-disk segment, matching the RAM head's window.</summary>
+    /// <summary>
+    /// Nominal length of one on-disk segment. They are dropped whole, so up to this much more than the
+    /// history is kept.
+    /// </summary>
     public const double SegmentSeconds = 45.0;
 
     /// <summary>How much of the capture passes before a disk that failed is tried again.</summary>

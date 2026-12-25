@@ -123,12 +123,10 @@ internal sealed class RingBuffer
     /// <summary>
     /// Packets whose capture time falls in [from, to], COPIED into fresh buffers.
     ///
-    /// Copies, not references, and that is deliberate. Trim() returns evicted buffers to the
-    /// ArrayPool, so a slice holding the ring's own packets can be invalidated by a concurrent Push
-    /// the moment the lock is released. Today ExportClip reads its slice synchronously, so this is
-    /// safe by accident -- but phase 6 calls ExportClip from a hotkey on another thread, where the
-    /// window is real. Copying a few hundred kilobytes once every few minutes is nothing; a
-    /// use-after-return from the pool corrupts a clip in a way nobody can reproduce.
+    /// Copies, not references, and that is deliberate. The encoders go on pushing while an export
+    /// writes its slice, and what Trim() evicts goes back to the pool sooner or later. A slice holding
+    /// the ring's own packets would be overwritten from the moment the lock is released, which corrupts
+    /// a clip in a way nobody can reproduce.
     /// </summary>
     public List<StoredPacket> Slice(double from, double to)
     {

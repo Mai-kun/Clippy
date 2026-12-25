@@ -39,7 +39,7 @@ internal interface IVideoEncoder : IDisposable
 /// <remarks>
 /// The unit is ADTS, not raw AAC, and that is a load-bearing detail rather than an accident:
 /// <see cref="AdtsFrameParser"/> reads ADTS headers to find frame boundaries and measure duration,
-/// and <c>TrackAligner</c> derives audio time from the frame count. An encoder that emits raw AAC
+/// and <see cref="AudioTimeline"/> derives audio time from the frame count. An encoder that emits raw AAC
 /// access units has to add the ADTS headers itself before handing anything here.
 /// </remarks>
 internal interface IAudioEncoder : IDisposable

@@ -72,7 +72,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     private const int NotAccepting = unchecked((int)0xC00D36B5);            // MF_E_NOTACCEPTING
     private const int TransformNeedMoreInput = unchecked((int)0xC00D6D72);  // MF_E_TRANSFORM_NEED_MORE_INPUT
 
-    // ~50 s of audio at 100 ms packets. Overflow is counted, never silent: a dropped buffer is a hole
+    // ~5 s of audio at 10 ms packets. Overflow is counted, never silent: a dropped buffer is a hole
     // in the recording and pretending otherwise hides it in the sample accounting.
     private const int QueueLimit = 512;
     private const int MaxPooledBytes = 256 * 1024;
