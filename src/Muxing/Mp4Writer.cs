@@ -99,10 +99,12 @@ internal sealed class Mp4Writer
     /// <summary>
     /// Adds the NAL units of one picture as one video sample. The bytes are not copied, because the
     /// video of a clip can be gigabytes: they have to stay as they are until the file is built.
+    /// In an hvc1 track the parameter sets are in hvcC and nowhere else, so the copies an encoder puts in
+    /// front of its keyframes are left out.
     /// </summary>
     public void AddVideoSample(IEnumerable<ReadOnlyMemory<byte>> nalUnits, double captureSeconds, bool isKeyframe)
     {
-        samples.Add([.. nalUnits]);
+        samples.Add([.. nalUnits.Where(nal => !hevc || HevcNal.Type(nal.Span) is < HevcNal.Vps or > HevcNal.Pps)]);
         timesMicroseconds.Add(Microseconds(captureSeconds));
         if (isKeyframe)
             keyframeNumbers.Add((uint)samples.Count);
@@ -326,8 +328,8 @@ internal sealed class Mp4Writer
             W16(tkhd, 0);              // reserved
             foreach (var m in Matrix)
                 W32(tkhd, m);
-            W32(tkhd, (uint)(Width << 16));
-            W32(tkhd, (uint)(Height << 16));
+            W32(tkhd, isVideo ? (uint)(Width << 16) : 0);
+            W32(tkhd, isVideo ? (uint)(Height << 16) : 0);
         });
 
         var mdhd = FullBox("mdhd", 0, 0, mdhd =>
@@ -547,18 +549,18 @@ internal sealed class Mp4Writer
         avcC.WriteByte((byte)(pps.Length >> 8));
         avcC.WriteByte((byte)(pps.Length & 0xFF));
         avcC.Write(pps);
+        if (sps[1] == 100)
+            avcC.Write([0xFD, 0xF8, 0xF8, 0]);              // High profile: 4:2:0, 8 bits twice, no SPS extension
     }
 
     /// <summary>
     /// HEVCDecoderConfigurationRecord, ISO/IEC 14496-15 §8.3.3.1: 23 fixed bytes, then one array per
     /// parameter set, each tagged with its own nal_unit_type.
     ///
-    /// The profile and level are copied out of the SPS rather than invented. They sit at fixed
-    /// offsets inside the SPS's profile_tier_level -- counting the 2-byte NAL header, byte 3 carries
-    /// space/tier/idc, bytes 4-7 the compatibility flags, bytes 9-14 the constraint flags, byte 15
-    /// the level -- and a container advertising a level the stream does not carry is the first thing
-    /// a strict player checks. The short-SPS fallback exists only so malformed input cannot throw
-    /// halfway through an export.
+    /// Profile and level are twelve bytes of the SPS as they are: behind the two bytes of NAL header and
+    /// one with the ids come profile_space/tier/profile_idc, four bytes of compatibility flags, six of
+    /// constraint flags and the level. Most of them are zeros, so an SPS always has emulation prevention
+    /// in there, and the offsets only hold once that is taken out.
     /// </summary>
     private void WriteHvcC(Stream hvcC)
     {
@@ -566,29 +568,9 @@ internal sealed class Mp4Writer
         var sps = parameterSets[1];
         var pps = parameterSets[2];
 
-        // The first byte of profile_tier_level sits at a fixed offset: after the two-byte NAL header come
-        // sps_video_parameter_set_id, sps_max_sub_layers_minus1 and sps_temporal_id_nesting_flag --
-        // one byte in total -- and then the profile_space/tier/profile_idc byte itself. That one is
-        // worth carrying across, because it is what a player shows as "Main".
-        //
-        // The four compatibility flags, six constraint flags and general_level_idc after it are
-        // deliberately left UNSPECIFIED (zero) rather than copied at guessed offsets. A first version
-        // copied bytes 4-15 wholesale and produced a container advertising level 0x03 for a stream
-        // encoded at level 0x3C -- a small lie that no test caught until ffprobe was made the oracle.
-        // Every demuxer re-parses the SPS out of the arrays below, which are shipped byte for byte,
-        // so an honest "not stated here" costs nothing and cannot be wrong.
-        hvcC.WriteByte(1);                                                  // configurationVersion
-        hvcC.WriteByte(sps.Length >= 4 ? sps[3] : (byte)0);                 // profile_space/tier/idc
-        W32(hvcC, 0);                                                       // compatibility flags
-        hvcC.Write(new byte[6]);                                            // constraint flags
-        hvcC.WriteByte(0);                                                  // general_level_idc
-
-        // The 23 fixed bytes, counted from the spec rather than from habit: version 1, profile byte 1,
-// compatibility 4, constraint 6, level 1, min_spatial_segmentation_idc 2 (4 bits reserved +
-        // 12 bits value -- writing this one as a single byte shifts everything after it by one and
-        // lands numOfArrays on the first array's header), parallelismType 1, chromaFormat 1,
-        // bitDepthLuma 1, bitDepthChroma 1, avgFrameRate 2, the packed flags 1, numOfArrays 1.
-        hvcC.WriteByte(0xF0);       // reserved '1111' + min_spatial_segmentation_idc (high 8 bits)
+        hvcC.WriteByte(1);          // configurationVersion
+        hvcC.Write(WithoutEmulationPrevention(sps), 3, 12);
+        hvcC.WriteByte(0xF0);       // reserved '1111' + min_spatial_segmentation_idc (high 4 bits)
         hvcC.WriteByte(0x00);       // min_spatial_segmentation_idc (low 8 bits)
         hvcC.WriteByte(0xFC);       // 6 bits reserved + parallelismType
         hvcC.WriteByte(0xFD);       // 6 bits reserved + chromaFormat 1 (4:2:0)
@@ -601,7 +583,7 @@ internal sealed class Mp4Writer
 
         foreach (var (type, nal) in new[] { (HevcNal.Vps, vps), (HevcNal.Sps, sps), (HevcNal.Pps, pps) })
         {
-            hvcC.WriteByte((byte)type);   // array_completeness = 0, reserved = 0, NAL_unit_type
+            hvcC.WriteByte((byte)(0x80 | type)); // array_completeness = 1, reserved = 0, NAL_unit_type
             // numNalus is 16 bits, NOT one byte. Writing it as a single 0x01 makes a reader take the
             // first length byte as its high half, read 0x0100 = 256 NAL units, run off the record and
             // give up with "Invalid NAL unit size in extradata" -- which is precisely what ffprobe
@@ -611,6 +593,29 @@ internal sealed class Mp4Writer
             W16(hvcC, (ushort)nal.Length);
             hvcC.Write(nal);               // start code stripped, emulation prevention kept
         }
+    }
+
+    /// <summary>
+    /// A NAL unit without the 03 that follows every two zeros in it, there so that its content cannot
+    /// look like a start code.
+    /// </summary>
+    private static byte[] WithoutEmulationPrevention(byte[] nal)
+    {
+        var plain = new List<byte>(nal.Length);
+        var zeros = 0;
+        foreach (var value in nal)
+        {
+            if (zeros == 2 && value == 3)
+            {
+                zeros = 0;
+                continue;
+            }
+
+            plain.Add(value);
+            zeros = value == 0 ? zeros + 1 : 0;
+        }
+
+        return [.. plain];
     }
 
     /// <summary>

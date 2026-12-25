@@ -32,6 +32,7 @@ internal static class Mp4WriterSelfTest
     failures += Check("mp4: both tracks share one zero when audio starts late", SharedZeroAudioLate, always: true);
     failures += Check("mp4: mutation check (no shared zero must fail)", SharedZeroMutationIsCaught, always: true);
     failures += Check("mp4: HEVC writes hvc1 with a complete hvcC record", HevcSampleEntryAndConfig, always: true);
+    failures += Check("mp4: avcC of a High profile stream is complete", AvcConfigIsComplete, always: true);
     failures += Check("mp4: ffprobe reads the HEVC track back as hevc", HevcProbeReadsHevc);
     failures += Check("mp4: stss lists exactly the keyframes", KeyframeTableIsExact, always: true);
     failures += Check("mp4: esds declares AAC-LC with the fixture's layout", AudioConfigIsLc, always: true);
@@ -507,8 +508,10 @@ internal static class Mp4WriterSelfTest
         // record must carry, and a container without it is one many players reject outright.
         writer.SetParameterSets(sps, pps, vps);
         writer.SetDimensions(320, 240);
+        // The first sample the way an encoder sends it, with the parameter sets in front.
         for (var i = 0; i < pictures.Count; i++)
-            writer.AddVideoSample([pictures[i]], i / 30.0, HevcNal.IsKeyframe(HevcNal.Type(pictures[i])));
+            writer.AddVideoSample(i == 0 ? [vps, sps, pps, pictures[i]] : [pictures[i]], i / 30.0,
+                HevcNal.IsKeyframe(HevcNal.Type(pictures[i])));
 
         return writer.Build();
     }
@@ -559,6 +562,12 @@ internal static class Mp4WriterSelfTest
         if (box < 0)
             return "the hvcC configuration record is missing";
 
+        // What ffmpeg writes for the same stream: version, Main profile, its flags, level 2.0, then the
+        // fields that are the same for every 8-bit 4:2:0 stream.
+        var start = Convert.ToHexString(data, box + 8, 22);
+        if (start != "0101600000009000000000003CF000FCFDF8F800000F")
+            return $"hvcC starts with {start}";
+
         var arrays = data[box + 8 + 22];
         if (arrays != 3)
             return $"hvcC declares {arrays} arrays, expected 3 (VPS, SPS, PPS)";
@@ -568,6 +577,8 @@ internal static class Mp4WriterSelfTest
         for (var i = 0; i < arrays; i++)
         {
             var type = data[offset] & 0x3F;
+            if (data[offset] != (0x80 | type))
+                return $"the array of NAL type {type} does not say that it is complete";
             var nals = (data[offset + 1] << 8) | data[offset + 2];
             offset += 3;
             for (var k = 0; k < nals; k++)
@@ -610,7 +621,20 @@ internal static class Mp4WriterSelfTest
                        $"({stored[type].Length} vs {real[type].Length} bytes)";
         }
 
+        var mdat = data.AsSpan(0, IndexOfBox(data, "moov"));
+        if (mdat.IndexOf(real[HevcNal.Sps]) >= 0)
+            return "a parameter set is in the samples as well, although hvcC says that it has them all";
+
         return null;
+    }
+
+    private static string? AvcConfigIsComplete()
+    {
+        var data = BuildTwoTrackFile();
+        var box = IndexOfBox(data, "avcC");
+        var end = Convert.ToHexString(data, box + (int)ReadU32(data, box) - 8, 8);
+        // The PPS of the fixture, then the four bytes only the High profiles have.
+        return data[box + 9] == 100 && end == "68EB8F2CFDF8F800" ? null : $"avcC of profile {data[box + 9]} ends with {end}";
     }
 
     private static bool IsIdrUnit(List<ReadOnlyMemory<byte>> nals) => nals.Any(n => (n.Span[0] & 0x1F) == 5);
