@@ -471,7 +471,7 @@ internal static class TraySelfTest
         }
 
         var config = Path.Combine(folder, "config.json");
-        File.WriteAllText(config, "{}");
+        File.WriteAllText(config, "{ \"OutputFolder\": \"\", \"MaxClipsFolderSizeGB\": 10 }");
         var host = new Host(ClippyConfig.LoadFrom(config), folder);
         using var tray = new LinuxTrayIcon(host);
         var path = Environment.GetEnvironmentVariable("PATH");
@@ -488,7 +488,8 @@ internal static class TraySelfTest
 
             Program("zenity", "exit 255");
             Expect(Pick(), $"Clippy: Clips folder: {chosen}", "answer to a folder from the second dialog");
-            Expect(ClippyConfig.LoadFrom(config).OutputFolder, chosen, "folder in the file");
+            var restarted = ClippyConfig.LoadFrom(config);
+            Expect((restarted.OutputFolder, restarted.MaxClipsFolderSizeGB), (chosen, 0), "folder and limit in the file");
             Expect(host.Asked.Last(), $"folder {chosen}", "what the recorder was told");
         }
         finally

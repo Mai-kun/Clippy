@@ -1075,7 +1075,7 @@ public sealed partial class TrayIcon : IDisposable
             return;
         }
 
-        var notice = config.Update(c => c.OutputFolder = picked);
+        var notice = config.UpdateOutputFolder(picked);
         Console.WriteLine($"Settings: OutputFolder = {picked}");
         // Only what was agreed to: a folder that could not be counted is left to the next save.
         var deleted = count > 0 ? ClipsQuota.Enforce(picked, limit) : 0;

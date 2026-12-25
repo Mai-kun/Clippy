@@ -391,7 +391,7 @@ public sealed class ClippyConfig
         if (unusable.Contains(nameof(OutputFolder)) && MaxClipsFolderSizeGB > 0)
         {
             MaxClipsFolderSizeGB = 0;
-            report += " The clips storage limit is off until the folder is right.";
+            report += " The clips storage limit is off until you choose a folder and a limit.";
         }
 
         var bitrate = Math.Clamp(VideoBitrateMbps, MinVideoBitrateMbps, MaxVideoBitrateMbps);
@@ -454,6 +454,17 @@ public sealed class ClippyConfig
 
             return Write(changes);
         }
+    }
+
+    /// <summary>
+    /// Stores the clips folder that was chosen, together with the limit in force here. That is the one the
+    /// clips in the folder were checked against, and the user was asked about. The file can hold another
+    /// one, set for the folder before, and the next start would delete clips by it without a question.
+    /// </summary>
+    public string? UpdateOutputFolder(string folder)
+    {
+        var limit = MaxClipsFolderSizeGB;
+        return Update(c => (c.OutputFolder, c.MaxClipsFolderSizeGB) = (folder, limit));
     }
 
     // Everything below goes through the source-generated context. JsonSerializer.Serialize(this, options)

@@ -284,6 +284,11 @@ internal static class ConfigSelfTest
                 Expect(config.MaxClipsFolderSizeGB, 0, $"limit with OutputFolder {folder}");
                 config.Save();
                 Expect(File.ReadAllText(path), json, "file after a save that changed nothing");
+
+                config.UpdateOutputFolder(Path.GetTempPath());
+                var restarted = ClippyConfig.LoadFrom(path);
+                Expect((restarted.OutputFolder, restarted.MaxClipsFolderSizeGB, restarted.Problem), (Path.GetTempPath(), 0, null),
+                    $"folder and limit after a restart, chosen in place of {folder}");
             });
         }
 

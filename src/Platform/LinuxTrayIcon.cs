@@ -995,7 +995,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                         continue;
                     }
 
-                    var notice = host.Config.Update(c => c.OutputFolder = folder);
+                    var notice = host.Config.UpdateOutputFolder(folder);
                     host.SetClipsFolder(folder);
                     if (!WarnAboutLimit(folder))
                         NotificationCenter.Reply(notice ?? $"Clips folder: {folder}");
