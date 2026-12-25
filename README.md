@@ -155,7 +155,7 @@ Double-click the tray icon next to the clock to open the clips folder (Windows);
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
 
-Settings apply on the fly and are saved to `config.json` automatically. Only the value you changed is written: your comments and manual edits stay. If the file has a mistake that makes it unreadable, Clippy says so, runs on the defaults, and keeps your file as `config.json.bad` before writing a new one. A single value that cannot be used is reported at startup and its default is used until you correct it.
+Settings apply on the fly, except that a new bitrate, codec or encoder needs **Restart** on Windows. They are saved to `config.json` automatically. Only the value you changed is written: your comments and manual edits stay. If the file has a mistake that makes it unreadable, Clippy says so, runs on the defaults, and keeps your file as `config.json.bad` before writing a new one. A single value that cannot be used is reported at startup and its default is used until you correct it.
 
 ---
 

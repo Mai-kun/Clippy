@@ -501,7 +501,7 @@ public sealed partial class TrayIcon : IDisposable
 
         // Copies straight into the inline UTF-16 buffer. CopyFrom stops at the NUL, so the rest of
         // the array stays zeroed as the default initialisation left it.
-        ReadOnlySpan<char> tip = "Clippy - recording";
+        ReadOnlySpan<char> tip = "Clippy - instant replay";
         tip.CopyTo(MemoryMarshal.CreateSpan(ref nid.szTip[0], 128));
 
         // If the taskbar itself is missing, this process is on a window station with no shell and no
@@ -638,7 +638,7 @@ public sealed partial class TrayIcon : IDisposable
         if (id >= BitrateIdBase && id - BitrateIdBase < TraySettings.BitratesMbps.Length)
         {
             var mbps = TraySettings.BitratesMbps[id - BitrateIdBase];
-            ApplySetting("Bitrate", $"{mbps} Mbps", c => c.VideoBitrateMbps = mbps, live: false);
+            ApplySetting($"Bitrate: {mbps} Mbps.", c => c.VideoBitrateMbps = mbps, needsRestart: true);
             return;
         }
 
@@ -693,54 +693,54 @@ public sealed partial class TrayIcon : IDisposable
                 CheckForUpdates();
                 break;
             case IDC_SHORT_15:
-                ApplySetting("Short clip", "15s", c => c.ShortClipSeconds = 15, live: true);
+                ApplySetting("Short clip: 15 seconds.", c => c.ShortClipSeconds = 15);
                 break;
             case IDC_SHORT_30:
-                ApplySetting("Short clip", "30s", c => c.ShortClipSeconds = 30, live: true);
+                ApplySetting("Short clip: 30 seconds.", c => c.ShortClipSeconds = 30);
                 break;
             case IDC_SHORT_60:
-                ApplySetting("Short clip", "60s", c => c.ShortClipSeconds = 60, live: true);
+                ApplySetting("Short clip: 60 seconds.", c => c.ShortClipSeconds = 60);
                 break;
             case IDC_LONG_60:
-                ApplySetting("Long clip", "1m", c => c.LongClipSeconds = 60, live: true);
+                ApplySetting("Long clip: 1 minute.", c => c.LongClipSeconds = 60);
                 break;
             case IDC_LONG_120:
-                ApplySetting("Long clip", "2m", c => c.LongClipSeconds = 120, live: true);
+                ApplySetting("Long clip: 2 minutes.", c => c.LongClipSeconds = 120);
                 break;
             case IDC_LONG_180:
-                ApplySetting("Long clip", "3m", c => c.LongClipSeconds = 180, live: true);
+                ApplySetting("Long clip: 3 minutes.", c => c.LongClipSeconds = 180);
                 break;
             case IDC_LONG_300:
-                ApplySetting("Long clip", "5m", c => c.LongClipSeconds = 300, live: true);
+                ApplySetting("Long clip: 5 minutes.", c => c.LongClipSeconds = 300);
                 break;
             case IDC_ENCODER_DIRECT:
-                ApplySetting("Encoder", "nvenc_direct", c => c.VideoEncoder = "nvenc_direct", live: false);
+                ApplySetting("Encoder: Direct NVENC.", c => c.VideoEncoder = "nvenc_direct", needsRestart: true);
                 break;
             case IDC_ENCODER_NVENC:
-                ApplySetting("Encoder", "h264_nvenc", c => c.VideoEncoder = "h264_nvenc", live: false);
+                ApplySetting("Encoder: NVIDIA NVENC via ffmpeg.", c => c.VideoEncoder = "h264_nvenc", needsRestart: true);
                 break;
             case IDC_ENCODER_X264:
-                ApplySetting("Encoder", "libx264", c => c.VideoEncoder = "libx264", live: false);
+                ApplySetting("Encoder: CPU x264.", c => c.VideoEncoder = "libx264", needsRestart: true);
                 break;
             case IDC_CODEC_HEVC:
                 // The codec reaches NVENC through the native bridge, which is opened once per
                 // session, so this takes effect on the next start for the same reason the encoder
                 // choice does.
-                ApplySetting("Codec", "HEVC (H.265)", c => c.VideoCodec = "hevc", live: false);
+                ApplySetting("Codec: HEVC / H.265.", c => c.VideoCodec = "hevc", needsRestart: true);
                 break;
             case IDC_CODEC_H264:
-                ApplySetting("Codec", "H.264", c => c.VideoCodec = "h264", live: false);
+                ApplySetting("Codec: H.264.", c => c.VideoCodec = "h264", needsRestart: true);
                 break;
             case IDC_NOTIFY_OVERLAY:
                 // Live: the next clip uses the new style immediately. Which notifier is actually
                 // wired is decided in ScreenCapture.RunVideo from capture.Config, so it just works.
-                ApplySetting("Notification", "Game Overlay", c => c.NotificationType = "overlay", live: true);
+                ApplySetting("Notification: Game Overlay.", c => c.NotificationType = "overlay");
                 break;
             case IDC_NOTIFY_TOAST:
-                ApplySetting("Notification", "Windows Toast", c => c.NotificationType = "windows_toast", live: true);
+                ApplySetting("Notification: Windows Toast.", c => c.NotificationType = "windows_toast");
                 break;
             case IDC_NOTIFY_NONE:
-                ApplySetting("Notification", "Sound Only", c => c.NotificationType = "none", live: true);
+                ApplySetting("Notification: Sound Only.", c => c.NotificationType = "none");
                 break;
             case IDC_PICK_FOLDER:
                 PickClipsFolder();
@@ -966,19 +966,13 @@ public sealed partial class TrayIcon : IDisposable
             return;
         }
 
-        var action = isShort ? "Short clip" : "Long clip";
-        ApplySetting(
-            $"{action} hotkey",
-            key,
-            c =>
-            {
-                if (isShort)
-                    c.ShortClipHotkey = key;
-                else
-                    c.LongClipHotkey = key;
-            },
-            live: true,
-            notification: $"{action} hotkey set to {label}");
+        ApplySetting($"{(isShort ? "Short" : "Long")} clip hotkey: {label}.", c =>
+        {
+            if (isShort)
+                c.ShortClipHotkey = key;
+            else
+                c.LongClipHotkey = key;
+        });
     }
 
     /// <summary>
@@ -1009,15 +1003,6 @@ public sealed partial class TrayIcon : IDisposable
     }
 
     /// <summary>
-    /// Applies a settings choice: write that one value to the config file, keep the in-memory copy in
-    /// step so the check mark moves on the next right-click, and say what happened.
-    ///
-    /// Hotkeys are rebound live because the hook reads its map on every keypress. Encoder and
-    /// bitrate cannot be: ffmpeg was started with those arguments and a running instance cannot
-    /// change them, so they take effect on the next session. Pretending otherwise would leave a
-    /// check mark next to a setting that is not in force.
-    /// </summary>
-    /// <summary>
     /// Opens the most recent clip in whatever the user has associated with .mp4.
     ///
     /// The alternative would be picking a player, and there is no right answer: the user may well
@@ -1031,10 +1016,8 @@ public sealed partial class TrayIcon : IDisposable
         var clip = FindLastClip(outputFolder());
         if (clip is null)
         {
-            // No clip yet is the ordinary state right after startup, not an error worth a balloon,
-            // but silence would look like a menu item that does nothing.
             Console.WriteLine("Last clip: no *.mp4 in the clips folder yet.");
-            ShowNotification("Clippy", "No clips yet. Press F8 to save one.");
+            ShowNotification("Clippy", $"No clips yet. Press {config.ShortClipHotkey} to save one.");
             return;
         }
 
@@ -1167,20 +1150,24 @@ public sealed partial class TrayIcon : IDisposable
         }
     }
 
-    internal void ApplySetting(string name, string value, Action<ClippyConfig> mutate, bool live, string? notification = null)
+    /// <summary>
+    /// Applies a settings choice: write that one value to the config file, keep the in-memory copy in
+    /// step so the check mark moves on the next right-click, and say what happened in one message.
+    ///
+    /// Hotkeys are rebound live because the hook reads its map on every keypress. Encoder, codec and
+    /// bitrate cannot be: the running encoder was opened with them. The check mark moves all the same,
+    /// so the message has to say that a restart is missing.
+    /// </summary>
+    private void ApplySetting(string text, Action<ClippyConfig> change, bool needsRestart = false)
     {
-        var notice = config.Update(mutate);
-        Console.WriteLine($"Settings: {name} = {value}{(live ? "" : " (applies next session)")}");
-        ShowNotification("Clippy", notification ?? $"Settings updated: {name} = {value}");
-
-        if (live)
+        var notice = config.Update(change);
+        if (needsRestart)
+            text += " Choose Restart in this menu to apply it.";
+        else
             RebindHotkeys();
-        else if (notice is null)
-            ShowNotification("Clippy", "Settings saved. Encoder settings will apply on next session.");
 
-        // Last, so it is the one left on screen.
-        if (notice is not null)
-            ShowNotification("Clippy", notice);
+        Console.WriteLine($"Settings: {text}");
+        ShowNotification("Clippy", notice ?? text);
     }
 
     /// <summary>
@@ -1246,9 +1233,8 @@ public sealed partial class TrayIcon : IDisposable
     /// <summary>
     /// Starts a fresh copy of this executable with the same arguments, then quits this one.
     ///
-    /// This is what the "applies next session" settings actually need: the tray can write a new
-    /// bitrate or encoder, but the running ffmpeg/NVENC pipeline cannot be told to change its own
-    /// arguments, so without this button the user's only route is Task Manager and a double-click.
+    /// This is what a new bitrate, codec or encoder needs: the tray can write it, but the encoder that is
+    /// running keeps what it was opened with.
     ///
     /// The new process is started BEFORE this one stops, because the alternative -- exit first,
     /// launch second -- leaves a window where nothing is recording, and a crash between the two
