@@ -64,6 +64,19 @@ internal static class NotificationCenter
         ForceVisual = true,
     });
 
+    /// <summary>
+    /// Nothing is being recorded, and only the user can change that, or it has gone on for a while.
+    /// Forced: otherwise the first sign would be a hotkey that saves nothing.
+    /// </summary>
+    public static void NotRecording(string reason) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Clippy Is Not Recording",
+        Subtitle = reason,
+        ForceVisual = true,
+        HoldMs = 4500,
+    });
+
     /// <summary>m:ss -- 6:05, not 365 s; zero-padded seconds so widths stay stable.</summary>
     internal static string ClipStamp(int totalSeconds) => $"{totalSeconds / 60}:{totalSeconds % 60:D2}";
 

@@ -33,6 +33,7 @@ internal sealed class LinuxPortal : IDisposable
     private const string PortalPath = "/org/freedesktop/portal/desktop";
     private const string ScreenCastInterface = "org.freedesktop.portal.ScreenCast";
     private const string RequestInterface = "org.freedesktop.portal.Request";
+    private const string SessionInterface = "org.freedesktop.portal.Session";
 
     /// <summary>The persistent monitor choice. 2 = "remember permanently".</summary>
     private const uint PersistModePermanent = 2;
@@ -48,6 +49,7 @@ internal sealed class LinuxPortal : IDisposable
     // Not readonly: the self-healing retry in StartSession reconnects after the portal restart.
     private LinuxDbus bus;
     private readonly string tokenFile;
+    private string sessionPath = "";
 
     private LinuxPortal(LinuxDbus bus, string tokenFile)
     {
@@ -173,6 +175,69 @@ internal sealed class LinuxPortal : IDisposable
         }
     }
 
+    /// <summary>
+    /// Waits until the desktop ends the session, at a lock screen or because the user has stopped the
+    /// sharing. The stream does not tell: its last picture is simply never followed by another one.
+    /// </summary>
+    /// <returns>
+    /// True when the portal has said so, false when the connection to it ended, which ends the session
+    /// as well. <see cref="Dispose"/> does that too.
+    /// </returns>
+    public bool WaitClosed()
+    {
+        while (true)
+        {
+            try
+            {
+                bus.WaitForSignal(SessionInterface, sessionPath, int.MaxValue, "Closed", keepOthers: false);
+                return true;
+            }
+            catch (TimeoutException)
+            {
+                // The longest wait there is has passed, and the session is still open.
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether the lock screen is up, as far as the desktop answers that. It ends the capture session
+    /// on GNOME and refuses new ones until it is gone.
+    /// </summary>
+    public static bool IsScreenLocked()
+    {
+        try
+        {
+            using var bus = LinuxDbus.Connect();
+            bus.Hello();
+            foreach (var (name, path) in new[]
+                     {
+                         ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
+                         ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
+                         ("org.freedesktop.ScreenSaver", "/ScreenSaver"),
+                     })
+            {
+                try
+                {
+                    return bus.Call(name, path, name, "GetActive", null, null, 1000, startService: false)
+                        .Apply(body => new DbusReader(body).ReadBool());
+                }
+                catch (IOException)
+                {
+                    // Not on this desktop, or without that question.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException)
+        {
+            Console.WriteLine($"Portal: could not ask for the lock screen ({ex.Message}).");
+        }
+        return false;
+    }
+
     private Session RunSession(bool pickAgain)
     {
         var restoreToken = pickAgain ? null : ReadRestoreToken(tokenFile);
@@ -203,10 +268,12 @@ internal sealed class LinuxPortal : IDisposable
         // accepted the session, which is what the Response signal announces -- in its results, as
         // "session_handle".
         var createResults = WaitResponse(RequestPathFor(sessionToken), "CreateSession", StepTimeout);
-        var sessionPath = createResults.TryGetValue("session_handle", out var handle)
+        sessionPath = createResults.TryGetValue("session_handle", out var handle)
             ? handle.String
             : createRequestPath;
         Console.WriteLine($"Portal: session {sessionPath}");
+        bus.AddMatch($"type='signal',sender='{PortalDestination}',path='{sessionPath}'," +
+                     $"interface='{SessionInterface}',member='Closed'");
 
         // SelectSources: one monitor, remembered permanently. The response's restore_token is what
         // makes every later start silent.
@@ -248,8 +315,9 @@ internal sealed class LinuxPortal : IDisposable
         {
             startResults = WaitResponse(RequestPathFor(startToken), "Start", StartTimeout);
         }
-        catch (TimeoutException) when (string.IsNullOrEmpty(restoreToken))
+        catch (TimeoutException)
         {
+            // With a token as well: the picker comes back when the monitor of the token is gone.
             throw new PickerClosedException("Portal: nobody answered the monitor picker.", dismissed: false);
         }
         SaveRestoreToken(startResults);

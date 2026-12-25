@@ -18,7 +18,8 @@ internal static class LinuxSelfTest
         failures += Check("supervisor: a caller with a fallback gets its answer at once", FailedFirstBuildIsFinal);
         failures += Check("dbus: a slow handshake is waited for, a dead one is given up", BusHandshake);
         failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
-        failures += Check("portal: the cursor is asked for", PortalSession);
+        failures += Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
+        failures += Check("portal: the lock screen is recognised", LockScreen);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
@@ -229,7 +230,8 @@ internal static class LinuxSelfTest
             w => { w.WriteString(name); w.UInt32(0); }, 5000);
 
     /// <summary>
-    /// The desktop's side of a screen share, on a private bus: the picker's answers and the cursor. The descriptor for PipeWire is the one thing it cannot hand out, so the
+    /// The desktop's side of a screen share, on a private bus: the picker's answers, the cursor and the
+    /// end of the session. The descriptor for PipeWire is the one thing it cannot hand out, so the
     /// handshake ends right there.
     /// </summary>
     private static string? PortalSession()
@@ -299,7 +301,30 @@ internal static class LinuxSelfTest
         }
         if (sources is null || !sources.TryGetValue("cursor_mode", out var cursor) || cursor.UInt32 != 2)
             return "the mouse cursor was not asked for";
+
+        if (LinuxPortal.IsScreenLocked())
+            return "locked, on a desktop that has no lock screen";
+        var closed = Task.Run(portal.WaitClosed);
+        if (closed.Wait(300))
+            return "the session ended by itself";
+        desktop.SendSignal(sessionPath, "org.freedesktop.portal.Session", "Closed", "a{sv}", w => w.WriteOptionsDict(nothing));
+        if (!closed.Wait(5000) || !closed.Result)
+            return "the end of the session went unnoticed";
         return null;
+    }
+
+    private static string? LockScreen()
+    {
+        using var bus = PrivateBus.Start();
+        if (bus is null)
+            return null;
+
+        using var desktop = LinuxDbus.Connect();
+        desktop.Hello();
+        desktop.AddMethodHandler("/ScreenSaver", "org.freedesktop.ScreenSaver", "GetActive", _ => Body(w => w.Bool(true)), "b");
+        Own(desktop, "org.freedesktop.ScreenSaver");
+        desktop.StartDispatch();
+        return LinuxPortal.IsScreenLocked() ? null : "the lock screen went unnoticed";
     }
 }
 #endif

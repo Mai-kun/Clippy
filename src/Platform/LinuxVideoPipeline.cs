@@ -53,10 +53,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
     /// <summary>
     /// Direct X11 capture mode: the portal could not be reached at all, so the pipeline reads the
-    /// X display instead of a PipeWire node. On an X11 session this is the full screen; on a
-    /// Wayland session it is the XWayland root -- X11 applications and the desktop wherever the
-    /// compositor mirrors it, but not Wayland-native surfaces. A degraded picture the recorder
-    /// survives beats no recording at all.
+    /// X display instead of a PipeWire node. Only for an X11 session: on Wayland that is the
+    /// XWayland root, which holds nothing of the screen but the windows of X11 programs.
     /// </summary>
     private bool directCapture;
     private static string DirectDisplay =>
@@ -188,9 +186,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         startConfig = config;
         startLogDirectory = logDirectory;
         history = videoHistory;
-        Console.WriteLine($"Video: the portal is unavailable -- capturing display {DirectDisplay} directly at " +
-            $"{width}x{height}. On a Wayland session this shows X11 surfaces only; the portal capture " +
-            "resumes automatically once it is back.");
+        Console.WriteLine($"Video: no screen from the portal; capturing display {DirectDisplay} directly at {width}x{height}.");
         return supervisor.Start();
     }
 
