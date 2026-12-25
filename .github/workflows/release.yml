@@ -1,15 +1,17 @@
 name: Release
 
-# A tag is the only trigger. Building on every push would spend ~2 minutes of AOT compile on
-# commits that never ship, and Native AOT is the slowest step in the whole pipeline.
+# A tag builds and publishes. A manual run on a branch builds the same packages and stops there, with
+# the files attached to the run: that is the way to try a change to this workflow. Pushes and pull
+# requests are checked by ci.yml, without the slow Native AOT compile.
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
 
+# The build jobs run package scripts and downloaded tools; only the last job may write.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -17,22 +19,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-
-      # Native AOT needs a C++ linker, which the hosted windows-latest image does not have.
-      # Without this the publish fails at the very last step with an LNK1181 about link.exe.
-      - name: Enable AOT prerequisites
-        shell: pwsh
-        run: |
-          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
-            -latest -products * `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-            -property installationPath `
-            -format value
 
       # The selftests shell out to ffprobe, and a clean windows-latest image has neither ffmpeg nor
       # ffprobe on PATH. Without this the --test-mp4 step dies with a Win32Exception about a missing
@@ -106,7 +99,7 @@ jobs:
 
       # Runs immediately after publish, BEFORE anything is deleted, moved or copied. The selftests
       # must judge the binary exactly as dotnet produced it, not a folder this workflow has been
-      # rearranging underneath them. ffprobe comes from the runner's PATH (setup-ffmpeg above), so
+      # rearranging underneath them. ffprobe comes from the runner's PATH (the FFmpeg step above), so
       # nothing here has to preserve a copy.
       - name: Verify the selftests
         shell: pwsh
@@ -178,10 +171,9 @@ jobs:
                     Select-Object -First 1
           if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup' }
 
-          # The tag is the single source of truth for the version, so the installer and the
-          # updater can never disagree about what release this is.
-          $version = "${{ github.ref_name }}".TrimStart('v')
-          if (-not $version) { $version = '0.0.0' }
+          # The tag, which the Linux job compares with the version compiled into the program. In a
+          # manual run it is the name of the branch, which is only a label here.
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
 
           & $iscc.FullName "/DPublishVersion=$version" "installer\clippy.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit $LASTEXITCODE" }
@@ -230,10 +222,24 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    runs-on: ubuntu-latest
+    # Fixed, not latest: the binary needs at least the glibc of the system it was built on, so a newer
+    # runner would lock out users without a word. README.md names the systems this covers.
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The program compares its own version with the tag of the latest release. If they differ, every
+      # updated copy is offered the same update again, for good.
+      - name: Check the tag against the version in the program
+        if: github.ref_type == 'tag'
+        run: |
+          if ! grep -qF "CurrentVersion = \"$GITHUB_REF_NAME\"" src/Services/UpdateService.cs; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but the program says: $(grep 'CurrentVersion = ' src/Services/UpdateService.cs)"
+            exit 1
+          fi
 
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
@@ -241,20 +247,20 @@ jobs:
           dotnet-version: '10.0.x'
 
       # Native AOT on linux-x64 needs a C compiler for the link step and zlib headers for the
-      # compression backing .NET's own zlib usage. ubuntu-latest ships ffmpeg (the --test-mp4
-      # selftest shells out to ffprobe), so nothing extra is needed for the selftests.
+      # compression backing .NET's own zlib usage. The --test-mp4 selftest skips its deep checks
+      # without ffprobe, which comes with ffmpeg, so the last line fails the job when it is missing.
       - name: Enable AOT prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang zlib1g-dev libpipewire-0.3-dev libfdk-aac-dev
-          ffmpeg -version | head -1
+          sudo apt-get install -y clang zlib1g-dev libpipewire-0.3-dev libfdk-aac-dev ffmpeg
+          ffprobe -version
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build the native Linux bridge
         run: |
-          cargo build --release --manifest-path src/native-linux/Cargo.toml
+          cargo build --release --locked --manifest-path src/native-linux/Cargo.toml
 
       - name: Publish (Native AOT)
         run: >
@@ -316,8 +322,11 @@ jobs:
   # publishing Windows assets first and appending the Linux archive later. The tag itself still
   # exists -- it is the thing that triggered this run -- but with no release object attached.
   release:
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     needs: [build, build-linux]
+    permissions:
+      contents: write
 
     steps:
       - name: Download release artifacts

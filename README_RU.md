@@ -39,6 +39,7 @@
 ### 3. Linux (`Clippy-linux-x64.tar.gz`)
 Распакуйте архив и запустите `./install.sh`. Без sudo: скрипт устанавливает Clippy в `~/.local/share/Clippy`, создаёт симлинк `~/.local/bin/clippy`, добавляет иконку в меню приложений и настраивает автозапуск через `systemd --user`.
 
+- **Система:** релиз собирается на Ubuntu 24.04 (glibc 2.39), на более старых системах он может не запуститься. Нужны библиотеки PipeWire и FDK AAC (`libpipewire-0.3`, `libfdk-aac`).
 - **Wayland:** работает на KDE Plasma, Niri, Hyprland и других композиторах — захват идёт через XDG ScreenCast Portal + PipeWire.
 - **Аппаратное кодирование:** NVIDIA NVENC (`nvh265enc` / `nvh264enc`) через CUDA DMA — 0% CPU на конвертации видео.
 - **Иконка в трее:** `StatusNotifierItem` в системном трее (левый клик сохраняет короткий клип, правый открывает меню).
