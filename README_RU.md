@@ -87,7 +87,7 @@
 | `CustomSoundPath` | `""` | Свой звук уведомления (`.wav`); пусто или файл не найден = встроенный в `Clippy.exe` звук |
 | `NotificationType` | `overlay` | Стиль уведомления о сохранении клипа: `overlay` (плашка Medal / ShadowPlay), `windows_toast` (системное уведомление) или `none` (только звук) |
 | `CheckForUpdates` | `true` | При старте спрашивать у GitHub о новой версии, повторяя раз в час, пока он не ответит. Без вашего клика ничего не устанавливается |
-| `VideoEncoder` | `nvenc_direct` | Энкодер: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `h264_qsv` (Intel) / `h264_amf` (AMD) / `libx264` (процессор). На Windows всем, кроме первого, нужен ffmpeg. На Linux `libx264` — это процессор, а любое другое значение — NVENC |
+| `VideoEncoder` | `nvenc_direct` | Энкодер: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `h264_qsv` (Intel) / `h264_amf` (AMD) / `libx264` (процессор). На Windows всем, кроме первого, нужен ffmpeg, а если его нет, используется первый. На Linux `libx264` — это процессор, а любое другое значение — NVENC |
 | `VideoCodec` | `hevc` | Видеокодек: `hevc` (H.265, в 2 раза эффективнее) / `h264` |
 | `VideoBitrateMbps` | `6` | Целевой битрейт видео в Мбит/с (диапазон 2–50). Кодировщик на процессоре его не учитывает и держит постоянное качество |
 | `MaxClipsFolderSizeGB` | `0` | Лимит диска для клипов, ГБ. `0` = без лимита (10 / 20 / 30 / 50) |

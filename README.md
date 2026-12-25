@@ -88,7 +88,7 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 | `CustomSoundPath` | `""` | Custom notification sound (`.wav`); empty or missing file = the sound built into `Clippy.exe` |
 | `NotificationType` | `overlay` | Save notification style: `overlay` (Medal / ShadowPlay banner), `windows_toast` (system notification) or `none` (sound only) |
 | `CheckForUpdates` | `true` | Ask GitHub for a newer version on startup, and every hour until it answers. Nothing is installed without a click |
-| `VideoEncoder` | `nvenc_direct` | Encoder: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `h264_qsv` (Intel) / `h264_amf` (AMD) / `libx264` (CPU). On Windows all but the first need ffmpeg. On Linux `libx264` is the CPU and every other value is NVENC |
+| `VideoEncoder` | `nvenc_direct` | Encoder: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `h264_qsv` (Intel) / `h264_amf` (AMD) / `libx264` (CPU). On Windows all but the first need ffmpeg, and the first is used when there is none. On Linux `libx264` is the CPU and every other value is NVENC |
 | `VideoCodec` | `hevc` | Video codec: `hevc` (H.265, ~2× more efficient) / `h264` |
 | `VideoBitrateMbps` | `6` | Target video bitrate in Mbps (2–50). The CPU encoder ignores it and keeps a constant quality |
 | `MaxClipsFolderSizeGB` | `0` | Disk quota for clips in GB. `0` = unlimited (10 / 20 / 30 / 50) |
