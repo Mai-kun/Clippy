@@ -24,6 +24,7 @@ public sealed partial class TrayIcon : IDisposable
     private const int WM_CLOSE = 0x0010;
     private const int WM_ENDSESSION = 0x0016;
     private const int WM_TRAY = 0x8000 + 1;
+    private const int WM_TIP = 0x8000 + 2;
     private const int WM_LBUTTONDBLCLK = 0x0203;
     private const int WM_RBUTTONUP = 0x0205;
     private const int WM_CONTEXTMENU = 0x007B;
@@ -329,6 +330,9 @@ public sealed partial class TrayIcon : IDisposable
     private nint window;
     private volatile bool disposed;
 
+    /// <summary>The tooltip. A new Explorer is told the current one together with the icon.</summary>
+    private volatile string tip = "Clippy - starting";
+
     /// <summary>True while <see cref="Ask"/> waits; only the tray thread looks at it.</summary>
     private bool asking;
 
@@ -391,13 +395,9 @@ public sealed partial class TrayIcon : IDisposable
         if (!iconAdded || window == 0)
             return;
 
-        NotifyIconData nid = default;
-        nid.cbSize = (uint)sizeof(NotifyIconData);
-        nid.hWnd = window;
-        nid.uID = IconId;
         // Only NIF_INFO: with the other flags set, NIM_MODIFY rewrites the tip and the icon as well,
         // which is not what this call is for.
-        nid.uFlags = NIF_INFO;
+        var nid = IconData(NIF_INFO);
         // NIIF_INFO shows the info balloon; NIIF_NOSOUND silences Windows' own notification chime so
         // it does not play on top of Clippy's clip-saved sound (see NIIF_NOSOUND).
         nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
@@ -415,6 +415,31 @@ public sealed partial class TrayIcon : IDisposable
             Console.WriteLine($"Tray: notification failed (error {Marshal.GetLastWin32Error()}). " +
                 "Windows may be suppressing notifications for this app.");
         }
+    }
+
+    /// <summary>
+    /// Changes what the icon says when the mouse rests on it. Returns at once, whatever the state of
+    /// Explorer: the tray thread is the one that talks to it.
+    /// </summary>
+    public void SetTip(string text)
+    {
+        if (text == tip)
+            return;
+        tip = text;
+        PostMessage(window, WM_TIP, 0, 0);
+    }
+
+    /// <summary>What Windows needs to know to find the icon, and the tooltip if the flags ask for it.</summary>
+    private unsafe NotifyIconData IconData(int flags)
+    {
+        NotifyIconData nid = default;
+        nid.cbSize = (uint)sizeof(NotifyIconData);
+        nid.hWnd = window;
+        nid.uID = IconId;
+        nid.uFlags = (uint)flags;
+        if ((flags & NIF_TIP) != 0)
+            AsSpan(tip, 128).CopyTo(MemoryMarshal.CreateSpan(ref nid.szTip[0], 128));
+        return nid;
     }
 
     /// <summary>Clamps to the fixed buffer's capacity, reserving room for the terminating NUL.</summary>
@@ -491,11 +516,7 @@ public sealed partial class TrayIcon : IDisposable
     {
         // The struct lives on the STACK. It is blittable, so there is no GC reference in it and
         // nothing to pin -- &nid is a real address that stays put for the duration of the call.
-        NotifyIconData nid = default;
-        nid.cbSize = (uint)sizeof(NotifyIconData);
-        nid.hWnd = window;
-        nid.uID = IconId;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        var nid = IconData(NIF_MESSAGE | NIF_ICON | NIF_TIP);
         nid.uCallbackMessage = WM_TRAY;
 
         // The icon embedded in this executable. Replaces IDI_APPLICATION, which put the generic window
@@ -503,11 +524,6 @@ public sealed partial class TrayIcon : IDisposable
         // to the shell, because a single hIcon scaled down from 128x128 to the tray's 16 pixels is
         // what makes a tray icon look soft.
         LoadApplicationIcons(ref nid);
-
-        // Copies straight into the inline UTF-16 buffer. CopyFrom stops at the NUL, so the rest of
-        // the array stays zeroed as the default initialisation left it.
-        ReadOnlySpan<char> tip = "Clippy - instant replay";
-        tip.CopyTo(MemoryMarshal.CreateSpan(ref nid.szTip[0], 128));
 
         // If the taskbar itself is missing, this process is on a window station with no shell and no
         // icon can ever appear. Saying so is far more useful than "E_FAIL".
@@ -537,10 +553,7 @@ public sealed partial class TrayIcon : IDisposable
     /// </summary>
     internal unsafe bool HasIconAfterTaskbarCreatedForTest(bool iconLost)
     {
-        NotifyIconData nid = default;
-        nid.cbSize = (uint)sizeof(NotifyIconData);
-        nid.hWnd = window;
-        nid.uID = IconId;
+        var nid = IconData(0);
 
         if (iconLost)
         {
@@ -555,7 +568,7 @@ public sealed partial class TrayIcon : IDisposable
         return iconAdded && Shell_NotifyIcon(NIM_MODIFY, &nid) != 0;
     }
 
-    internal nint WndProc(nint hWnd, int message, nint wParam, nint lParam)
+    internal unsafe nint WndProc(nint hWnd, int message, nint wParam, nint lParam)
     {
         if (message == taskbarCreated && taskbarCreated != 0)
         {
@@ -579,6 +592,17 @@ public sealed partial class TrayIcon : IDisposable
                 ShowContextMenu();
             else if (mouseMessage == WM_LBUTTONDBLCLK)
                 OpenFolder(outputFolder());
+
+            return 0;
+        }
+
+        if (message == WM_TIP)
+        {
+            if (iconAdded && !disposed)
+            {
+                var nid = IconData(NIF_TIP);
+                Shell_NotifyIcon(NIM_MODIFY, &nid);
+            }
 
             return 0;
         }
@@ -1125,7 +1149,7 @@ public sealed partial class TrayIcon : IDisposable
 
     /// <summary>
     /// Set beside <see cref="rebindHotkeys"/>: has a clip of so many seconds saved, without waiting for it.
-    /// Null until there is a recording to save from, and the two rows are grey until then.
+    /// Null before the recorder takes requests and once it is closing. The two rows are grey then.
     /// </summary>
     public Action<double>? saveClip;
 
@@ -1247,10 +1271,7 @@ public sealed partial class TrayIcon : IDisposable
             // orphan icon in the tray that only a hover would clear.
             if (iconAdded)
             {
-                NotifyIconData nid = default;
-                nid.cbSize = (uint)sizeof(NotifyIconData);
-                nid.hWnd = window;
-                nid.uID = IconId;
+                var nid = IconData(0);
                 Shell_NotifyIcon(NIM_DELETE, &nid);
             }
 

@@ -142,7 +142,7 @@ A plain Windows PC may not play HEVC clips, and that includes the PC of a friend
 
 ## System tray menu
 
-Right-click the tray icon next to the clock for the menu. On Windows a double-click opens the clips folder; on Linux a left click saves a short clip.
+Right-click the tray icon next to the clock for the menu. On Windows a double-click opens the clips folder, and the text under the mouse pointer says whether Clippy is recording and, if not, why; on Linux a left click saves a short clip.
 
 | Menu item | What it does |
 |---|---|

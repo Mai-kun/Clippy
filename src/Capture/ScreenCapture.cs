@@ -647,6 +647,8 @@ internal sealed partial class ScreenCapture : IDisposable
 
             // A clip that is being written gets finished, and no other one begins: what an export reads
             // is about to be taken down. Never given back.
+            if (tray is not null)
+                tray.saveClip = null;
             UpdateService.ExportSlot.Wait(UpdateService.ExportWait);
 
             // The file is cut from the rings, so what the encoders still hold has to be in there first.
@@ -984,6 +986,10 @@ internal sealed partial class ScreenCapture : IDisposable
         }
         finally
         {
+            // Every way out passes here while a clip is still being finished, which can take a while.
+            tray?.SetTip(stopped.IsSet ? "Clippy - closing"
+                : problem is { } reason ? $"Clippy - not recording: {reason}"
+                : "Clippy - recording");
             Volatile.Write(ref healthCheckRunning, 0);
         }
     }
