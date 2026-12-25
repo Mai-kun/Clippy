@@ -26,6 +26,7 @@ internal static partial class LinuxSelfTest
         failures += Check("hotkeys: SIGUSR1 and SIGUSR2 save a clip on an ordinary thread", SignalsSaveClips);
         failures += Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
         failures += Check("overlay: a card is shown, also after the X server was started again", OverlayCard);
+        failures += Check("sound: only the copy of the built-in one is deleted after playing", SoundFiles);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
@@ -76,6 +77,27 @@ internal static partial class LinuxSelfTest
         Thread.Sleep(2500); // the first retry would come after 2 s
         supervisor.Stop();
         return !started && builds == 1 ? null : $"started: {started}, builds: {builds}";
+    }
+
+    private static string? SoundFiles()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
+        try
+        {
+            var custom = Path.Combine(folder, "ding.wav");
+            File.WriteAllText(custom, "");
+            if (LinuxNotifications.ResolveSoundFile(custom, folder) != (custom, false))
+                return "a sound of the user's in the folder for temporary files counts as ours";
+            var first = LinuxNotifications.ResolveSoundFile("", folder);
+            var second = LinuxNotifications.ResolveSoundFile("", folder);
+            if (!first.IsTemporary || !File.Exists(first.Path) || !File.Exists(second.Path))
+                return "no copy of the built-in sound";
+            return first.Path == second.Path ? "two clips share one copy" : null;
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
     }
 
     /// <summary>
