@@ -111,7 +111,7 @@ Clippy continuously holds the last 190 seconds of history (310 when the long cli
 | 6 (default) | ~20 MB |
 | 4 | ~13 MB |
 
-The short clip (F8, 30 s) is cut **100% from RAM in 0.001 seconds**. The long one (F9, 180 s) is stitched quickly from RAM plus the SSD cache. Total memory use stays pinned at ~50–120 MB.
+The short clip (F8, 30 s) is cut **100% from RAM in 0.001 seconds**. The long one (F9, 180 s) is stitched quickly from RAM plus the SSD cache. Total memory use stays at ~50–120 MB while recording; for the moment of saving, the size of the clip comes on top.
 
 ### HEVC (H.265) codec efficiency
 

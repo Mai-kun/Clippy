@@ -485,7 +485,7 @@ internal static class Mp4WriterSelfTest
         writer.SetParameterSets(sps, pps, vps);
         writer.SetDimensions(320, 240);
         for (var i = 0; i < pictures.Count; i++)
-            writer.AddVideoSample(pictures[i], i / 30.0, HevcNal.IsKeyframe(HevcNal.Type(pictures[i])));
+            writer.AddVideoSample([pictures[i]], i / 30.0, HevcNal.IsKeyframe(HevcNal.Type(pictures[i])));
 
         return writer.Build();
     }
