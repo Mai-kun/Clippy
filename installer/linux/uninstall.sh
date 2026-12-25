@@ -15,6 +15,8 @@ rm -f "$HOME/.local/bin/clippy"
 rm -f "$APP_DIR/Clippy" "$APP_DIR/libclippy_linux.so" "$APP_DIR/uninstall.sh" "$APP_DIR/config.example.json" \
     "$APP_DIR/LICENSE" "$APP_DIR/THIRD-PARTY-NOTICES.md"
 rmdir "$APP_DIR" 2>/dev/null || true
+# The part of the replay that is on disk, the instance lock and the command socket.
+rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/Clippy"
 
 echo "Clippy uninstalled (binaries, autostart, shortcuts removed)."
 echo "Kept untouched: clips, config.json, portal_token.txt, logs -- under $APP_DIR (and the menu icon in ~/.local/share/icons)."

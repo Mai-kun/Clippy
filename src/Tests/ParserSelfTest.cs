@@ -15,6 +15,8 @@ internal static class ParserSelfTest
         failures += Check("H264: escaped start code inside payload", H264EscapedStartCode);
         failures += Check("H264: split across chunk boundary", H264ChunkBoundary);
         failures += Check("H264: split inside a 4-byte start code", H264SplitInsideStartCode);
+        failures += Check("H264: a picture has the time of its own arrival", PictureTimes);
+        failures += Check("SPS: the size of the pictures", PictureSizes);
         failures += Check("HEVC: NAL type from the 2-byte header, IRAP = keyframe", HevcNalTypes);
         failures += Check("HEVC: parameter sets are not pictures", HevcParameterSets);
         failures += Check("HEVC: split across chunk boundary", HevcChunkBoundary);
@@ -168,6 +170,42 @@ internal static class ParserSelfTest
             return $"payload lengths wrong: {packets[0].Data.Length}, {packets[1].Data.Length}";
 
         return null;
+    }
+
+    private static string? PictureTimes()
+    {
+        var times = new List<double>();
+        var parser = new AnnexBParser();
+        for (var second = 1; second <= 3; second++)
+            parser.Append([.. Sc4, .. Nal(5, 0xAB, 0xCD)], second, (_, _, _, t) => times.Add(t));
+        parser.Flush(9, (_, _, _, t) => times.Add(t));
+        return times is [1, 2, 3] ? null : $"pictures of the seconds 1, 2 and 3 came out at {string.Join(", ", times)}";
+    }
+
+    /// <summary>Real parameter sets: two of NVENC, the rest of libx264 and libx265.</summary>
+    private static string? PictureSizes()
+    {
+        foreach (var (hevc, width, height, sps) in new[]
+        {
+            (false, 1920, 1080, "67640028ac2b200f0044fcb808800001f4000061a870000005b8d800003d0901779447c70a92"),
+            (false, 1920, 1080, "6742c02ada01e0089f970110000003001000000780f1832a"),
+            (false, 1366, 768, "6742c02ada01581879bc0440000003004"),
+            (false, 5120, 2160, "6742c03cda00500043ec0440000003004"),
+            (false, 1280, 720, "67f40020919b300a00b76022000003000200000300f01e306334"),
+            (true, 320, 240, "42010101600000030090000003000003003ca00a080f165959a4932bc05a020000030002000003003c10"),
+            (true, 1920, 1080, "42010101600000030090000003000003007ba003c0801107cb965654a4c2f0168080000003008"),
+            (true, 1366, 768, "420101016000000300900000030000030078a002b080301cde595952930bc05a020000030002000003007810"),
+            (true, 5120, 2160, "4201010160000003009000000300000300b4a000a008008716595952930bc05a020000030002000003007810"),
+        })
+        {
+            var bytes = Convert.FromHexString(sps.AsSpan(0, sps.Length & ~1));
+            var size = PictureSize.Read(bytes, hevc);
+            if (size != (width, height))
+                return $"{width}x{height} {(hevc ? "HEVC" : "H.264")} was read as {size?.ToString() ?? "nothing"}";
+            for (var length = 0; length < bytes.Length; length++)
+                PictureSize.Read(bytes.AsSpan(0, length), hevc); // must not throw
+        }
+        return PictureSize.Read(Convert.FromHexString("6742c02ada01"), hevc: false) is null ? null : "a size without the end of the set";
     }
 
     /// <summary>Builds a valid ADTS header for a frame of the given total length.</summary>

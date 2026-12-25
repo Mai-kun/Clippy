@@ -34,7 +34,11 @@ internal sealed class DiskSpooler : IDisposable
     private const double RetrySeconds = 30.0;
 
     /// <summary>Where the tail lives. Deliberately in %TEMP%: it is a cache, not user data.</summary>
+#if LINUX
+    public static string RootDirectory => Path.Combine(LinuxUserFolder.Location, "spool");
+#else
     public static string RootDirectory => Path.Combine(Path.GetTempPath(), "Clippy", "spool");
+#endif
 
     private readonly string directory;
     private readonly string streamName;

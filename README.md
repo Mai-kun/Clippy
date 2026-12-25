@@ -106,7 +106,7 @@ Clips are saved **strictly** on hotkey press. On exit (Exit in the tray menu) Cl
 
 Clippy continuously holds the last 190 seconds of history (310 when the long clip is set to 5 minutes) in a two-tier store:
 1. **RAM head (Tier 1):** only the last 32 seconds of already-encoded video stream live in memory.
-2. **Disk cache (Tier 2):** frames older than 32 seconds spill into temporary segments under `%TEMP%\Clippy\spool`. Windows deletes them as soon as Clippy ends, even if it crashes or you sign out.
+2. **Disk cache (Tier 2):** frames older than 32 seconds spill into temporary segments under `%TEMP%\Clippy\spool` (on Linux `~/.cache/Clippy/spool`). They are gone as soon as Clippy ends, even if it crashes or you sign out.
 
 | `VideoBitrateMbps` | RAM head (32 s) usage |
 |---|---|
@@ -187,6 +187,7 @@ Day to day you just click the shortcut. For automation and diagnostics:
 | `--export-at=S` `--export-dur=S` | automatically cut a clip during a test recording |
 | `--smoke` | checks devices, tray, config, updates and sound one by one, without recording (Windows) |
 | `--test-parsers`, `--test-ring`, `--test-mp4`, `--test-audio-timeline`, `--test-card`, `--test-config` | built-in self-tests for containers, the buffer, audio time stamps, the notification card, and settings with quota, logs and updates |
+| `--test-linux` | *(Linux)* built-in self-test of the Linux recorder: what it does after a failure |
 | `--test-nvenc-native` | 30-frame hardware test through direct NVENC in VRAM |
 
 ---

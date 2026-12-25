@@ -22,7 +22,7 @@ internal static class LinuxNotifications
     /// </summary>
     public static void PlayExportSaved(string customSoundPath, string tempDirectory)
     {
-        var soundPath = ResolveSoundFile(customSoundPath, tempDirectory);
+        var (soundPath, isTemporary) = ResolveSoundFile(customSoundPath, tempDirectory);
         if (soundPath is null)
             return;
 
@@ -36,7 +36,7 @@ internal static class LinuxNotifications
             }
             finally
             {
-                if (soundPath.StartsWith(tempDirectory, StringComparison.Ordinal))
+                if (isTemporary)
                     try { File.Delete(soundPath); } catch (Exception) { /* temp, transient */ }
             }
         });
@@ -69,7 +69,7 @@ internal static class LinuxNotifications
     /// The custom sound when the config points at a real file (relative paths resolve against the
     /// executable, same rule as on Windows); otherwise the embedded DefaultSound.wav.
     /// </summary>
-    private static string? ResolveSoundFile(string customSoundPath, string tempDirectory)
+    internal static (string? Path, bool IsTemporary) ResolveSoundFile(string customSoundPath, string tempDirectory)
     {
         if (!string.IsNullOrWhiteSpace(customSoundPath))
         {
@@ -77,7 +77,7 @@ internal static class LinuxNotifications
                 ? customSoundPath
                 : Path.Combine(AppContext.BaseDirectory, customSoundPath);
             if (File.Exists(candidate))
-                return candidate;
+                return (candidate, false);
             Console.WriteLine($"Export: custom sound '{customSoundPath}' does not exist; using the embedded default.");
         }
 
@@ -87,19 +87,19 @@ internal static class LinuxNotifications
             if (resource is null)
             {
                 Console.WriteLine("Export: the embedded DefaultSound.wav is missing from the build.");
-                return null;
+                return default;
             }
 
             Directory.CreateDirectory(tempDirectory);
-            var path = Path.Combine(tempDirectory, $"clippy-sound-{Environment.ProcessId}.wav");
+            var path = Path.Combine(tempDirectory, $"clippy-sound-{Guid.NewGuid():N}.wav"); // two clips can overlap
             using var file = File.Create(path);
             resource.CopyTo(file);
-            return path;
+            return (path, true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Console.WriteLine($"Export: could not materialise the notification sound ({ex.Message}).");
-            return null;
+            return default;
         }
     }
 }

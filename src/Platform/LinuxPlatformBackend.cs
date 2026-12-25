@@ -237,8 +237,15 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
             StartVideo();
 
-            if (options.WithAudio && !StartAudio())
-                Console.WriteLine("Audio: recording continues without sound.");
+            if (options.WithAudio)
+            {
+                lock (audioRestartGate)
+                {
+                    // The tray is up by now, and a click there may have been faster.
+                    if (audio is null)
+                        StartAudio();
+                }
+            }
 
             if (options.Duration is { } timeout)
             {
@@ -289,23 +296,33 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         return exitCode;
     }
 
-    private enum VideoStart
+    /// <summary>What another attempt may use while there is no picture.</summary>
+    private enum VideoRetry
     {
-        Started,
-        /// <summary>The answer was no, and it stands until "Select Screen" or a restart.</summary>
-        Cancelled,
-        /// <summary>Worth another attempt later.</summary>
-        Failed,
+        /// <summary>The portal, with the X display in the meantime.</summary>
+        Portal,
+        /// <summary>The X display only: the portal would show its monitor picker again, out of nowhere.</summary>
+        DisplayOnly,
+        /// <summary>Nothing. The user has said no, and that stands until "Select Screen" or a restart.</summary>
+        Nothing,
     }
 
     private static string PortalTokenPath => Path.Combine(AppContext.BaseDirectory, "portal_token.txt");
 
     /// <summary>
+    /// There the X display shows the windows of X programs on a black screen, and mostly just the black
+    /// screen. Such a recording passes every check and is worthless, so there is none.
+    /// </summary>
+    private static readonly bool OnWayland =
+        !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")) ||
+        Environment.GetEnvironmentVariable("XDG_SESSION_TYPE") == "wayland";
+
+    /// <summary>
     /// Opens the portal capture, with a retry in the background when that fails. A failure on the
     /// first second after boot -- before the portal has finished waking -- is the normal case for an
-    /// autostarted recorder, not an error to die on: the X display is captured directly meanwhile,
-    /// and the portal takes over when it answers. Only the USER ends the retrying, by dismissing the
-    /// monitor picker.
+    /// autostarted recorder, not an error to die on: on X11 the display is captured directly
+    /// meanwhile, and the portal takes over when it answers. Only the USER ends the retrying, by
+    /// dismissing the monitor picker.
     /// </summary>
     private void StartVideo(bool pickAgain = false)
     {
@@ -316,20 +333,15 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             Console.WriteLine("Video: the monitor picker is already open.");
             return;
         }
-        VideoStart result;
         try
         {
-            result = OpenPortalVideo(pickAgain);
+            // A picker that was closed while this one waited has settled the matter.
+            if (pickAgain || videoRetry == VideoRetry.Portal)
+                OpenPortalVideo(pickAgain);
         }
         finally
         {
             Monitor.Exit(portalGate);
-        }
-
-        lock (videoRestartGate)
-        {
-            if (result == VideoStart.Failed && sessionFd is null)
-                ScheduleVideoRetry();
         }
     }
 
@@ -338,7 +350,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// now. That is replaced only once the new session is there, so a dismissed picker or a portal
     /// that is still down costs nothing.
     /// </summary>
-    private VideoStart OpenPortalVideo(bool pickAgain)
+    private void OpenPortalVideo(bool pickAgain)
     {
         LinuxPortal? opened = null;
         LinuxPortal.Session session;
@@ -353,23 +365,18 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             opened?.Dispose();
             lock (videoRestartGate)
             {
-                if (disposed)
-                    return VideoStart.Cancelled;
-                if (sessionDead)
-                    CloseSession();
+                if (disposed || sessionFd is not null)
+                    return; // the session from before goes on
 
-                var closed = ex as LinuxPortal.PickerClosedException;
-                if (video is null)
-                {
-                    // Dismissing the picker means "do not record my screen", so nothing else is
-                    // captured in its place. An unanswered one means nobody was there.
-                    if (closed is { Dismissed: true })
-                        Console.WriteLine("Video: recording continues without video until 'Select Screen' or a restart.");
-                    else
-                        StartDirectVideo();
-                }
-                return closed is null ? VideoStart.Failed : VideoStart.Cancelled;
+                // Dismissing the picker means "do not record my screen", so nothing else is captured in
+                // its place. An unanswered one means nobody was there.
+                if (ex is LinuxPortal.PickerClosedException closed)
+                    videoRetry = closed.Dismissed && video is null ? VideoRetry.Nothing : VideoRetry.DisplayOnly;
+                if (video is null && videoRetry != VideoRetry.Nothing)
+                    StartDirectVideo();
+                ScheduleVideoRetry();
             }
+            return;
         }
 
         lock (videoRestartGate)
@@ -378,7 +385,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             {
                 opened.Dispose();
                 LinuxDbus.close(session.PipeWireFd);
-                return VideoStart.Cancelled;
+                return;
             }
 
             CloseSession();
@@ -392,17 +399,23 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             if (StartSessionVideo())
             {
                 lastVideoStart = Environment.TickCount64;
-                return VideoStart.Started;
+                videoRetry = VideoRetry.Portal;
+                sessionsWithoutPipeline = 0;
+                new Thread(() => WatchSession(opened)) { IsBackground = true, Name = "clippy-portal-session" }.Start();
+                return;
             }
 
             CloseSession();
             StartDirectVideo();
-            // Every further attempt interrupts the direct capture, so a machine that cannot encode
-            // the portal's stream at all is left alone after a few.
-            if (++sessionsWithoutPipeline < 3)
-                return VideoStart.Failed;
-            Console.WriteLine("Video: the portal's stream cannot be recorded here; staying with the X display.");
-            return VideoStart.Cancelled;
+            // Every further attempt interrupts the direct capture, so a machine that cannot encode the
+            // portal's stream at all is left alone after a few. Without that capture there is nothing to
+            // interrupt, but the portal must be able to answer without the picker.
+            if (++sessionsWithoutPipeline >= 3 && (video is not null || !LinuxPortal.HasRestoreToken(PortalTokenPath)))
+            {
+                Console.WriteLine("Video: the portal's stream cannot be recorded here; it is not asked again.");
+                videoRetry = VideoRetry.DisplayOnly;
+            }
+            ScheduleVideoRetry();
         }
     }
 
@@ -416,25 +429,44 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (sessionFd is { } fd)
             LinuxDbus.close(fd);
         sessionFd = null;
-        sessionDead = false;
     }
 
     /// <summary>
-    /// One attempt after a pause of 3, 6, 12 ... 60 s. The next one is only scheduled when this one
-    /// has ended, so a slow portal cannot collect waiting callbacks. The pause starts over once the
-    /// capture has held for five minutes. Under videoRestartGate.
+    /// One attempt after a pause of 3, 6, 12 ... 60 s, if there is anything left to try. The next one
+    /// is only scheduled when this one has ended, so a slow portal cannot collect waiting callbacks.
+    /// The pause starts over once the capture has held for five minutes. Under videoRestartGate.
     /// </summary>
     private void ScheduleVideoRetry()
     {
         if (disposed)
             return;
+        videoRetryTimer?.Dispose();
+        videoRetryTimer = null;
+
+        if (videoRetry == VideoRetry.Nothing || (videoRetry == VideoRetry.DisplayOnly && (video is not null || OnWayland)))
+        {
+            if (video is null)
+            {
+                Console.WriteLine("Video: recording continues without video until 'Select Screen' or a restart.");
+                noVideoReason = "Choose a screen in the tray: Select Screen";
+                NotificationCenter.NotRecording(noVideoReason);
+            }
+            return;
+        }
+
         if (Environment.TickCount64 - lastVideoStart > 5 * 60_000 && lastVideoStart != 0)
         {
             videoRetries = 0;
             lastVideoStart = 0;
         }
+        if (video is null)
+        {
+            noVideoReason = "The screen capture is restarting";
+            // Not at once: during a login the first attempts usually fail.
+            if (videoRetries == 3)
+                NotificationCenter.NotRecording("The screen capture does not start, still trying");
+        }
         var delay = TimeSpan.FromSeconds(Math.Min(60, 3 << Math.Min(videoRetries++, 5)));
-        videoRetryTimer?.Dispose();
         videoRetryTimer = new Timer(_ => RetryVideo(), null, delay, Timeout.InfiniteTimeSpan);
     }
 
@@ -442,15 +474,30 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     {
         try
         {
+            // The desktop refuses to be recorded behind its lock screen. Asked every few seconds without
+            // a longer and longer pause, the recording is back right after the unlock.
+            var locked = LinuxPortal.IsScreenLocked();
             lock (videoRestartGate)
             {
-                if (disposed || stopped.IsSet || (sessionFd is not null && !sessionDead))
+                if (disposed || stopped.IsSet)
                     return;
+                if (locked)
+                {
+                    videoRetries = 0;
+                    ScheduleVideoRetry();
+                    return;
+                }
+                if (sessionFd is not null || videoRetry == VideoRetry.DisplayOnly)
+                {
+                    if (video is null && RestartVideo())
+                        Console.WriteLine("Video: the capture is running again.");
+                    return;
+                }
             }
             StartVideo();
             lock (videoRestartGate)
             {
-                if (sessionFd is not null && !sessionDead)
+                if (sessionFd is not null)
                     Console.WriteLine("Video: the portal answered; its screen capture is running.");
             }
         }
@@ -461,10 +508,37 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
     }
 
+    /// <summary>Builds the capture again from the source it had. Under videoRestartGate.</summary>
+    private bool RestartVideo()
+    {
+        if (sessionFd is not null ? StartSessionVideo() : StartDirectVideo())
+            return true;
+        // The connection to PipeWire may be what is broken, and with a token a new one costs nothing.
+        if (sessionFd is not null && LinuxPortal.HasRestoreToken(PortalTokenPath))
+            CloseSession();
+        ScheduleVideoRetry();
+        return false;
+    }
+
     /// <summary>
-    /// PipeWire or the compositor was restarted under the capture. With a restore token the portal
-    /// opens a new session without asking. Without one it would show the picker out of nowhere, over
-    /// whatever the user is doing, so that is left to them. Runs on a pipeline thread, which
+    /// The session has ended without the user's doing. With a restore token the portal opens a new one
+    /// without asking. Without one it would show the picker out of nowhere, over whatever the user is
+    /// doing, so that is left to them. Under videoRestartGate.
+    /// </summary>
+    private void ReplaceSession()
+    {
+        CloseSession();
+        if (!LinuxPortal.HasRestoreToken(PortalTokenPath))
+        {
+            Console.WriteLine("Video: the portal would have to ask for the monitor again.");
+            videoRetry = VideoRetry.DisplayOnly;
+            StartDirectVideo();
+        }
+        ScheduleVideoRetry();
+    }
+
+    /// <summary>
+    /// PipeWire or the compositor was restarted under the capture. Runs on a pipeline thread, which
     /// videoRestartGate must not wait for, hence the hand-over.
     /// </summary>
     private void OnSessionLost(LinuxVideoPipeline lost) => ThreadPool.QueueUserWorkItem(_ =>
@@ -473,17 +547,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         {
             lock (videoRestartGate)
             {
-                if (disposed || video != lost)
-                    return;
-                if (LinuxPortal.HasRestoreToken(PortalTokenPath))
-                {
-                    sessionDead = true;
-                    ScheduleVideoRetry();
-                    return;
-                }
-                CloseSession();
-                Console.WriteLine("Video: the portal would have to ask for the monitor again; use 'Select Screen' to record it.");
-                StartDirectVideo();
+                if (!disposed && video == lost)
+                    ReplaceSession();
             }
         }
         catch (Exception ex)
@@ -491,6 +556,49 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             Console.WriteLine($"Video: could not replace the lost portal session ({ex.Message}).");
         }
     });
+
+    /// <summary>
+    /// Waits for the desktop to end the session. It does that when the screen is locked, and then the
+    /// capture has to come back by itself; and when the user stops the sharing in the desktop's own
+    /// panel, and then it must not.
+    /// </summary>
+    private void WatchSession(LinuxPortal watched)
+    {
+        try
+        {
+            var userStopped = watched.WaitClosed();
+            lock (videoRestartGate)
+            {
+                if (disposed || portal != watched)
+                    return; // closed from here
+            }
+            if (userStopped)
+            {
+                // The lock screen ends the session a moment before it says that it is up.
+                Thread.Sleep(1000);
+                userStopped = !LinuxPortal.IsScreenLocked();
+            }
+            lock (videoRestartGate)
+            {
+                if (disposed || portal != watched)
+                    return;
+                if (!userStopped)
+                {
+                    Console.WriteLine("Video: the lock screen or the end of the portal has closed the screen share.");
+                    ReplaceSession();
+                    return;
+                }
+                Console.WriteLine("Video: the screen share was stopped in the desktop.");
+                CloseSession();
+                videoRetry = VideoRetry.Nothing;
+                ScheduleVideoRetry();
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Video: could not react to the end of the portal session ({ex.Message}).");
+        }
+    }
 
     /// <summary>Starts the capture of the portal session that is already open.</summary>
     private bool StartSessionVideo()
@@ -510,10 +618,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     /// <summary>
     /// The portal-free last resort: the X display captured straight into the same two-path
-    /// pipeline (ximagesrc, then ffmpeg x11grab). False only when even that refused.
+    /// pipeline (ximagesrc, then ffmpeg x11grab). False on Wayland, or when even that refused.
     /// </summary>
     private bool StartDirectVideo()
     {
+        if (OnWayland)
+            return false;
         runningEncoding = CurrentEncoding;
         video = new LinuxVideoPipeline(stopwatch);
         if (!video.StartDirect(config, logsDirectory, videoHistory!))
@@ -526,24 +636,15 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         return true;
     }
 
-    private bool StartAudio()
+    /// <summary>Under audioRestartGate.</summary>
+    private void StartAudio()
     {
+        if (stopped.IsSet)
+            return; // the tray's thread, while the recorder is leaving
         audio = new LinuxAudioPipeline(stopwatch);
-        var monitor = LinuxAudioPipeline.ResolveMonitorSource(config.AudioDevice);
-        // The microphone rides on the same track only when the config asks for it, and the
-        // pipeline itself rolls back to system-sound-only when the mic will not open.
-        var mic = config.RecordMicrophone
-            ? LinuxAudioPipeline.ResolveMicSource(config.MicrophoneDevice)
-            : null;
-        if (config.RecordMicrophone && mic is null)
-            Console.WriteLine("Audio: RecordMicrophone is on, but no usable microphone was found; recording the system sound only.");
-        if (!audio.Start(monitor, mic, logsDirectory, audioRing!))
-        {
-            audio.Dispose();
-            audio = null;
-            return false;
-        }
-        return true;
+        // The microphone rides on the same track, and only when the config asks for it.
+        if (!audio.Start(config.AudioDevice, config.RecordMicrophone ? config.MicrophoneDevice : null, logsDirectory, audioRing!))
+            Console.WriteLine("Audio: recording goes on without sound until the capture starts.");
     }
 
     private void OnCancel(object? sender, ConsoleCancelEventArgs eventArgs)
@@ -562,9 +663,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// The single entry point every trigger funnels into. The IPC path needs the saved file's path
     /// back (the CLI prints it), so the export runs on the caller's thread under the export gate;
     /// evdev and signal threads get the same treatment and simply drop the return value. A request
-    /// that arrives while an export is running is refused, never queued -- the Windows hotkey
-    /// worker behaves the same way, and a queue would silently turn ten key presses into ten
-    /// delayed exports of the same window.
+    /// that arrives from somewhere else while an export is running is refused, never queued: a queue
+    /// would silently turn ten key presses into ten delayed exports of the same window.
     /// </summary>
     private string HandleTrigger(LinuxHotkeyService.Trigger trigger)
     {
@@ -587,7 +687,10 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         lock (exportGate)
         {
             if (exporting)
+            {
+                NotSaved("Another clip is being saved");
                 return "ERR busy: an export is already running";
+            }
             exporting = true;
         }
 
@@ -630,7 +733,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (video is not { Sps: not null, Pps: not null } || videoRing is null || videoHistory is null)
         {
             Console.WriteLine("Export: nothing to export yet (recorder not started or no SPS/PPS seen).");
-            return NotSaved("Recording has not started yet");
+            return NotSaved(video is null ? noVideoReason : "Recording has not started yet");
         }
 
         // Snapshot the clock first, then both slices. Slice copies, so the packets stay valid even
@@ -980,19 +1083,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             if (video is not null && runningEncoding == CurrentEncoding)
                 return;
 
-            var direct = sessionFd is null && video is not null;
-            video?.Dispose();
-            video = null;
-
-            if (!direct && sessionFd is null)
+            if (video is null && sessionFd is null)
             {
                 Console.WriteLine("Video: settings saved; they apply when the capture starts.");
                 return;
             }
 
-            if (direct ? !StartDirectVideo() : !StartSessionVideo())
+            video?.Dispose();
+            video = null;
+            if (!RestartVideo())
             {
-                Console.WriteLine("Video: the restarted pipeline failed; recording continues without video.");
+                Console.WriteLine("Video: the restarted pipeline failed; recording continues without video for now.");
                 return;
             }
             Console.WriteLine($"Video: restarted [{(config.UseHevc ? "HEVC" : "H.264")}] at {bitrateMbps} Mbit/s " +
@@ -1012,8 +1113,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// <summary>Guards the capture and everything below. Never held while the portal waits for the user.</summary>
     private readonly object videoRestartGate = new();
     private bool disposed;
-    private bool sessionDead; // the session is still open here, but its stream will not come back
+    private VideoRetry videoRetry;
     private int videoRetries;
+    private string noVideoReason = "Recording has not started yet"; // for a trigger while video is null
     private long lastVideoStart;
     private int sessionsWithoutPipeline;
     private int? sessionFd;
@@ -1062,7 +1164,13 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     {
         try
         {
-            sessionsWithoutPipeline = 0; // an explicit wish is worth a fresh start
+            lock (videoRestartGate)
+            {
+                // An explicit wish is worth a fresh start.
+                sessionsWithoutPipeline = 0;
+                videoRetries = 0;
+                videoRetry = VideoRetry.Portal;
+            }
             StartVideo(pickAgain: true);
         }
         catch (Exception ex)
@@ -1209,8 +1317,11 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         presenter = null;
         NotificationCenter.SetPresenter(null);
         tray = null;
-        audio?.Dispose();
-        audio = null;
+        lock (audioRestartGate)
+        {
+            audio?.Dispose();
+            audio = null;
+        }
         video?.Dispose(); // outside the gate: this is what cuts short a start that is holding it
         lock (videoRestartGate)
         {

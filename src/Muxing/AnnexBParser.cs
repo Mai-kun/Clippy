@@ -38,6 +38,12 @@ internal sealed class AnnexBParser
     private int? pendingNalStart;
 
     /// <summary>
+    /// When that NAL began to arrive. It is only known to be complete once the next one begins, and on a
+    /// still screen that can be a second later.
+    /// </summary>
+    private double pendingNalSeconds;
+
+    /// <summary>
     /// Feeds a chunk of stdout bytes and emits every NAL that became complete directly as a ReadOnlySpan.
     /// The capture clock is stamped on arrival at this parser, never read back from the stream, so no
     /// ffmpeg-internal decision (encoder delay, bitrate guess, container rewrite) can influence it.
@@ -75,7 +81,7 @@ internal sealed class AnnexBParser
         }
         else
         {
-            EmitNal(startOffset.Value, pendingLength - startOffset.Value, emit, captureSeconds);
+            EmitNal(startOffset.Value, pendingLength - startOffset.Value, emit, pendingNalSeconds);
         }
 
         pendingLength = 0;
@@ -105,6 +111,7 @@ internal sealed class AnnexBParser
                 }
 
                 pendingNalStart = start.PayloadOffset;
+                pendingNalSeconds = captureSeconds;
             }
 
             var next = FindStartCode(pendingNalStart.Value);
@@ -114,7 +121,7 @@ internal sealed class AnnexBParser
             // The NAL ends where the next delimiter BEGINS, not where its payload begins: for the
             // 4-byte form those differ by the extra trailing zero, and using PayloadOffset here would
             // swallow the start code into the previous NAL.
-            EmitNal(pendingNalStart.Value, next.Index - pendingNalStart.Value, emit, captureSeconds);
+            EmitNal(pendingNalStart.Value, next.Index - pendingNalStart.Value, emit, pendingNalSeconds);
 
             // Re-anchor so the buffer begins with the next delimiter.
             var remaining = pendingLength - next.Index;

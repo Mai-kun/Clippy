@@ -288,7 +288,7 @@ jobs:
           test -x publish-linux/Clippy || { echo "publish-linux/Clippy is missing"; exit 1; }
           # The same selftests the Windows binary passes: they run against the published
           # native binary, so AOT trimming shows up here too.
-          for t in --test-parsers --test-ring --test-mp4 --test-audio-timeline --test-card --test-config; do
+          for t in --test-parsers --test-ring --test-mp4 --test-audio-timeline --test-card --test-config --test-linux; do
             ./publish-linux/Clippy "$t"
             if [ $? -ne 0 ]; then echo "$t failed"; exit 1; fi
             echo "ok  $t"

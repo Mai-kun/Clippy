@@ -1,0 +1,654 @@
+#if LINUX
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Clippy;
+
+/// <summary>
+/// The Linux backend's own rules, as far as they need neither a desktop nor a sound server: what is
+/// tried again after a failure, and what is given up.
+/// </summary>
+internal static partial class LinuxSelfTest
+{
+    public static int Run()
+    {
+        var failures = 0;
+        failures += Check("supervisor: a first build that fails is tried again", FailedFirstBuildIsRetried);
+        failures += Check("supervisor: a caller with a fallback gets its answer at once", FailedFirstBuildIsFinal);
+        failures += Check("dbus: a slow handshake is waited for, a dead one is given up", BusHandshake);
+        failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
+        failures += Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
+        failures += Check("portal: the lock screen is recognised", LockScreen);
+        failures += Check("ipc: clients of this and of an earlier version reach each other's recorder", CommandSocket);
+        failures += Check("hotkeys: the portal's shortcuts save clips, and come back with a new portal", PortalKeys);
+        failures += Check("hotkeys: SIGUSR1 and SIGUSR2 save a clip on an ordinary thread", SignalsSaveClips);
+        failures += Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
+        failures += Check("overlay: a card is shown, also after the X server was started again", OverlayCard);
+        failures += Check("sound: only the copy of the built-in one is deleted after playing", SoundFiles);
+        failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
+
+        Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
+        return failures;
+    }
+
+    private static int Check(string name, Func<string?> test)
+    {
+        try
+        {
+            var error = test();
+            Console.WriteLine(error is null ? $"[ OK ] {name}" : $"[FAIL] {name}: {error}");
+            return error is null ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static string? FailedFirstBuildIsRetried()
+    {
+        var builds = 0;
+        var teardowns = 0;
+        using var running = new ManualResetEventSlim();
+        var supervisor = new LinuxPipelineSupervisor("Test", () =>
+        {
+            if (++builds == 1)
+                return false;
+            running.Set();
+            return true;
+        }, () => teardowns++);
+
+        if (supervisor.Start(keepTrying: true))
+            return "the failed build was reported as running";
+        if (!running.Wait(10_000))
+            return "it was never built again";
+        supervisor.Stop();
+        return builds == 2 && teardowns == 2 ? null : $"{builds} builds and {teardowns} teardowns instead of 2 and 2";
+    }
+
+    private static string? FailedFirstBuildIsFinal()
+    {
+        var builds = 0;
+        var supervisor = new LinuxPipelineSupervisor("Test", () => { builds++; return false; }, () => { });
+        var started = supervisor.Start();
+        Thread.Sleep(2500); // the first retry would come after 2 s
+        supervisor.Stop();
+        return !started && builds == 1 ? null : $"started: {started}, builds: {builds}";
+    }
+
+    private static string? SoundFiles()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
+        try
+        {
+            var custom = Path.Combine(folder, "ding.wav");
+            File.WriteAllText(custom, "");
+            if (LinuxNotifications.ResolveSoundFile(custom, folder) != (custom, false))
+                return "a sound of the user's in the folder for temporary files counts as ours";
+            var first = LinuxNotifications.ResolveSoundFile("", folder);
+            var second = LinuxNotifications.ResolveSoundFile("", folder);
+            if (!first.IsTemporary || !File.Exists(first.Path) || !File.Exists(second.Path))
+                return "no copy of the built-in sound";
+            return first.Path == second.Path ? "two clips share one copy" : null;
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Runs the real fallbacks against a display that does not exist, with whatever this machine has of
+    /// gst and ffmpeg: every one of them has to end in a plain no.
+    /// </summary>
+    private static string? MissingDisplayIsReported()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
+        var display = Environment.GetEnvironmentVariable("DISPLAY");
+        Environment.SetEnvironmentVariable("DISPLAY", ":4711");
+        try
+        {
+            var ring = new RingBuffer(LinuxVideoPipeline.RamHeadSeconds, isVideo: true);
+            var pipeline = new LinuxVideoPipeline(Stopwatch.StartNew());
+            var started = true;
+            var start = new Thread(() => started = pipeline.StartDirect(new ClippyConfig(), folder, new LinuxVideoHistory(ring, null)))
+            {
+                IsBackground = true,
+            };
+            start.Start();
+            var ended = start.Join(30_000);
+            pipeline.Dispose();
+            start.Join();
+            return !ended ? "still trying after 30 s" : started ? "reported as running" : null;
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DISPLAY", display);
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>The bus side of the handshake, with a pause before every line.</summary>
+    private static void AnswerHandshake(Socket listener, int pauseMs)
+    {
+        using var client = listener.Accept();
+        using var stream = new NetworkStream(client);
+        using var reader = new StreamReader(stream, Encoding.ASCII);
+        foreach (var answer in new[] { "OK 0123456789abcdef\r\n", "AGREE_UNIX_FD\r\n" })
+        {
+            reader.ReadLine();
+            Thread.Sleep(pauseMs);
+            stream.Write(Encoding.ASCII.GetBytes(answer));
+        }
+        while (reader.Read() >= 0) { } // until the other side hangs up
+    }
+
+    private static string? WithFakeBus(int pauseMs, Func<string?> test)
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
+        var address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
+        try
+        {
+            using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            listener.Bind(new UnixDomainSocketEndPoint(Path.Combine(folder, "bus")));
+            listener.Listen();
+            Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", $"unix:path={folder}/bus,guid=0123");
+            _ = Task.Run(() => AnswerHandshake(listener, pauseMs));
+            return test();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", address);
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private static string? BusHandshake()
+    {
+        var slow = WithFakeBus(pauseMs: 600, () =>
+        {
+            LinuxDbus.Connect().Dispose();
+            return null;
+        });
+        if (slow is not null)
+            return slow;
+        return WithFakeBus(pauseMs: 60_000, () =>
+        {
+            try
+            {
+                LinuxDbus.Connect().Dispose();
+                return "a silent bus passed for a connected one";
+            }
+            catch (TimeoutException)
+            {
+                return null;
+            }
+        });
+    }
+
+    private static string? BusCloseEndsWait() => WithFakeBus(pauseMs: 0, () =>
+    {
+        var bus = LinuxDbus.Connect();
+        var wait = Task.Run(() =>
+        {
+            try { bus.WaitForSignal("some.Interface", "/", int.MaxValue); return "a signal out of nowhere"; }
+            catch (IOException) { return null; }
+        });
+        if (wait.Wait(300))
+            return $"the wait ended by itself ({wait.Result})";
+        bus.Dispose();
+        bus.Dispose(); // a second time does nothing
+        return wait.Wait(2000) ? wait.Result : "still waiting";
+    });
+
+    /// <summary>A real message bus of this test's own, or null on a machine without dbus-daemon.</summary>
+    private sealed class PrivateBus : IDisposable
+    {
+        private readonly string? address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
+        private readonly Process daemon;
+
+        public string Folder { get; }
+
+        private PrivateBus(string folder, Process daemon)
+        {
+            (Folder, this.daemon) = (folder, daemon);
+            Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", $"unix:path={folder}/bus");
+        }
+
+        public static PrivateBus? Start()
+        {
+            var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
+            try
+            {
+                var daemon = Process.Start("dbus-daemon", ["--session", "--nofork", $"--address=unix:path={folder}/bus"]);
+                for (var i = 0; i < 100 && !File.Exists($"{folder}/bus"); i++)
+                    Thread.Sleep(50);
+                return new PrivateBus(folder, daemon);
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine("[SKIP] there is no dbus-daemon here");
+                Directory.Delete(folder);
+                return null;
+            }
+        }
+
+        public void Dispose()
+        {
+            Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", address);
+            daemon.Kill();
+            daemon.WaitForExit(5000);
+            daemon.Dispose();
+            Directory.Delete(Folder, recursive: true);
+        }
+    }
+
+    [LibraryImport("libc")]
+    private static partial int kill(int process, int signal);
+
+    private static string? SignalsSaveClips()
+    {
+        var saved = new List<LinuxHotkeyService.Trigger>();
+        using var service = new LinuxHotkeyService(trigger =>
+        {
+            lock (saved)
+                saved.Add(trigger);
+            return "OK";
+        }, new ClippyConfig());
+        service.StartSignals();
+        kill(Environment.ProcessId, 10);
+        Thread.Sleep(500);
+        kill(Environment.ProcessId, 12);
+        Thread.Sleep(500);
+        lock (saved)
+            return string.Join(", ", saved) is var got and not "Short, Long" ? $"saved: {got}" : null;
+    }
+
+    // The runtime keeps an environment of its own, and Xlib reads the one of the C library.
+    [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int setenv(string name, string value, int overwrite);
+
+    [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int unsetenv(string name);
+
+    [LibraryImport("libX11.so.6")]
+    private static partial byte XKeysymToKeycode(nint display, nuint keysym);
+
+    [LibraryImport("libX11.so.6")]
+    private static partial int XSync(nint display, int discard);
+
+    [LibraryImport("libXtst.so.6")]
+    private static partial int XTestFakeKeyEvent(nint display, uint keycode, int isPress, nuint delay);
+
+    /// <summary>
+    /// An X server without a screen, reached over the loopback address, because the folder for the
+    /// socket files belongs to the desktop.
+    /// </summary>
+    private sealed class PrivateDisplay : IDisposable
+    {
+        private readonly string? previous = Environment.GetEnvironmentVariable("DISPLAY");
+        private readonly Process server;
+
+        private PrivateDisplay(Process server)
+        {
+            this.server = server;
+            server.ErrorDataReceived += (_, _) => { };
+            server.BeginErrorReadLine();
+            setenv("DISPLAY", $"127.0.0.1:{server.StandardOutput.ReadLine()}", 1);
+        }
+
+        public static PrivateDisplay? Start()
+        {
+            try
+            {
+                return new PrivateDisplay(Process.Start(
+                    new ProcessStartInfo("Xvfb", ["-displayfd", "1", "-nolisten", "unix", "-listen", "tcp"])
+                    {
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                    })!);
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine("[SKIP] there is no Xvfb here");
+                return null;
+            }
+        }
+
+        /// <summary>Makes the server hang up on everybody and begin anew.</summary>
+        public void Restart()
+        {
+            kill(server.Id, 1);
+            Thread.Sleep(2000);
+        }
+
+        public void Dispose()
+        {
+            if (previous is null)
+                unsetenv("DISPLAY");
+            else
+                setenv("DISPLAY", previous, 1);
+            server.Kill();
+            server.WaitForExit(5000);
+            server.Dispose();
+        }
+    }
+
+    private static string? X11Keys()
+    {
+        if (!NativeLibrary.TryLoad("libXtst.so.6", out _))
+        {
+            Console.WriteLine("[SKIP] there is no libXtst here to press keys with");
+            return null;
+        }
+        using var display = PrivateDisplay.Start();
+        if (display is null)
+            return null;
+
+        const nuint f8 = 0xFFC5, f9 = 0xFFC6, leftShift = 0xFFE1;
+        var saved = 0;
+        using var service = new LinuxHotkeyService(_ => $"clip {Interlocked.Increment(ref saved)}", new ClippyConfig());
+        service.WatchX11();
+        Thread.Sleep(1000); // for the grabs
+
+        var keyboard = LinuxX11.TryOpenDisplay();
+        void Key(nuint key, bool down)
+        {
+            XTestFakeKeyEvent(keyboard, XKeysymToKeycode(keyboard, key), down ? 1 : 0, 0);
+            XSync(keyboard, 0);
+        }
+        string? PressAndCount(string how, int holdMs, bool shift, int expected)
+        {
+            if (shift)
+                Key(leftShift, true);
+            Key(f8, true);
+            Thread.Sleep(holdMs);
+            Key(f8, false);
+            if (shift)
+                Key(leftShift, false);
+            Thread.Sleep(500);
+            return saved == expected ? null : $"{saved} clips instead of {expected} after {how}";
+        }
+
+        var error = PressAndCount("one press", 50, false, 1)
+            ?? PressAndCount("a key held for two seconds", 2000, false, 2)
+            ?? PressAndCount("a press with Shift", 50, true, 3);
+        if (error is not null)
+            return error;
+
+        // F9 comes down before F8 is up again, and its release goes to whatever program has the focus.
+        Key(f8, true);
+        Key(f9, true);
+        Key(f8, false);
+        Key(f9, false);
+        Thread.Sleep(3000);
+        Key(f9, true);
+        Key(f9, false);
+        Thread.Sleep(500);
+        if (saved != 6)
+            return $"{saved} clips instead of 6 after F9 was pressed during F8 and once more";
+
+        display.Restart();
+        keyboard = LinuxX11.TryOpenDisplay();
+        return PressAndCount("a press on the new server", 50, false, 7);
+    }
+
+    private static string? OverlayCard()
+    {
+        using var display = PrivateDisplay.Start();
+        if (display is null)
+            return null;
+
+        using (var card = new LinuxOverlayNotification())
+        {
+            card.Start();
+            if (!card.IsReady)
+            {
+                Console.WriteLine("[SKIP] the card cannot be drawn here, see above");
+                return null;
+            }
+        }
+
+        // The hotkeys, the capture and the updater each report from a thread of their own.
+        using (var shared = new LinuxNotificationPresenter(() => new ClippyConfig { NotificationType = "overlay" }))
+        {
+            var senders = Enumerable.Range(0, 4).Select(_ => new Thread(() =>
+                shared.ShowOrUpdate(new NotificationPayload { Title = "Test", Subtitle = "card", HoldMs = 500 }))).ToList();
+            senders.ForEach(sender => sender.Start());
+            senders.ForEach(sender => sender.Join());
+            var cards = Directory.GetDirectories("/proc/self/task")
+                .Count(task => File.ReadAllText(Path.Combine(task, "comm")).Trim() == "clippy-overlay");
+            if (cards != 1)
+                return $"{cards} cards instead of 1 for four threads";
+        }
+
+        const int isViewable = 2;
+        // Its connection is the one that notices the end of the server; a card between two shows is idle.
+        using var service = new LinuxHotkeyService(_ => "", new ClippyConfig());
+        service.WatchX11();
+        using var presenter = new LinuxNotificationPresenter(() => new ClippyConfig { NotificationType = "overlay" });
+        int ShowCard()
+        {
+            presenter.ShowOrUpdate(new NotificationPayload { Title = "Test", Subtitle = "card", HoldMs = 500 });
+            Thread.Sleep(700);
+            return LinuxOverlayProbe.GetMapState();
+        }
+
+        if (ShowCard() != isViewable)
+            return "no card";
+        Thread.Sleep(3000);
+        if (LinuxOverlayProbe.GetMapState() != LinuxOverlayProbe.IsUnmapped)
+            return "the card did not go away";
+        display.Restart();
+        return ShowCard() == isViewable ? null : "no card on the new server";
+    }
+
+    private static byte[] Body(Action<DbusWriter> write)
+    {
+        var writer = new DbusWriter();
+        write(writer);
+        return writer.ToBytes();
+    }
+
+    private static void Own(LinuxDbus bus, string name) =>
+        bus.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su",
+            w => { w.WriteString(name); w.UInt32(0); }, 5000);
+
+    private static string? CommandSocket()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
+        var paths = LinuxHotkeyService.SocketPaths;
+        var own = Path.Combine(folder, "own", "ipc.sock");
+        var former = Path.Combine(folder, "former.sock");
+        Directory.CreateDirectory(Path.Combine(folder, "own"));
+        try
+        {
+            LinuxHotkeyService.SocketPaths = [own, former];
+            var service = new LinuxHotkeyService(trigger => $"OK {trigger}", new ClippyConfig());
+            service.StartIpc();
+            LinuxHotkeyService.SocketPaths = [own, "/nowhere"];
+            if (LinuxHotkeyService.SendCommand("SHORT") != "Short")
+                return "no answer to a client of this version";
+            LinuxHotkeyService.SocketPaths = [former, "/nowhere"];
+            if (LinuxHotkeyService.SendCommand("LONG") != "Long")
+                return "no answer to a client of an earlier version";
+            LinuxHotkeyService.SocketPaths = [own, former];
+            service.Dispose();
+            if (Directory.GetFileSystemEntries(folder, "*.sock", SearchOption.AllDirectories) is [var left, ..])
+                return $"{left} was left behind";
+
+            LinuxHotkeyService.SocketPaths = [former, "/nowhere"];
+            using var earlier = new LinuxHotkeyService(trigger => $"OK {trigger}", new ClippyConfig());
+            earlier.StartIpc();
+            LinuxHotkeyService.SocketPaths = [own, former];
+            return LinuxHotkeyService.SendCommand("SHORT") == "Short" ? null : "no answer from a recorder of an earlier version";
+        }
+        finally
+        {
+            LinuxHotkeyService.SocketPaths = paths;
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private static readonly Dictionary<string, (string, Action<DbusWriter>)> nothing = [];
+
+    /// <summary>
+    /// Serves a portal's CreateSession on the bus. The bus numbers its connections, and the client is
+    /// expected to be the next one after this.
+    /// </summary>
+    private static Func<Dictionary<string, DbusValue>, Action<DbusWriter>, byte[]> ServeSessions(
+        LinuxDbus desktop, string interfaceName, string sessionPath)
+    {
+        var client = $"1_{int.Parse(desktop.Hello().Split('.')[1]) + 1}";
+        byte[] Answer(Dictionary<string, DbusValue> options, Action<DbusWriter> writeResults)
+        {
+            var request = $"/org/freedesktop/portal/desktop/request/{client}/{options["handle_token"].String}";
+            desktop.SendSignal(request, "org.freedesktop.portal.Request", "Response", "ua{sv}",
+                w => { w.UInt32(0); writeResults(w); });
+            return Body(w => w.ObjectPath(request));
+        }
+        desktop.AddMethodHandler("/org/freedesktop/portal/desktop", interfaceName, "CreateSession",
+            body => Answer(body.ReadStringVariantDict(), w =>
+                w.WriteOptionsDict(new Dictionary<string, (string, Action<DbusWriter>)>
+                {
+                    ["session_handle"] = ("s", v => v.WriteString(sessionPath)),
+                })), "o");
+        return Answer;
+    }
+
+    private static string? PortalKeys()
+    {
+        using var bus = PrivateBus.Start();
+        if (bus is null)
+            return null;
+
+        const string shortcuts = "org.freedesktop.portal.GlobalShortcuts";
+        const string sessionPath = "/org/freedesktop/portal/desktop/session/keys";
+        var saved = 0;
+        using var service = new LinuxHotkeyService(_ => $"clip {Interlocked.Increment(ref saved)}", new ClippyConfig());
+
+        string? PressOn(LinuxDbus desktop, Action join, int expected)
+        {
+            using var bound = new ManualResetEventSlim();
+            var id = "";
+            var answer = ServeSessions(desktop, shortcuts, sessionPath);
+            desktop.AddMethodHandler("/org/freedesktop/portal/desktop", shortcuts, "BindShortcuts", body =>
+            {
+                body.ReadObjectPath();
+                id = body.ReadShortcutList()[0].Id;
+                body.ReadString();
+                bound.Set();
+                return answer(body.ReadStringVariantDict(), w => w.WriteOptionsDict(nothing));
+            }, "o");
+            Own(desktop, "org.freedesktop.portal.Desktop");
+            desktop.StartDispatch();
+            join();
+            if (!bound.Wait(10_000))
+                return "nobody asked for the shortcuts";
+            Thread.Sleep(500);
+            foreach (var member in new[] { "Activated", "Deactivated" })
+            {
+                desktop.SendSignal("/org/freedesktop/portal/desktop", shortcuts, member, "os",
+                    w => { w.ObjectPath(sessionPath); w.WriteString(id); });
+                Thread.Sleep(500);
+            }
+            return saved == expected ? null : $"{saved} clips instead of {expected}";
+        }
+
+        using (var first = LinuxDbus.Connect())
+        {
+            if (PressOn(first, service.StartPortal, 1) is { } error)
+                return error;
+        }
+        using var second = LinuxDbus.Connect();
+        return PressOn(second, () => { }, 2) is { } later ? $"after a restart: {later}" : null;
+    }
+
+    /// <summary>
+    /// The desktop's side of a screen share, on a private bus: the picker's answers, the cursor and the
+    /// end of the session. The descriptor for PipeWire is the one thing it cannot hand out, so the
+    /// handshake ends right there.
+    /// </summary>
+    private static string? PortalSession()
+    {
+        using var bus = PrivateBus.Start();
+        if (bus is null)
+            return null;
+
+        const string screenCast = "org.freedesktop.portal.ScreenCast";
+        const string sessionPath = "/org/freedesktop/portal/desktop/session/test";
+        using var desktop = LinuxDbus.Connect();
+        var answer = ServeSessions(desktop, screenCast, sessionPath);
+        Dictionary<string, DbusValue>? sources = null;
+
+        void Serve(string interfaceName, string member, string signature, Func<DbusReader, byte[]> handler) =>
+            desktop.AddMethodHandler("/org/freedesktop/portal/desktop", interfaceName, member, handler, signature);
+
+        Serve("org.freedesktop.DBus.Properties", "Get", "v", _ => Body(w => w.Variant("u", v => v.UInt32(3))));
+        Serve(screenCast, "SelectSources", "o", body =>
+        {
+            body.ReadObjectPath();
+            sources = body.ReadStringVariantDict();
+            return answer(sources, w => w.WriteOptionsDict(nothing));
+        });
+        Serve(screenCast, "Start", "o", body =>
+        {
+            body.ReadObjectPath();
+            body.ReadString();
+            return answer(body.ReadStringVariantDict(), w =>
+                w.WriteOptionsDict(new Dictionary<string, (string, Action<DbusWriter>)>
+                {
+                    ["streams"] = ("a(ua{sv})", v =>
+                    {
+                        var streams = v.BeginArray(8);
+                        v.UInt32(42);
+                        v.WriteOptionsDict(nothing);
+                        v.EndArray(streams.LengthPosition, streams.ContentStart);
+                    }),
+                }));
+        });
+        Serve(screenCast, "OpenPipeWireRemote", "u", _ => Body(w => w.UInt32(0)));
+        Own(desktop, "org.freedesktop.portal.Desktop");
+        desktop.StartDispatch();
+
+        using var portal = LinuxPortal.Create(Path.Combine(bus.Folder, "token"));
+        try
+        {
+            portal.StartSession();
+            return "the handshake ended without a descriptor";
+        }
+        catch (IOException ex) when (ex.Message.Contains("no descriptor"))
+        {
+        }
+        if (sources is null || !sources.TryGetValue("cursor_mode", out var cursor) || cursor.UInt32 != 2)
+            return "the mouse cursor was not asked for";
+
+        if (LinuxPortal.IsScreenLocked())
+            return "locked, on a desktop that has no lock screen";
+        var closed = Task.Run(portal.WaitClosed);
+        if (closed.Wait(300))
+            return "the session ended by itself";
+        desktop.SendSignal(sessionPath, "org.freedesktop.portal.Session", "Closed", "a{sv}", w => w.WriteOptionsDict(nothing));
+        if (!closed.Wait(5000) || !closed.Result)
+            return "the end of the session went unnoticed";
+        return null;
+    }
+
+    private static string? LockScreen()
+    {
+        using var bus = PrivateBus.Start();
+        if (bus is null)
+            return null;
+
+        using var desktop = LinuxDbus.Connect();
+        desktop.Hello();
+        desktop.AddMethodHandler("/ScreenSaver", "org.freedesktop.ScreenSaver", "GetActive", _ => Body(w => w.Bool(true)), "b");
+        Own(desktop, "org.freedesktop.ScreenSaver");
+        desktop.StartDispatch();
+        return LinuxPortal.IsScreenLocked() ? null : "the lock screen went unnoticed";
+    }
+}
+#endif

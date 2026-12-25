@@ -137,6 +137,9 @@ HINT
 fi
 
 echo
+echo "On Wayland your desktop asks once which screen Clippy may record. Nothing is recorded until"
+echo "you choose one; later that is 'Select Screen' in the tray menu."
+echo
 echo "Installed: $APP_DIR"
 echo "Launch:    'Clippy' from the application menu, or 'clippy' from a terminal."
 echo "Uninstall: $APP_DIR/uninstall.sh (keeps your clips and settings)"

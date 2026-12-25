@@ -74,8 +74,7 @@ internal sealed class WindowsPlatformBackend : IPlatformBackend
         if (saveFlag is not null)
         {
             handled = true;
-            Console.WriteLine($"{saveFlag} needs a running Linux recorder listening on /tmp/clippy-ipc.sock; " +
-                "on Windows use the hotkeys instead.");
+            Console.WriteLine($"{saveFlag} is for a recorder that runs on Linux; on Windows use the hotkeys instead.");
             return 1;
         }
 

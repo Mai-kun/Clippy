@@ -32,8 +32,15 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     public byte[]? Pps { get; private set; }
     public byte[]? Vps { get; private set; }
 
-    public int Width { get; private set; }
-    public int Height { get; private set; }
+    /// <summary>
+    /// The size of the recorded pictures, which the stream itself knows best. Until it has begun, what
+    /// the desktop says about the screen: on a scaled one that is less than its pixels.
+    /// </summary>
+    public int Width => pictureSize?.Width ?? sourceWidth;
+    public int Height => pictureSize?.Height ?? sourceHeight;
+    private (int Width, int Height)? pictureSize;
+    private int sourceWidth, sourceHeight;
+
     public double Framerate { get; private set; } = 60;
     public bool IsHevc { get; private set; }
 
@@ -48,15 +55,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private IntPtr nativeStream = IntPtr.Zero;
     private LinuxNativeBridge.VideoPacketCallback? nativeVideoCallback;
     private AnnexBParser? nativeParser;
-    private double nativeLastStamp = -1;
+    private double lastStamp = -1;
     private int nativeSource;
 
     /// <summary>
     /// Direct X11 capture mode: the portal could not be reached at all, so the pipeline reads the
-    /// X display instead of a PipeWire node. On an X11 session this is the full screen; on a
-    /// Wayland session it is the XWayland root -- X11 applications and the desktop wherever the
-    /// compositor mirrors it, but not Wayland-native surfaces. A degraded picture the recorder
-    /// survives beats no recording at all.
+    /// X display instead of a PipeWire node. Only for an X11 session: on Wayland that is the
+    /// XWayland root, which holds nothing of the screen but the windows of X11 programs.
     /// </summary>
     private bool directCapture;
     private static string DirectDisplay =>
@@ -159,8 +164,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         startLogDirectory = logDirectory;
         history = videoHistory;
         IsHevc = config.UseHevc;
-        Width = width;
-        Height = height;
+        sourceWidth = width;
+        sourceHeight = height;
         Framerate = 60;
 
         // The inherited descriptor must not be closed on exec, or the gst child would inherit a
@@ -180,17 +185,15 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     public bool StartDirect(ClippyConfig config, string? logDirectory, LinuxVideoHistory videoHistory)
     {
         var (width, height) = ProbeScreenSize();
-        Width = width;
-        Height = height;
+        sourceWidth = width;
+        sourceHeight = height;
         Framerate = 60;
         IsHevc = config.UseHevc;
         directCapture = true;
         startConfig = config;
         startLogDirectory = logDirectory;
         history = videoHistory;
-        Console.WriteLine($"Video: the portal is unavailable -- capturing display {DirectDisplay} directly at " +
-            $"{width}x{height}. On a Wayland session this shows X11 surfaces only; the portal capture " +
-            "resumes automatically once it is back.");
+        Console.WriteLine($"Video: no screen from the portal; capturing display {DirectDisplay} directly at {width}x{height}.");
         return supervisor.Start();
     }
 
@@ -282,7 +285,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                     return false;
                 if (!gst.HasExited)
                 {
-                    Console.WriteLine($"Video: encoding {Width}x{Height} [{nvencElement}] at " +
+                    Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [{nvencElement}] at " +
                         $"{config.VideoBitrateMbps} Mbit/s in a single gst process, GOP 1 s, no B-frames, " +
                         $"codec {(IsHevc ? "HEVC" : "H.264")}.");
                     return true;
@@ -305,8 +308,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         //
         // The size it is given has to be even for 4:2:0. The portal reports the size on the desktop,
         // and there a 2560x1440 screen at 150 % is 1707 wide.
-        Width &= ~1;
-        Height &= ~1;
+        sourceWidth &= ~1;
+        sourceHeight &= ~1;
         var encoderName = DesiredFfmpegEncoder(config);
         if (!IsSoftware(encoderName) && !FfmpegCanEncode(encoderName, config.VideoBitrateMbps))
         {
@@ -327,7 +330,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             gst = null;
             // Path 3, direct mode only: no gst at all, ffmpeg reads the X display itself and
             // emits the elementary stream on stdout. Same drain, same ring.
-            return directCapture && StartFfmpegX11Grab(config);
+            return directCapture && StartFfmpegX11Grab(encoderName, config);
         }
 
         // A failing pipewiresrc (dead stream, refused fd) exits within a couple of seconds; a
@@ -343,13 +346,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 Console.WriteLine($"  {line}");
             return false;
         }
-        Console.WriteLine($"Video: capture {Width}x{Height} at {Framerate:F0} fps via pipewiresrc fd={pipeWireFd}.");
+        Console.WriteLine($"Video: capture {sourceWidth}x{sourceHeight} at {Framerate:F0} fps via pipewiresrc fd={pipeWireFd}.");
 
         ffmpeg = StartFfmpeg(encoderName, config.VideoBitrateMbps, fifo, startLogDirectory);
         if (ffmpeg is null)
             return false;
 
-        Console.WriteLine($"Video: encoding {Width}x{Height} [{encoderName}] at {config.VideoBitrateMbps} Mbit/s, " +
+        Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [{encoderName}] at {config.VideoBitrateMbps} Mbit/s, " +
             $"GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
         StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         return true;
@@ -375,11 +378,11 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         foreach (var argument in new[]
         {
             "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{Width}x{Height}", "-i", "/dev/zero",
+            "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{sourceWidth}x{sourceHeight}", "-i", "/dev/zero",
             "-frames:v", "1",
         }
         .Concat(CodecArguments(encoderName, bitrateMbps))
-        .Concat(["-pix_fmt", "yuv420p", "-f", "null", "-"]))
+        .Concat(["-vf", ToYuv, "-f", "null", "-"]))
         {
             startInfo.ArgumentList.Add(argument);
         }
@@ -413,7 +416,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     {
         try
         {
-            nativeLastStamp = -1;
+            lastStamp = -1;
             nativeSource = supervisor.NextSource();
             nativeParser = new AnnexBParser(IsHevc);
             nativeVideoCallback = OnNativeVideoPacket;
@@ -424,8 +427,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             var res = LinuxNativeBridge.VideoStart(
                 pipeWireFd,
                 startNode,
-                Width,
-                Height,
+                sourceWidth,
+                sourceHeight,
                 (int)Framerate,
                 bitrateBps,
                 isHevc,
@@ -462,7 +465,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 }
             }
 
-            Console.WriteLine($"Video: encoding {Width}x{Height} [native NVENC] at " +
+            Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [native NVENC] at " +
                 $"{config.VideoBitrateMbps} Mbit/s in-process, GOP 1 s, no B-frames, " +
                 $"codec {(IsHevc ? "HEVC" : "H.264")}.");
             return true;
@@ -496,12 +499,21 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // flush the picture would wait for the next packet's start code and take that packet's
             // time -- on a still screen, a second late.
             var span = new ReadOnlySpan<byte>((void*)data, (int)len);
-            nativeParser?.Append(span, arrival, PushNativeNal);
-            nativeParser?.Flush(arrival, PushNativeNal);
+            nativeParser?.Append(span, arrival, PushNal);
+            nativeParser?.Flush(arrival, PushNal);
         }
     }
 
-    private void PushNativeNal(ReadOnlySpan<byte> nal, bool isIdr, double captureSeconds)
+    /// <summary>
+    /// Parameter sets are kept for the muxer (Sps/Pps/Vps) and NOT pushed: the muxer reads them from the
+    /// avcC/hvcC box, so spending ring slots on them would be pure overhead. Every other NAL -- pictures
+    /// and the SEIs that precede them -- is pushed and lets ExportClip's picture-NAL filter do its job.
+    ///
+    /// One read can carry several pictures with one arrival time, and a muxer fed two identical PTS
+    /// reports non-monotonic DTS. Each pushed packet therefore advances at least 1 ms past the previous
+    /// one -- far below the latency the arrival time already carries.
+    /// </summary>
+    private void PushNal(ReadOnlySpan<byte> nal, bool isIdr, double captureSeconds)
     {
         if (IsParameterSet(nal, IsHevc))
         {
@@ -509,8 +521,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             return;
         }
 
-        var time = Math.Max(captureSeconds, nativeLastStamp + 0.001);
-        nativeLastStamp = time;
+        var time = Math.Max(captureSeconds, lastStamp + 0.001);
+        lastStamp = time;
 
         history.Enter(format);
         history.Ring.Push(nal, time, isIdr);
@@ -635,7 +647,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// is enforced here; where the two agree videoscale passes the frames through untouched. BGRx maps
     /// byte-for-byte onto ffmpeg's bgra rawvideo input.
     /// </summary>
-    private string RawCaps => $"video/x-raw,format=BGRx,width={Width},height={Height}";
+    private string RawCaps => $"video/x-raw,format=BGRx,width={sourceWidth},height={sourceHeight}";
 
     /// <summary>
     /// Direct mode, path 1: the whole capture+encode in ONE gst process, with ximagesrc reading
@@ -717,9 +729,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// (x11grab) and emits the elementary stream on stdout. The drain, the ring and the parameter
     /// sets are exactly the two-process path's -- only the capture moved inside ffmpeg.
     /// </summary>
-    private bool StartFfmpegX11Grab(ClippyConfig config)
+    private bool StartFfmpegX11Grab(string encoderName, ClippyConfig config)
     {
-        var encoderName = DesiredFfmpegEncoder(config);
         var startInfo = new ProcessStartInfo
         {
             FileName = FfmpegLocator.Executable,
@@ -738,7 +749,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         .Concat(new[]
         {
             "-force_key_frames", "expr:gte(t,n_forced*1)",
-            "-pix_fmt", "yuv420p",
+            "-vf", ToYuv,
             "-f", IsHevc ? "hevc" : "h264", "pipe:1",
         }))
         {
@@ -760,24 +771,16 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         ffmpegDebugLog?.Dispose();
         ffmpegDebugLog = LinuxDebugLog.Attach(ffmpeg, LogPaths.Resolve(startLogDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
 
-        // Same probe idea as everywhere else: a rejected encoder exits within milliseconds.
-        if (!encoderName.StartsWith("libx", StringComparison.OrdinalIgnoreCase))
+        // The encoder has been tried out by now, so an early exit means there is no display to grab.
+        if (supervisor.WaitOrStopped(700))
+            return false;
+        if (ffmpeg.HasExited)
         {
-            if (supervisor.WaitOrStopped(700))
-                return false;
-            if (ffmpeg.HasExited)
-            {
-                var failed = encoderName;
-                encoderName = SoftwareEncoder(IsHevc);
-                Console.WriteLine($"Video: {failed} is not available on this machine (ffmpeg exited with " +
-                    $"{ffmpeg.ExitCode}). Falling back to {encoderName}.");
-                ffmpeg.Dispose();
-                ffmpeg = null;
-                return StartFfmpegX11Grab(config);
-            }
+            Console.WriteLine($"Video: ffmpeg could not capture display {DirectDisplay} (exit code {ffmpeg.ExitCode}).");
+            return false;
         }
 
-        Console.WriteLine($"Video: encoding {Width}x{Height} [{encoderName}] via x11grab at " +
+        Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [{encoderName}] via x11grab at " +
             $"{config.VideoBitrateMbps} Mbit/s, GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
         StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         return true;
@@ -823,7 +826,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         {
             "-hide_banner", "-loglevel", "debug", "-y",
             "-f", "rawvideo", "-pix_fmt", "bgra",
-            "-s", $"{Width}x{Height}",
+            "-s", $"{sourceWidth}x{sourceHeight}",
             // All input options precede the -i they apply to. Same wallclock-PTS policy as the
             // Windows encoder; the container-side PTS are ignored either way, because every output
             // NAL is stamped here on arrival.
@@ -840,7 +843,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // interval regardless of the delivered frame rate. -forced-idr is REQUIRED for nvenc
             // and unknown to libx*, mirroring the Windows argument list exactly.
             "-force_key_frames", "expr:gte(t,n_forced*1)",
-            "-pix_fmt", "yuv420p",
+            "-vf", ToYuv,
             "-f", IsHevc ? "hevc" : "h264", "pipe:1",
         }))
         {
@@ -863,6 +866,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             return null;
         }
     }
+
+    /// <summary>
+    /// 4:2:0 with the colours of HD video, and a label that says so. Left to itself ffmpeg uses the older
+    /// matrix of SD video without a word about it, and players that take HD for granted show other colours.
+    /// </summary>
+    private const string ToYuv = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p," +
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
 
     /// <summary>The Windows encoder's rate-control arguments, verbatim in structure.</summary>
     private static IEnumerable<string> CodecArguments(string encoderName, int bitrateMbps)
@@ -888,11 +898,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     }
 
     /// <summary>
-    /// Reads ffmpeg's stdout on a background thread, splits it into NAL units and pushes each into
-    /// the ring stamped with the arrival clock. Parameter sets are kept for the muxer (Sps/Pps/Vps)
-    /// and NOT pushed: the muxer reads them from the avcC/hvcC box, so spending ring slots on them
-    /// would be pure overhead. Every other NAL -- pictures and the SEIs that precede them -- is
-    /// pushed and lets ExportClip's picture-NAL filter do its usual job.
+    /// Reads the stdout of ffmpeg or gst on a background thread, splits it into NAL units and pushes each
+    /// into the ring stamped with the arrival clock.
     /// </summary>
     private void StartDrain(Stream stdout, string encoderName)
     {
@@ -900,13 +907,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         var parser = new AnnexBParser(IsHevc);
         var buffer = new byte[8 * 1024]; // small reads: 8 KB is ~10 ms of stream at 6 Mbit/s
         var source = supervisor.NextSource();
+        lastStamp = -1;
         drainThread = new Thread(() =>
         {
-            // Arrival timestamps within one read chunk are identical, and a read can carry several
-            // pictures; a muxer fed two identical PTS reports non-monotonic DTS. Each pushed packet
-            // therefore advances at least 1 ms past the previous one -- far below the pipe latency
-            // the arrival time already carries, and enough to keep every PTS strictly increasing.
-            double lastStamp = -1;
             var endReason = "stdout closed";
             try
             {
@@ -915,20 +918,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 {
                     supervisor.DataArrived();
                     var arrival = stopwatch.Elapsed.TotalSeconds;
-                    parser.Append(buffer.AsSpan(0, read), arrival, (nal, isIdr, captureSeconds) =>
-                    {
-                        if (IsParameterSet(nal, IsHevc))
-                        {
-                            StoreParameterSet(nal);
-                            return;
-                        }
-
-                        var time = Math.Max(captureSeconds, lastStamp + 0.001);
-                        lastStamp = time;
-
-                        history.Enter(format);
-                        history.Ring.Push(nal, time, isIdr);
-                    });
+                    parser.Append(buffer.AsSpan(0, read), arrival, PushNal);
                 }
                 if (read == 0)
                     endReason = "stdout reached EOF";
@@ -969,20 +959,15 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
         try
         {
-            // Closing ffmpeg's stdin makes it finalise and flush the elementary stream, exactly as
-            // the Windows encoder's teardown does. The gst side dies with the pipe.
-            if (ffmpeg is { HasExited: false } process)
+            // Nothing is lost by it: a raw elementary stream has no end to write.
+            foreach (var child in new[] { ffmpeg, gst })
             {
-                try { process.StandardInput.Close(); } catch (Exception) { /* already gone */ }
-                if (!process.WaitForExit(3000))
-                    try { process.Kill(entireProcessTree: true); } catch (Exception) { /* already gone */ }
-            }
-            if (gst is { HasExited: false } g)
-            {
+                if (child is not { HasExited: false })
+                    continue;
                 try
                 {
-                    g.Kill(entireProcessTree: true);
-                    g.WaitForExit(3000); // reap: a killed-but-unwaited child stays a zombie
+                    child.Kill(entireProcessTree: true);
+                    child.WaitForExit(3000); // reap: a killed-but-unwaited child stays a zombie
                 }
                 catch (Exception) { /* already gone */ }
             }
@@ -1019,7 +1004,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     }
 
     private string FormatName(string encoderName) =>
-        $"{(IsHevc ? "HEVC" : "H.264")} {Width}x{Height} [{encoderName}]";
+        $"{(IsHevc ? "HEVC" : "H.264")} {sourceWidth}x{sourceHeight} [{encoderName}]";
 
     private void StoreParameterSet(ReadOnlySpan<byte> nal)
     {
@@ -1029,9 +1014,11 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         switch (type)
         {
             case 32: Vps = copy; break;
-            case 33: Sps = copy; break;
+            case 33 or 7:
+                Sps = copy;
+                pictureSize = PictureSize.Read(nal, IsHevc);
+                break;
             case 34: Pps = copy; break;
-            case 7: Sps = copy; break;
             case 8: Pps = copy; break;
         }
     }

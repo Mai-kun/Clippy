@@ -37,11 +37,14 @@ internal sealed class LinuxAudioPipeline : IDisposable
     private LinuxNativeBridge.AudioAdtsCallback? nativeAudioCallback;
 
     // The arguments Start() was given, kept so the pipeline can rebuild itself when ffmpeg dies
-    // on its own (suspend/resume, a PipeWire restart). An empty source is the system's default one.
-    private string startMonitorSource = "";
-    private string? startMicSource;
+    // on its own (suspend/resume, a PipeWire restart).
+    private string startDevice = "";
+    private string? startMicrophone;
     private string? startLogDirectory;
     private RingBuffer startRing = null!;
+
+    /// <summary>Set while ffmpeg records the default output, which it was given by name.</summary>
+    private Timer? defaultOutputTimer;
 
     public LinuxAudioPipeline(Stopwatch stopwatch)
     {
@@ -50,13 +53,13 @@ internal sealed class LinuxAudioPipeline : IDisposable
     }
 
     /// <summary>
-    /// The monitor source for config.AudioDevice. Empty means the default output, whichever that is
+    /// The monitor source for a configured device. Empty means the default output, whichever that is
     /// at the time: naming today's would keep recording it, in silence, after the user has switched to
     /// a headset. An explicit device names a sink, whose source is "&lt;sink&gt;.monitor" -- unless the
     /// user already wrote the full monitor source name. An unresolvable device falls back to the
     /// default output, because a stale config value must not cost the user their audio.
     /// </summary>
-    public static string ResolveMonitorSource(string configured)
+    private static string ResolveMonitorSource(string configured)
     {
         if (IsDefault(configured))
             return "";
@@ -79,17 +82,10 @@ internal sealed class LinuxAudioPipeline : IDisposable
 
     /// <summary>
     /// The monitor of the sink that is the default right now, for ffmpeg, which wants a name and stays
-    /// on it. @DEFAULT_MONITOR@ is PulseAudio's magic name for the same thing -- the right fallback
-    /// when pactl cannot be consulted at all, and never the microphone.
+    /// on it. Null when pactl cannot be consulted.
     /// </summary>
-    private static string CurrentDefaultMonitor()
-    {
-        var defaultSink = RunPactl("get-default-sink")?.Trim();
-        if (!string.IsNullOrEmpty(defaultSink))
-            return $"{defaultSink}.monitor";
-        Console.WriteLine("Audio: could not read the default sink from pactl; falling back to PulseAudio's @DEFAULT_MONITOR@.");
-        return "@DEFAULT_MONITOR@";
-    }
+    private static string? CurrentDefaultMonitor() =>
+        RunPactl("get-default-sink")?.Trim() is { Length: > 0 } sink ? $"{sink}.monitor" : null;
 
     /// <summary>
     /// The sinks with their real names, for the tray's Audio Device menu: `pactl list sinks`
@@ -185,12 +181,12 @@ internal sealed class LinuxAudioPipeline : IDisposable
     }
 
     /// <summary>
-    /// The microphone source for the mix, from config.MicrophoneDevice. Empty means the default
+    /// The microphone source for the mix, for a configured device. Empty means the default
     /// one, whichever that is at the time. An explicit name must exist in <see cref="ListSources"/>;
     /// anything unresolvable returns null, which the pipeline reads as "no microphone" rather
     /// than an error.
     /// </summary>
-    public static string? ResolveMicSource(string configured)
+    private static string? ResolveMicSource(string configured)
     {
         if (IsDefault(configured))
             return CurrentDefaultMic() is null ? null : "";
@@ -271,25 +267,33 @@ internal sealed class LinuxAudioPipeline : IDisposable
     /// Starts the audio capture: tries the native in-process PipeWire + FDK-AAC pipeline first,
     /// falling back to ffmpeg if the native library or FDK-AAC is unavailable.
     /// </summary>
-    public bool Start(string monitorSource, string? micSource, string? logDirectory, RingBuffer ring)
+    /// <param name="device">config.AudioDevice.</param>
+    /// <param name="microphone">config.MicrophoneDevice, or null when it is not to be recorded.</param>
+    /// <returns>False when there is no sound yet; it is tried again until <see cref="Dispose"/>.</returns>
+    public bool Start(string device, string? microphone, string? logDirectory, RingBuffer ring)
     {
-        startMonitorSource = monitorSource;
-        startMicSource = micSource;
+        startDevice = device;
+        startMicrophone = microphone;
         startLogDirectory = logDirectory;
         startRing = ring;
-        return supervisor.Start();
+        return supervisor.Start(keepTrying: true);
     }
 
     private bool StartPipeline()
     {
         clock.Restart();
+        // Asked for every build: a sound server that has just started does not know its devices yet.
+        var monitorSource = ResolveMonitorSource(startDevice);
+        // The pipeline itself rolls back to system-sound-only when the mic will not open.
+        var micSource = startMicrophone is null ? null : ResolveMicSource(startMicrophone);
+
         if (LinuxNativeBridge.IsAvailable)
         {
-            if (StartNativeAudio(startMonitorSource, startMicSource))
+            if (StartNativeAudio(monitorSource, micSource))
                 return true;
         }
 
-        return StartFfmpegPipeline(startMicSource is "" ? CurrentDefaultMic() : startMicSource);
+        return StartFfmpegPipeline(monitorSource, micSource is "" ? CurrentDefaultMic() : micSource);
     }
 
     private bool StartNativeAudio(string monitorSource, string? micSource)
@@ -356,8 +360,11 @@ internal sealed class LinuxAudioPipeline : IDisposable
     }
 
     /// <summary>Builds the ffmpeg process (and its drain) against the remembered start arguments.</summary>
-    private bool StartFfmpegPipeline(string? micSource)
+    private bool StartFfmpegPipeline(string monitorSource, string? micSource)
     {
+        // @DEFAULT_MONITOR@ is PulseAudio's magic name for the default output's monitor -- the right
+        // fallback without pactl, and never the microphone.
+        var input = monitorSource.Length > 0 ? monitorSource : CurrentDefaultMonitor() ?? "@DEFAULT_MONITOR@";
         var startInfo = new ProcessStartInfo
         {
             FileName = FfmpegLocator.Executable,
@@ -372,7 +379,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
             "-hide_banner", "-loglevel", "debug", "-y",
             "-f", "pulse",
             "-thread_queue_size", "1024",
-            "-i", startMonitorSource.Length > 0 ? startMonitorSource : CurrentDefaultMonitor(),
+            "-i", input,
         })
         {
             startInfo.ArgumentList.Add(argument);
@@ -434,21 +441,45 @@ internal sealed class LinuxAudioPipeline : IDisposable
                 Console.WriteLine($"Audio: the microphone mix failed to start (ffmpeg exited with {ffmpeg.ExitCode}); " +
                     "falling back to the system sound only.");
                 KillFfmpeg();
-                return StartFfmpegPipeline(micSource: null);
+                return StartFfmpegPipeline(monitorSource, micSource: null);
             }
         }
 
         Console.WriteLine(micSource is not null
             ? $"Audio: capturing the system sound + microphone '{micSource}' as AAC."
             : "Audio: capturing the system sound as AAC.");
-        StartDrain(ffmpeg, startRing);
+        var source = StartDrain(ffmpeg, startRing);
+        if (monitorSource.Length == 0)
+            FollowDefaultOutput(input, source);
         return true;
+    }
+
+    /// <summary>
+    /// ffmpeg stays on the output it was given, so clips would go silent once the user switches to a
+    /// headset. The new default gets a new ffmpeg.
+    /// </summary>
+    private void FollowDefaultOutput(string input, int source)
+    {
+        var timer = new Timer(self =>
+        {
+            if (CurrentDefaultMonitor() is { } monitor && monitor != input)
+            {
+                supervisor.Ended(source, "the default output changed");
+                return;
+            }
+            try { ((Timer)self!).Change(10_000, Timeout.Infinite); }
+            catch (ObjectDisposedException) { /* torn down meanwhile */ }
+        });
+        defaultOutputTimer = timer;
+        timer.Change(10_000, Timeout.Infinite);
     }
 
     /// <summary>Ends the native stream or ffmpeg. When it returns, nothing of it pushes into the ring any more.</summary>
     private void KillFfmpeg()
     {
         supervisor.NextSource(); // the ends caused below are ours
+        defaultOutputTimer?.Dispose();
+        defaultOutputTimer = null;
         if (nativeAudio != IntPtr.Zero)
         {
             try
@@ -473,7 +504,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
         debugLog = null;
     }
 
-    private void StartDrain(Process ffmpegProcess, RingBuffer target)
+    private int StartDrain(Process ffmpegProcess, RingBuffer target)
     {
         var stdout = ffmpegProcess.StandardOutput.BaseStream;
         var parser = new AdtsFrameParser();
@@ -512,6 +543,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
         })
         { IsBackground = true, Name = "clippy-audio-drain" };
         drainThread.Start();
+        return source;
     }
 
     /// <summary>The Windows encoder's reconciliation print, fed from the same counters.</summary>

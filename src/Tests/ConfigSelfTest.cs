@@ -799,6 +799,11 @@ internal static class ConfigSelfTest
         Expect(LinuxSingleInstance.CloseInherited(path), true, "the inherited descriptor is found");
         Expect(LinuxSingleInstance.CloseInherited(path), false, "there is a second one");
         Expect(LinuxSingleInstance.TryAcquire(path), true, "the lock is free once it is closed");
+
+        // The second path stands for the file of an earlier version that is still recording.
+        var own = Path.Combine(folder, "own.lock");
+        Expect(LinuxSingleInstance.TryAcquire(own, path), false, "a recorder of an earlier version is overlooked");
+        Expect(LinuxSingleInstance.TryAcquire(own), true, "the first of two locks is kept although the second is taken");
         LinuxSingleInstance.Release();
     });
 #endif

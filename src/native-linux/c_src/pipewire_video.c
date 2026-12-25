@@ -92,10 +92,13 @@ static void encode_picture(PipeWireVideoStream* s, const uint8_t* pixels, uint32
 // Runs on the loop thread, like on_video_process, so the two never encode at the same time and the
 // clock they read only goes forward. The throttle does not count these repeats: the first change after
 // a pause must not be dropped for following one.
+//
+// Only a stream that is running may repeat. When the desktop takes the screen away, at a lock screen for
+// one, the stream pauses, and its last picture would go on as if somebody were looking at it.
 static void on_keepalive(void* data, uint64_t expirations) {
     (void)expirations;
     PipeWireVideoStream* s = (PipeWireVideoStream*)data;
-    if (!s->active) return;
+    if (!s->active || pw_stream_get_state(s->stream, NULL) != PW_STREAM_STATE_STREAMING) return;
 
     double cur_time = monotonic_seconds();
     if (frame_pacing_keepalive_due(&s->pacing, cur_time)) encode_picture(s, NULL, 0, cur_time);

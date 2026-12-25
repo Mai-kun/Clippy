@@ -87,14 +87,24 @@ if (args.Contains("--test-mp4"))
 if (args.Contains("--test-audio-timeline"))
     return Clippy.AudioTimelineSelfTest.Run();
 
+if (args.Contains("--test-linux"))
+{
+#if LINUX
+    return Clippy.LinuxSelfTest.Run();
+#else
+    Console.WriteLine("Linux-only test.");
+    return 0;
+#endif
+}
+
 if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
     return PrintUsage();
 
 // One recorder at a time. The client flags above were answered by the RUNNING recorder and
 // already returned, so the only launches left here are recorder runs -- and a second one must
-// not kill the first one's IPC socket or wipe its disk spool below. The lock lives on Linux
-// (flock on /tmp/clippy-instance.lock) and in a named mutex on Windows, where only the runs that
-// record take it: --self-update and the diagnostics do not touch the spool.
+// not kill the first one's IPC socket or wipe its disk spool below. The lock is a locked file on
+// Linux and a named mutex on Windows, where only the runs that record take it: --self-update and
+// the diagnostics do not touch the spool.
 //
 // A handoff launch (--updated after an update, --restart-handoff from the tray's Restart) is a
 // different second launch: its own predecessor started it and is STILL ALIVE, holding the lock
@@ -115,6 +125,7 @@ if (!LinuxSingleInstance.TryAcquireWithTimeout(handoff ? TimeSpan.FromSeconds(5)
     return 0;
 }
 var ownsSpool = true;
+LinuxUserFolder.RemoveFormerSpool();
 #else
 var ownsSpool = args.All(IsRunOption) || args.FirstOrDefault() == "--record";
 if (ownsSpool && !WindowsSingleInstance.TryAcquire(handoff ? TimeSpan.FromSeconds(30) : TimeSpan.Zero))
@@ -396,6 +407,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-audio-timeline      audio time stamps: gaps, losses, clock drift");
     Console.WriteLine("  --test-card                notification card self-test");
     Console.WriteLine("  --test-config              settings, clips quota, logs and updater self-test");
+    Console.WriteLine("  --test-linux               what the Linux recorder does after a failure (Linux only)");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");
