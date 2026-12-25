@@ -74,6 +74,8 @@
        that belongs to one system says so itself, with #if WINDOWS or #if LINUX around the file. -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
     <Compile Remove="Capture\ScreenCapture.cs" />
+    <Compile Remove="Capture\CaptureInterop.cs" />
+    <Compile Remove="Capture\PngWriter.cs" />
     <Compile Remove="Capture\AudioCapture.cs" />
     <Compile Remove="Capture\AudioLevels.cs" />
     <Compile Remove="Capture\AudioTimeline.cs" />
