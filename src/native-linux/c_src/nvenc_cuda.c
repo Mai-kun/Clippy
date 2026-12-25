@@ -95,6 +95,7 @@ typedef struct {
     NV_ENC_REGISTERED_PTR reg_resource;
     NV_ENC_OUTPUT_PTR bitstream_buf;
     int has_picture; // d_input holds a complete picture
+    int status;      // what the driver answered to the last call made for a picture
 
     uint8_t seq_params[1024];
     uint32_t seq_params_size;
@@ -427,8 +428,8 @@ static int encode_with_context(NvencCudaState* s, const uint8_t* frame_data, uin
         cpy.Height = s->height;
 
         s->has_picture = 0;
-        if (s->cuMemcpy2DAsync(&cpy, s->cu_stream) != 0) return -2;
-        if (s->cuStreamSynchronize(s->cu_stream) != 0) return -3;
+        if ((s->status = s->cuMemcpy2DAsync(&cpy, s->cu_stream)) != 0) return -2;
+        if ((s->status = s->cuStreamSynchronize(s->cu_stream)) != 0) return -3;
         s->has_picture = 1;
     }
 
@@ -438,7 +439,7 @@ static int encode_with_context(NvencCudaState* s, const uint8_t* frame_data, uin
     map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
     map.registeredResource = s->reg_resource;
 
-    if (s->nvenc.nvEncMapInputResource(s->encoder, &map) != NV_ENC_SUCCESS) return -4;
+    if ((s->status = s->nvenc.nvEncMapInputResource(s->encoder, &map)) != NV_ENC_SUCCESS) return -4;
 
     // 3. Submit encode picture
     NV_ENC_PIC_PARAMS pic;
@@ -456,7 +457,7 @@ static int encode_with_context(NvencCudaState* s, const uint8_t* frame_data, uin
         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
     }
 
-    if (s->nvenc.nvEncEncodePicture(s->encoder, &pic) != NV_ENC_SUCCESS) {
+    if ((s->status = s->nvenc.nvEncEncodePicture(s->encoder, &pic)) != NV_ENC_SUCCESS) {
         s->nvenc.nvEncUnmapInputResource(s->encoder, map.mappedResource);
         return -5;
     }
@@ -469,9 +470,9 @@ static int encode_with_context(NvencCudaState* s, const uint8_t* frame_data, uin
     lock.doNotWait = 0;
 
     // The lock waits for the encoder, which reads the input until then, so the input stays mapped.
-    NVENCSTATUS locked = s->nvenc.nvEncLockBitstream(s->encoder, &lock);
+    s->status = s->nvenc.nvEncLockBitstream(s->encoder, &lock);
     s->nvenc.nvEncUnmapInputResource(s->encoder, map.mappedResource);
-    if (locked != NV_ENC_SUCCESS) return -6;
+    if (s->status != NV_ENC_SUCCESS) return -6;
 
     *out_bitstream = (const uint8_t*)lock.bitstreamBufferPtr;
     *out_size = lock.bitstreamSizeInBytes;
@@ -488,7 +489,7 @@ int nvenc_cuda_encode(void* ctx, const uint8_t* frame_data, uint32_t stride, int
 
     // CUDA calls work on the context of the calling thread, and pictures arrive on PipeWire's loop
     // thread, not on the one that created the session.
-    if (s->cuCtxPushCurrent(s->cu_ctx) != 0) return -7;
+    if ((s->status = s->cuCtxPushCurrent(s->cu_ctx)) != 0) return -7;
     int res = encode_with_context(s, frame_data, stride, force_keyframe, out_bitstream, out_size, out_is_keyframe);
     CUcontext popped;
     s->cuCtxPopCurrent(&popped);
@@ -503,10 +504,8 @@ void nvenc_cuda_unlock_bitstream(void* ctx) {
     }
 }
 
-const char* nvenc_cuda_last_error(void* ctx) {
-    NvencCudaState* s = (NvencCudaState*)ctx;
-    const char* text = s && s->encoder ? s->nvenc.nvEncGetLastErrorString(s->encoder) : NULL;
-    return text ? text : "";
+int nvenc_cuda_last_status(void* ctx) {
+    return ctx ? ((NvencCudaState*)ctx)->status : 0;
 }
 
 void nvenc_cuda_destroy(void* ctx) {

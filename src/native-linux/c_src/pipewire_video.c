@@ -62,7 +62,7 @@ static void stream_ended(PipeWireVideoStream* s) {
 // Where the first picture fails there is no reason to expect anything of the second.
 static void picture_failed(PipeWireVideoStream* s, const char* what, int code) {
     if (s->encode_failures++ == 0) {
-        fprintf(stderr, "[libclippy_linux] %s (code %d): %s\n", what, code, nvenc_cuda_last_error(s->nvenc));
+        fprintf(stderr, "[libclippy_linux] %s (code %d, driver status %d)\n", what, code, nvenc_cuda_last_status(s->nvenc));
     }
     if (s->pacing.last_picture == 0.0 || s->encode_failures >= MAX_ENCODE_FAILURES) stream_ended(s);
 }
