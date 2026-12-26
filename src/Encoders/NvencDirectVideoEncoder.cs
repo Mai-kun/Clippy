@@ -42,9 +42,9 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
     /// export can only start on an IDR, so without this it would lose the head of the clip, or find no
     /// keyframe in the window at all and refuse to write.
     /// <para>
-    /// Two seconds rather than one: above 30 fps the native period always comes first, so this costs
-    /// games nothing. Below that every IDR eats into a budget that is granted per picture, and on a
-    /// still screen a shorter interval visibly softens the image.
+    /// Two seconds rather than one: from 30 fps on the native period always comes first, and
+    /// <see cref="FrameRepeater"/> fills up whatever is slower. An IDR on top of that eats into a budget
+    /// that is granted per picture, and visibly softens the image.
     /// </para>
     /// </remarks>
     private const double MaxIdrIntervalSeconds = 2.0;
