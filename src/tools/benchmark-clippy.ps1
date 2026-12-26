@@ -6,7 +6,9 @@ param(
     [string]$Bin,
     [ValidateSet('reference','ram_only','hybrid')][string]$Mode = 'reference',
     [ValidateSet('hevc','h264')][string]$Codec = 'hevc',
-    [ValidateRange(1,1800)][int]$Seconds = 390,
+    [ValidateRange(1,3600)][int]$Seconds = 390,
+    [switch]$Latency,
+    [ValidateRange(0,30)][int]$PauseReaderSeconds = 0,
     [int]$ReferencePid = 0,
     [switch]$NoAudio,
     [switch]$Microphone,
@@ -18,7 +20,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $OutDir) { throw 'Use an unused output directory.' }
-if ($StressExports -and ($Export -or $Mode -eq 'reference' -or $Seconds -notin 350,1800)) { throw 'Use -StressExports with 350 or 1800 seconds, without -Export.' }
+if ($StressExports -and ($Export -or $Mode -eq 'reference' -or $Seconds -notin 350,1800,3600)) { throw 'Use -StressExports with 350, 1800 or 3600 seconds, without -Export.' }
+if ($Latency -and $Mode -eq 'reference') { throw 'Latency tracing requires an isolated recording.' }
+if ($PauseReaderSeconds -and (!$Latency -or $Seconds -lt ($PauseReaderSeconds + 10))) { throw 'Reader pause requires -Latency and at least 10 extra seconds.' }
 if ($KeepClips -and !$StressExports) { throw 'Use -KeepClips only for export stress validation.' }
 if ($Microphone -and ($NoAudio -or $Export -or $StressExports -or $Mode -eq 'reference')) { throw 'Microphone comparison requires audio and no exports.' }
 if ($Export -and ($Seconds -lt 380 -or $Mode -eq 'reference')) { throw 'Exports require at least 380 seconds of capture.' }
@@ -28,7 +32,7 @@ $target = $ReferencePid
 $meta = [ordered]@{
     start_utc=[DateTime]::UtcNow.ToString('o'); mode=$Mode; seconds=$Seconds; codec=$Codec
     audio=!$NoAudio; microphone=[bool]$Microphone; exports=($Export -or $StressExports); interval_ms=$IntervalMs; gpu=!$NoGpu
-    stress=[bool]$StressExports
+    stress=[bool]$StressExports; latency=[bool]$Latency; pause_reader_s=$PauseReaderSeconds
     existing_pids=$before; target_pid=$target
 }
 $run = $null
@@ -61,7 +65,7 @@ try {
         if ($Export) { $options += @('--export-at=330','--export-dur=30') }
         if ($StressExports) { $options += @('--export-at=210','--export-dur=30','--stress-exports') }
         # Drain both pipes asynchronously. File redirection can stall Console.WriteLine
-        # inside the capture lock on a busy disk. The run is bounded to 30 minutes.
+        # inside the capture lock on a busy disk. The run is bounded to one hour.
         $start = [Diagnostics.ProcessStartInfo]::new("$run/Clippy.exe")
         $start.WorkingDirectory = $run
         $start.UseShellExecute = $false
@@ -69,10 +73,24 @@ try {
         $start.RedirectStandardOutput = $start.RedirectStandardError = $true
         $start.Environment['TEMP'] = $start.Environment['TMP'] = $run
         $start.Environment['CLIPPY_PROFILE'] = '1'
+        $start.Environment['CLIPPY_LATENCY'] = if ($Latency) { '1' } else { '0' }
         foreach ($arg in $options) { $start.ArgumentList.Add($arg) }
         $child = [Diagnostics.Process]::Start($start)
-        $stdout = $child.StandardOutput.ReadToEndAsync()
         $stderr = $child.StandardError.ReadToEndAsync()
+        $prefix = ''
+        if ($PauseReaderSeconds) {
+            # Fault injection in the parent only. Let NVENC and audio start,
+            # then stop draining one pipe for a bounded, reported interval.
+            try {
+                while ($null -ne ($line = $child.StandardOutput.ReadLine())) {
+                    $prefix += $line + [Environment]::NewLine
+                    if ($line.StartsWith('[sample] ')) { break }
+                }
+                $meta.reader_pause_utc = [DateTime]::UtcNow.ToString('o')
+                Start-Sleep -Seconds $PauseReaderSeconds
+                $meta.reader_resume_utc = [DateTime]::UtcNow.ToString('o')
+            } finally { $stdout = $child.StandardOutput.ReadToEndAsync() }
+        } else { $stdout = $child.StandardOutput.ReadToEndAsync() }
         $meta.output_capture = 'async'
         $target = $child.Id
         $meta.target_pid = $target
@@ -94,7 +112,8 @@ try {
     }
     if ($child) {
         $child.WaitForExit()
-        $lines = $stdout.GetAwaiter().GetResult() -split '\r?\n'
+        if ($Latency) { Copy-Item -LiteralPath "$run/capture.bin" -Destination $dir }
+        $lines = ($prefix + $stdout.GetAwaiter().GetResult()) -split '\r?\n'
         $samples = @($lines -match '^\[sample\] ' -replace '^\[sample\] ','')
         if (!$samples.Count -or $child.ExitCode) { throw "Profiler failed, exit $($child.ExitCode)" }
         @('utc,elapsed,received,admitted,skipped,encoded,repeated,repeat_checks,repeat_busy,video_packets,audio_packets,callbacks,payload,allocated,pool,pending,video_queue_peak,audio_queue_peak,spool_bytes,spool_writes,alloc_total,heap,gen0,gen1,gen2,pause_ms,contentions,video_depth') + $samples | Set-Content "$dir/replay.csv"
@@ -111,14 +130,14 @@ try {
             (Select-String -Quiet -SimpleMatch 'Microphone (capture start)' -LiteralPath "$run/logs/update.log")
         $meta.encode_failures = @($lines -match 'a picture was not encoded').Count
         $meta.mft = [bool]($lines -match '^\[mft\] audio encoder')
-        $meta.stdout_bytes = [Text.Encoding]::UTF8.GetByteCount($stdout.Result)
+        $meta.stdout_bytes = [Text.Encoding]::UTF8.GetByteCount($prefix + $stdout.Result)
         $meta.stderr_bytes = [Text.Encoding]::UTF8.GetByteCount($stderr.Result)
         $meta.log_bytes = (Get-ChildItem "$run/logs" -File | Measure-Object Length -Sum).Sum
         $meta.spool_directory = Test-Path "$run/Clippy/spool"
         $meta.mp4_bytes = @(Get-ChildItem "$run/clips" -Filter '*.mp4' | Sort-Object Name | ForEach-Object Length)
         if (!$native.Count -or ($Export -and $meta.mp4_bytes.Count -ne 2)) { throw 'Missing NVENC data or exports.' }
         if ($StressExports) {
-            $expected = if ($Seconds -eq 350) { 6 } else { 12 }
+            $expected = if ($Seconds -eq 350) { 6 } else { $Seconds / 150 }
             if ($meta.mp4_bytes.Count -ne $expected) { throw "Expected $expected exports, got $($meta.mp4_bytes.Count)." }
             if ($KeepClips) { Copy-Item -LiteralPath "$run/clips" -Destination "$dir/clips" -Recurse }
         }
