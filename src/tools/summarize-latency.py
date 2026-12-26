@@ -53,7 +53,7 @@ def summarize(run, meta):
     row = dict(run=run.name, codec=meta["codec"], mode=meta["mode"], seconds=duration, monitor_s=covered,
                profile="off" if control else "trace" if meta.get("latency") else "basic",
                alloc_kib_s=delta(samples, "alloc_total") / duration / 1024,
-               failures=meta["encode_failures"], clips=len(meta["mp4_bytes"]),
+               failures=meta["encode_failures"], clips=len(meta["mp4_bytes"]), media_mib=sum(meta["mp4_bytes"])/2**20,
                exe=meta["binary_sha256"], dll=meta["bridge_sha256"])
     for key in ("host_cpu_pct", "cpu_pct", "user_pct", "kernel_pct", "switches_s", "hard_faults_s",
                 "ws_mb", "private_mb", "gpu_encode_pct", "all_encode_pct", "all_3d_pct", "board_gpu_pct"):
@@ -87,8 +87,41 @@ def summarize(run, meta):
     return row
 
 
+def worst_gaps(run, trace):
+    # Keep the largest stall in each phase and every stall above 250 ms.
+    # Counters are for the containing external sample, not the gap itself.
+    source = run / "whole" if (run / "whole/stalls.csv").exists() else run
+    stalls = read(source / "stalls.csv")
+    worst = {}
+    for s in stalls:
+        warm = float(s["end_s"]) < 200
+        if warm not in worst or float(s["gap_ms"]) > float(worst[warm]["gap_ms"]):
+            worst[warm] = s
+    selected = [s for s in stalls if s in worst.values() or float(s["gap_ms"]) > 250]
+    monitor = read(run / "monitor.csv")
+    origin = (trace["utc_ticks"] - 621355968000000000) / 10**7
+    for s in selected:
+        when = origin + float(s["end_s"])
+        s["counter_utc"] = ""
+        for sample in monitor:
+            if 0 <= utc(sample)-when < float(sample["dt"]):
+                s["counter_utc"] = sample["utc"]
+                for key in ("host_cpu_pct", "cpu_pct", "switches_s", "hard_faults_s", "gpu_encode_pct"):
+                    s[key] = sample[key]
+                break
+    with (run / "threads.csv").open(newline="", encoding="utf-8-sig") as file:
+        lookup = {(s["counter_utc"], s["tid"]): [] for s in selected}
+        for s in selected:
+            lookup[s["counter_utc"], s["tid"]].append(s)
+        for sample in csv.DictReader(file):
+            for s in lookup.get((sample["utc"], sample["tid"]), ()):
+                for key in ("switches_s", "user_pct", "kernel_pct"):
+                    s["thread_" + key] = sample[key]
+    return [dict(run=run.name, **s) for s in selected]
+
+
 def main(root):
-    runs, calls, detail, exports = [], [], [], []
+    runs, calls, detail, exports, rare = [], [], [], [], []
     for path in sorted(root.glob("*/run.json")):
         run = path.parent
         meta = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -104,6 +137,7 @@ def main(root):
         trace = json.loads((run / "latency.json").read_text())
         if trace["lost"] or "Lock" not in trace["stage_ms"]:
             raise ValueError(f"{run}: incomplete trace or incompatible bridge")
+        rare.extend(worst_gaps(run, trace))
         def append(name, stats):
             row = dict(run=run.name, after=trace["after_s"], seconds=trace["window_s"], stage=name)
             row.update({k: v for k, v in stats.items() if not isinstance(v, dict)})
@@ -117,7 +151,7 @@ def main(root):
             append(op + "Hold", stats["hold_ms"])
         for stage, stats in trace["stage_ms"].items():
             append(stage, stats)
-    for name, rows in (("runs", runs), ("calls", calls), ("detail", detail), ("exports", exports)):
+    for name, rows in (("runs", runs), ("calls", calls), ("detail", detail), ("exports", exports), ("rare", rare)):
         write(root / (name + ".csv"), rows)
 
 

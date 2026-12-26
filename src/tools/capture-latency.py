@@ -303,12 +303,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--after", type=float, default=0)
+    parser.add_argument("--out", type=Path, help="Separate directory for an additional window")
     args = parser.parse_args()
+    out = args.out or args.run
+    out.mkdir(parents=True, exist_ok=True)
     with (args.run / "capture.bin").open("rb") as stream:
         summary, gaps, waits = analyze(stream, args.after)
-    (args.run / "latency.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (out / "latency.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     for name, rows in (("stalls", gaps), ("waits", waits)):
-        with (args.run / (name + ".csv")).open("w", newline="", encoding="utf-8") as file:
+        with (out / (name + ".csv")).open("w", newline="", encoding="utf-8") as file:
             if rows:
                 writer = csv.DictWriter(file, fieldnames=rows[0], lineterminator="\n")
                 writer.writeheader()
