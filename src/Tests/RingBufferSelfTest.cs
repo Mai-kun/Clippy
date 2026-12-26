@@ -25,6 +25,7 @@ internal static class RingBufferSelfTest
         failures += Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
         failures += Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
         failures += Check("replay: repeated snapshots survive capture resets in both modes", ReplaySnapshotsAcrossResets);
+        failures += Check("replay: eviction and reset cannot recycle a snapshot during copy", CopyDuringEviction);
         failures += Check("replay: rapid snapshots during a video-only restart", ReplayDuringRestart);
         failures += Check("replay: one memory budget, VBR spikes and oversized packets", ReplayBudget);
         failures += Check("replay: concurrent capture cannot overwrite snapshots", ReplayConcurrency);
@@ -179,6 +180,49 @@ internal static class RingBufferSelfTest
             finally { TryDelete(dir); }
         }
         return null;
+    }
+
+    private static string? CopyDuringEviction()
+    {
+        var config = new ClippyConfig { MaxBufferMemoryMB = 1, BufferStorageMode = "ram_only" };
+        var (video, audio, _, _) = RingBuffer.CreateReplay(config, null, 32);
+        void Fill(int i)
+        {
+            video.Push(BitConverter.GetBytes(i), i, true);
+            audio.Push(BitConverter.GetBytes(~i), i, true);
+        }
+        Fill(10);
+        Fill(11);
+        var saved = video.TryCopyReplay(audio, 10, 11, () =>
+        {
+            if (Monitor.IsEntered(video.Gate)) throw new InvalidOperationException("gate held during copy");
+            // A second snapshot must not clear the first reader's protection.
+            var nested = ClipBuilder.SliceReplay(video, audio, null, null, 10, 11);
+            if (nested.Video.Count != 2 || nested.Audio.Count != 2) throw new InvalidOperationException();
+            PacketBufferPool.Trim();
+            // Force time eviction on video and an explicit reset on audio.
+            video.Push(BitConverter.GetBytes(400), 400, true);
+            audio.Clear();
+            if (PacketBufferPool.CachedBytes != 0) throw new InvalidOperationException("exposed rented data");
+            Fill(401);
+            Fill(402);
+        });
+        if (saved is not { } pair || pair.Video.Count != 2 || pair.Audio.Count != 2)
+            return "lost original snapshot";
+        for (int i = 0; i < 2; i++)
+            if (BitConverter.ToInt32(pair.Video[i].Span) != 10 + i ||
+                BitConverter.ToInt32(pair.Audio[i].Span) != ~(10 + i))
+                return "payload was reused while the snapshot was in progress";
+        try
+        {
+            video.TryCopyReplay(audio, 400, 402, () => throw new OperationCanceledException());
+            return "copy did not throw";
+        }
+        catch (OperationCanceledException) { }
+        PacketBufferPool.Trim();
+        video.Clear();
+        audio.Clear();
+        return PacketBufferPool.CachedBytes == 0 ? "failed copy disabled pool returns" : null;
     }
 
     private static string? ReplayDuringRestart()

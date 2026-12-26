@@ -22,10 +22,12 @@ internal static class ClipBuilder
     public static (List<StoredPacket> Video, List<StoredPacket> Audio) SliceReplay(
         RingBuffer video, RingBuffer audio, DiskSpooler? videoSpool, DiskSpooler? audioSpool, double from, double to)
     {
-        // In Only RAM, either stream can evict the other. Hold their shared lock across both copies.
+        // In Only RAM, either stream can evict the other. Select both ranges under the same gate.
         // Hybrid owns separate rings and must never wait for the spool while holding a ring lock.
         if (videoSpool is null && audioSpool is null)
         {
+            if (video.TryCopyReplay(audio, from, to) is { } saved)
+                return saved;
             using (new RingBuffer.SnapshotGate(video))
                 return Snapshot();
         }

@@ -30,6 +30,9 @@ internal sealed class RingBuffer
         public readonly long Limit;
         public readonly RingBuffer Video;
         public readonly RingBuffer Audio;
+        // Protected by this budget's monitor. During a snapshot, evicted arrays
+        // go to the GC instead of becoming writable by the next renter.
+        public bool Copying;
         private Action? onLimited;
 
         public MemoryBudget(Func<double> history, long limit, Action? onLimited)
@@ -279,8 +282,8 @@ internal sealed class RingBuffer
 
     /// <summary>
     /// Removes the oldest packet. With <see cref="OnEvicted"/> wired it is handed over (still under
-    /// the ring's lock); otherwise it goes back to the pool, which is the pure-RAM behaviour the
-    /// self-tests exercise.
+    /// the ring's lock). Only RAM returns the array to the pool unless an in-progress
+    /// snapshot may still be reading it. In that case the GC reclaims it.
     /// </summary>
     private void EvictHead()
     {
@@ -291,50 +294,103 @@ internal sealed class RingBuffer
         packets[head++] = null!; // Release the reference immediately, even before Compact runs.
         if (OnEvicted is { } sink)
             sink(packet);
-        else
+        else if (budget?.Copying != true)
             packet.Release();
     }
 
     /// <summary>
     /// Packets whose capture time falls in [from, to], COPIED into fresh buffers.
     ///
-    /// Copies, not references, and that is deliberate. The encoders go on pushing while an export
-    /// writes its slice, and what Trim() evicts goes back to the pool sooner or later. A slice holding
-    /// the ring's own packets would be overwritten from the moment the lock is released, which corrupts
-    /// a clip in a way nobody can reproduce.
+    /// Independent copies let the encoders keep pushing and reusing evicted
+    /// buffers while the muxer writes the file.
     /// </summary>
     public List<StoredPacket> Slice(double from, double to)
     {
         lock (gate)
         {
             var end = EndIndex(to);
-            var first = end;
-            while (first > head && packets[first - 1].CaptureClockSeconds >= from)
-                first--;
-            return CopyRange(first, end);
+            return CopyRange(FirstIndex(from, end), end);
         }
     }
 
-    /// <summary>
-    /// Find the starting picture before copying. Use its index because several NAL units can
-    /// share a timestamp. Hybrid can look further back on disk when the keyframe is missing.
-    /// </summary>
+    private int FirstIndex(double from, int end)
+    {
+        var first = end;
+        while (first > head && packets[first - 1].CaptureClockSeconds >= from)
+            first--;
+        return first;
+    }
+
+    /// <summary>Several NAL units can share a timestamp. Select by index.</summary>
     internal List<StoredPacket> SliceFromKeyframe(double from, double to, bool allowShorter)
     {
         using (new SnapshotGate(this))
         {
             var end = EndIndex(to);
-            var first = end;
-            for (var i = end - 1; i >= head; i--)
-            {
-                if (!packets[i].IsKeyframe)
-                    continue;
-                if (packets[i].CaptureClockSeconds <= from)
-                    return CopyRange(i, end);
-                first = i;
-            }
-            return allowShorter ? CopyRange(first, end) : [];
+            return CopyRange(FirstPicture(from, end, allowShorter), end);
         }
+    }
+
+    private int FirstPicture(double from, int end, bool allowShorter)
+    {
+        var first = end;
+        for (var i = end - 1; i >= head; i--)
+        {
+            if (!packets[i].IsKeyframe)
+                continue;
+            if (packets[i].CaptureClockSeconds <= from)
+                return i;
+            first = i;
+        }
+        return allowShorter ? first : end;
+    }
+
+    // Select both tracks atomically. Only one reader can copy outside the
+    // gate. A concurrent caller falls back to copying under the same gate.
+    // The returned snapshot always owns independent arrays on both tracks.
+    internal (List<StoredPacket> Video, List<StoredPacket> Audio)? TryCopyReplay(
+        RingBuffer audio, double from, double to, Action? beforeCopyForTest = null)
+    {
+        if (budget is null || budget.Video != this || budget.Audio != audio)
+            return null;
+
+        List<StoredPacket> pictures, sound;
+        using (new SnapshotGate(this))
+        {
+            if (budget.Copying || OnEvicted != null || audio.OnEvicted != null)
+                return null;
+            int end = EndIndex(to);
+            int first = FirstPicture(from, end, allowShorter: true);
+            if (first == end) return ([], []);
+            pictures = packets.GetRange(first, end - first);
+            int audioEnd = audio.EndIndex(to);
+            int audioFirst = audio.FirstIndex(pictures[0].CaptureClockSeconds, audioEnd);
+            sound = audio.packets.GetRange(audioFirst, audioEnd - audioFirst);
+            budget.Copying = true;
+        }
+        try
+        {
+            beforeCopyForTest?.Invoke();
+            CopySelected(pictures, 1);
+            CopySelected(sound, 2);
+            return (pictures, sound);
+        }
+        finally
+        {
+            lock (gate) budget.Copying = false;
+        }
+    }
+
+    private static void CopySelected(List<StoredPacket> selected, int track)
+    {
+        long start = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
+        for (int i = 0; i < selected.Count; i++)
+        {
+            var src = selected[i];
+            selected[i] = new StoredPacket(src.Span.ToArray(), src.Length, src.CaptureClockSeconds, src.IsKeyframe);
+        }
+        if (start != 0)
+            CaptureTrace.Write(11, start, Stopwatch.GetTimestamp(), selected.Count, track, 1);
     }
 
     private int EndIndex(double to)
@@ -364,8 +420,9 @@ internal sealed class RingBuffer
         // An export may be copying packets out right now, and Release hands their buffers to the pool.
         lock (gate)
         {
-            for (var i = head; i < packets.Count; i++)
-                packets[i].Release();
+            if (budget?.Copying != true)
+                for (var i = head; i < packets.Count; i++)
+                    packets[i].Release();
             packets.Clear();
             head = 0;
             retainedBytes = payloadBytes = 0;
