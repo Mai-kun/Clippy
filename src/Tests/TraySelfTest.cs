@@ -18,6 +18,7 @@ internal static class TraySelfTest
         failures += Check("Tray: a key that saves the other clip is refused", TakenKeys);
         failures += Check("Tray: a storage limit names what it deletes", LimitTexts);
         failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
+        failures += Check("Tray: replay storage changes on Restart and a pending change can be cancelled", ReplayStorage);
         failures += Check("Tray: only encoders that can run are offered", Encoders);
         failures += Check("Tray: a clip can be saved from the menu", SaveRows);
         failures += Check("Tray: the last clip is the newest one", LastClip);
@@ -202,6 +203,27 @@ internal static class TraySelfTest
         {
             Environment.SetEnvironmentVariable("PATH", before);
         }
+    });
+
+    private static void ReplayStorage() => WithConfigFile("{}", path =>
+    {
+        using var menu = new Menu(path);
+        Row Storage(uint id) => menu.Rows().Single(row => row.Id == id);
+        string Choose(uint id) => string.Join(" ", Cards.During(() => menu.Click((int)id)));
+
+        Expect(Storage(TraySettings.OnlyRam).Checked, true, "default mode");
+        Expect(Choose(TraySettings.OnlyRam), "", "click on the active mode");
+        Expect(File.ReadAllText(path), "{}", "unchanged settings");
+        Expect(Choose(TraySettings.Hybrid).Contains("Restart clears replay history"), true, "warning before restart");
+        Expect(Storage(TraySettings.OnlyRam).Label, "Only RAM (Default) (active)", "running mode");
+        Expect(Storage(TraySettings.Hybrid).Label, "Hybrid (RAM + SSD) (after Restart)", "pending mode");
+        Expect(Choose(TraySettings.Hybrid), "", "repeat pending choice");
+        using var restarted = new Menu(path);
+        Expect(restarted.Rows().Single(row => row.Checked && row.Id == TraySettings.Hybrid).Label,
+            "Hybrid (RAM + SSD)", "mode after restart");
+        Choose(TraySettings.OnlyRam);
+        Expect(ClippyConfig.LoadFrom(path).BufferStorageMode, "ram_only", "cancelled change");
+        Expect(Storage(TraySettings.OnlyRam).Label, "Only RAM (Default)", "no pending change");
     });
 
     private static void SaveRows() => WithConfigFile("{ \"ShortClipSeconds\": 90, \"LongClipHotkey\": \"NumPad1\" }", path =>

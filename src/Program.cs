@@ -173,8 +173,8 @@ TaskScheduler.UnobservedTaskException += (_, e) =>
     e.SetObserved();
 };
 
-// Only the holder of the instance lock may do this: anyone else would be wiping the history of the
-// recorder that is running.
+// Only the instance lock holder may remove abandoned Hybrid segments. Also run this on a switch
+// to Only RAM: cleanup does not create a spool directory or start a writer.
 if (ownsSpool)
     DiskSpooler.Cleanup();
 

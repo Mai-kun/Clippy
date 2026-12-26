@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 namespace Clippy;
 
 /// <summary>
-/// The Linux backend: wires the portal capture, the two pipelines, the hybrid buffer and the
+/// The Linux backend: wires the portal capture, the two pipelines, the replay buffer and the
 /// trigger mechanisms into the same run/export shape the Windows ScreenCapture follows. Every
 /// cross-platform building block -- RingBuffer, DiskSpooler, TrackAligner, Mp4Writer, the parsers,
 /// ClipsQuota -- is used exactly as Windows uses it, so a Linux clip and a Windows clip are the
@@ -120,14 +120,13 @@ internal sealed class LinuxPlatformBackend : IPlatformBackend
 }
 
 /// <summary>
-/// One recording run on Linux. Owns the hybrid buffer (the same RAM head and disk tail
-/// as Windows), both pipelines, every clip trigger, and the export that turns ring
+/// One recording run on Linux. Owns the replay buffer shared with the Windows implementation,
+/// both pipelines, every clip trigger, and the export that turns ring
 /// contents into an MP4 -- the same algorithm, step for step, as ScreenCapture.ExportClip.
 /// </summary>
 internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 {
-    // Same limits as ScreenCapture, for the same reasons: 32 s of RAM head serves a 30 s short clip
-    // with margin; the disk tail stretches the total replay depth past any clip length.
+    // Same export checks as ScreenCapture, in either storage mode.
     private const double MaxCaptureStalenessSeconds = 5.0;
     private const long MinFreeSpaceBytes = 300L * 1024 * 1024;
 
@@ -180,25 +179,20 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (options.EncoderName != config.VideoEncoder)
             Console.WriteLine("--encoder has no effect on Linux; set VideoEncoder in config.json.");
 
-        Console.WriteLine($"Recording [{config.VideoEncoder}] into a hybrid ring: " +
-            $"{LinuxVideoPipeline.RamHeadSeconds:F0}s RAM head + disk spool to {DiskSpooler.ReplayHistorySeconds(config, options.Duration):F0}s total.");
-        Console.WriteLine("Nothing is written until an export happens (--save-short saves " +
-            $"{config.ShortClipSeconds:F0} s, --save-long saves {config.LongClipSeconds:F0} s).");
-
-        Console.CancelKeyPress += OnCancel;
-
-        // Tier 2 first: the rings need their eviction sink at construction time, because the very
-        // first trim can happen on the very first push. Identical wiring to ScreenCapture.
-        Func<double> diskHistory = () => DiskSpooler.ReplayHistorySeconds(config, options.Duration) - LinuxVideoPipeline.RamHeadSeconds;
-        videoSpool = new DiskSpooler("video", diskHistory);
-        audioSpool = new DiskSpooler("audio", diskHistory);
-        videoRing = new RingBuffer(LinuxVideoPipeline.RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
-        audioRing = new RingBuffer(LinuxVideoPipeline.RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
-        videoHistory = new LinuxVideoHistory(videoRing, videoSpool);
         var exitCode = 0;
-
+        Console.CancelKeyPress += OnCancel;
         try
         {
+            (videoRing, audioRing, videoSpool, audioSpool) = RingBuffer.CreateReplay(
+                config, options.Duration, LinuxVideoPipeline.RamHeadSeconds, NotificationCenter.ReplayLimited);
+            videoHistory = new LinuxVideoHistory(videoRing, videoSpool);
+            var history = DiskSpooler.ReplayHistorySeconds(config, options.Duration);
+            var storage = videoSpool is null
+                ? $"Only RAM ({config.MaxBufferMemoryMB} MiB limit)"
+                : $"Hybrid ({LinuxVideoPipeline.RamHeadSeconds:F0}s RAM head + disk spool)";
+            Console.WriteLine($"Recording [{config.VideoEncoder}] with {storage}, up to {history:F0}s of history.");
+            Console.WriteLine($"--save-short saves {config.ShortClipSeconds:F0} s, --save-long saves {config.LongClipSeconds:F0} s.");
+
             // The shared notification pipeline, installed before anything can fire an export or an
             // update flow: one presenter for the whole run, one overlay card for everything it
             // announces. Unset (and its window torn down) in Dispose.
@@ -731,12 +725,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     /// <summary>
     /// Writes the last <paramref name="durationSeconds"/> still held in the rings to an MP4 file.
-    /// Step-for-step the ScreenCapture.ExportClip algorithm: staleness, free space, hybrid slices,
+    /// Step-for-step the ScreenCapture.ExportClip algorithm: staleness, free space, replay snapshot,
     /// ClipBuilder, notifications, quota.
     /// </summary>
     public string? ExportClip(double durationSeconds)
     {
-        if (video is not { Sps: not null, Pps: not null } || videoRing is null || videoHistory is null)
+        if (video is not { Sps: not null, Pps: not null } || videoRing is null || audioRing is null || videoHistory is null)
         {
             Console.WriteLine("Export: nothing to export yet (recorder not started or no SPS/PPS seen).");
             return NotSaved(video is null ? noVideoReason : "Recording has not started yet");
@@ -749,9 +743,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
         // A capture that has not produced a frame for this long is broken; exporting its ring would
         // hand the user a plausible-looking but stale clip.
-        if (videoRing is { Count: > 0 })
+        if (videoRing.LatestTimestamp is { } newest)
         {
-            var staleFor = to - videoRing.NewestSeconds;
+            var staleFor = to - newest;
             if (staleFor > MaxCaptureStalenessSeconds)
             {
                 Console.WriteLine($"Export: capture pipeline FROZEN -- the newest frame is " +
@@ -785,10 +779,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
         // The packets and the pipeline whose parameter sets describe them are taken together: a codec
         // switch in between would leave a clip whose header belongs to a different stream.
-        List<StoredPacket> videoPackets;
-        LinuxVideoPipeline pipeline;
-        byte[] sps, pps;
-        byte[]? vps;
+        List<StoredPacket> videoPackets, audioPackets;
+        StreamFormat format;
         lock (videoHistory.Gate)
         {
             if (video is not { Sps: { } currentSps, Pps: { } currentPps } current)
@@ -796,14 +788,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                 Console.WriteLine("Export: the capture is being restarted, nothing to export yet.");
                 return NotSaved("The screen capture is restarting");
             }
-            (pipeline, sps, pps, vps) = (current, currentSps, currentPps, current.Vps);
-            videoPackets = ClipBuilder.SliceFromKeyframe(videoRing!, videoSpool, from, to);
+            format = new StreamFormat(currentSps, currentPps, current.Vps, current.Width, current.Height);
+            (videoPackets, audioPackets) = ClipBuilder.SliceReplay(videoRing, audioRing, videoSpool, audioSpool, from, to);
         }
-        var start = videoPackets.Count > 0 ? videoPackets[0].CaptureClockSeconds : from;
-        var audioPackets = DiskSpooler.SliceHybrid(audioRing!, audioSpool, start, to);
 
         // An empty audio slice gives a clip without sound, not a refusal, exactly as on Windows.
-        var clip = ClipBuilder.Build(new StreamFormat(sps, pps, vps, pipeline.Width, pipeline.Height), videoPackets, audioPackets);
+        var clip = ClipBuilder.Build(format, videoPackets, audioPackets);
         if (clip is null)
         {
             ReleaseExportMemory();
@@ -1173,6 +1163,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         midExportTimer?.Dispose();
         memoryTrimTimer?.Dispose();
         memoryTrimTimer = null;
+        videoRing?.Clear();
+        audioRing?.Clear();
         videoSpool?.Dispose();
         videoSpool = null;
         audioSpool?.Dispose();

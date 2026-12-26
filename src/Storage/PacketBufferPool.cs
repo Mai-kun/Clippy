@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace Clippy;
 
 /// <summary>
@@ -19,13 +17,22 @@ namespace Clippy;
 internal static class PacketBufferPool
 {
     private const int BucketCount = 131;
-    private static readonly ConcurrentStack<byte[]>[] Buckets = new ConcurrentStack<byte[]>[BucketCount];
+    // Spare arrays are separate from live replay packets. Keep the count and stacks under
+    // one short lock so Trim can race with both encoders and the Hybrid spool writers.
+    internal const int MaxCachedBytes = 16 * 1024 * 1024;
+    private static readonly Stack<byte[]>[] Buckets = new Stack<byte[]>[BucketCount];
+    private static int cachedBytes;
+
+    internal static int CachedBytes
+    {
+        get { lock (Buckets) return cachedBytes; }
+    }
 
     static PacketBufferPool()
     {
         for (var i = 0; i < BucketCount; i++)
         {
-            Buckets[i] = new ConcurrentStack<byte[]>();
+            Buckets[i] = new Stack<byte[]>();
         }
     }
 
@@ -38,9 +45,13 @@ internal static class PacketBufferPool
             minLength = 512;
 
         var (bucketIndex, bucketSize) = GetBucketIndexAndSize(minLength);
-        if (bucketIndex >= 0 && Buckets[bucketIndex].TryPop(out var rented))
+        lock (Buckets)
         {
-            return rented;
+            if (bucketIndex >= 0 && Buckets[bucketIndex].TryPop(out var rented))
+            {
+                cachedBytes -= rented.Length;
+                return rented;
+            }
         }
 
         return new byte[bucketSize];
@@ -61,14 +72,17 @@ internal static class PacketBufferPool
         var maxCount = bucketIndex switch
         {
             < 8 => 64,   // small <= 4 KB: up to 64 buffers
-            < 23 => 32,  // medium <= 64 KB: up to 32 buffers
+            < 23 => 128, // room for a two-second GOP at 60 fps, still subject to the byte limit
             < 51 => 16,  // large <= 512 KB: up to 16 buffers
             _ => 8       // very large > 512 KB: up to 8 buffers
         };
 
-        if (Buckets[bucketIndex].Count < maxCount)
+        lock (Buckets)
         {
+            if (cachedBytes + buffer.Length > MaxCachedBytes || Buckets[bucketIndex].Count >= maxCount)
+                return;
             Buckets[bucketIndex].Push(buffer);
+            cachedBytes += buffer.Length;
         }
     }
 
@@ -77,9 +91,11 @@ internal static class PacketBufferPool
     /// </summary>
     public static void Trim()
     {
-        for (var i = 0; i < BucketCount; i++)
+        lock (Buckets)
         {
-            Buckets[i].Clear();
+            foreach (var bucket in Buckets)
+                bucket.Clear();
+            cachedBytes = 0;
         }
     }
 

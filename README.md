@@ -20,7 +20,7 @@ Most modern game recorders (Medal, Outplayed) are built on Electron: 300–500 M
 
 * 🚀 **0.2% CPU and 0-copy VRAM:** the desktop frame captured via `Windows.Graphics.Capture` goes straight into the NVENC chip in video-card memory — no hundreds of MB/s pumped through the CPU and PCIe.
 * 📦 **Tiny footprint (~8 MB):** a fully native executable (Native AOT) with no .NET Runtime requirement. The release archive weighs about 4 MB.
-* 🧠 **Two-tier hybrid buffer:** the freshest 32 seconds live in RAM, while the long 3-minute tail spills to an SSD cache — process memory stays pinned at ~50–120 MB.
+* 🧠 **Only RAM by default.** Clippy keeps replay history in memory without writing temporary video or audio files. Choose **Hybrid (RAM + SSD)** in the tray to use less RAM.
 * 🎬 **Hardware HEVC (H.265) out of the box:** a three-minute clip weighs 110–140 MB at the default 6 Mbps, and about half of that at 3 Mbps.
 * 🎧 **Reference-grade A/V sync:** audio latency locked at -15…-20 ms with exactly 0.0 ms of drift at any recording length.
 * 🪟 **Clean background start:** no flickering black console windows — Clippy boots straight into the system tray, runs on hotkeys (F8 / F9) and announces a saved clip with a small card.
@@ -66,7 +66,7 @@ Both keys are rebindable right from the tray context menu (F1–F12, NumPad 0–
 
 On Windows the game receives the key as well, and it does not matter whether Shift, Ctrl or Alt is held. If F8 or F9 does something in your game (F9 is often quick load), pick another key in the tray. On Linux with X11 it is the other way round: the key reaches only Clippy.
 
-**On Windows, if the game or its launcher runs as administrator, the hotkeys do nothing while it is in front**, without a sound or a card: Windows hides the keyboard from programs that do not have the same rights. Press Alt+Tab to get to another window and press F9 there, or save from the tray menu: the last three minutes are still in memory and on disk. Or start Clippy as administrator too; the autostart shortcut does not do that.
+**On Windows, if the game or its launcher runs as administrator, the hotkeys do nothing while it is in front**, without a sound or a card. Windows hides the keyboard from programs that do not have the same rights. Press Alt+Tab to get to another window and press F9 there, or save from the tray menu. Clippy keeps recording in the meantime. You can also start Clippy as administrator. The autostart shortcut does not do that.
 
 After a clip is saved, Clippy plays its short built-in sound and shows a save notification: by default a compact dark banner in the top-right corner in Medal / ShadowPlay style — it doesn't steal focus or swallow clicks (never interrupts the game), fades in, shows the length and size of the clip for a couple of seconds and softly fades out. Windows' own notification chime is muted, so you only hear Clippy's sound. A clip that could not be saved has a sound of its own, two falling notes, and the card gives the reason. The style is switchable in the tray (**Notifications** menu) or via `NotificationType` in `config.json`: `overlay` (in-game banner), `windows_toast` (plain system notification), or `none` (sound only; answers to a click in the tray menu and problems are still shown).
 
@@ -74,14 +74,16 @@ After a clip is saved, Clippy plays its short built-in sound and shows a save no
 
 ## Settings: `config.json`
 
-Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.example.json` — a sample of every setting, with comments in Russian. Copy it to `config.json` for manual tuning. Clippy reads the file when it starts.
+Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.example.json` — a sample of every setting, with comments in Russian. Edit your existing `config.json` or copy the example if the file is missing. Clippy reads the file when it starts.
 
 | Parameter | Default | Description |
 |---|---|---|
 | `OutputFolder` | `clips` | Folder for saved clips |
 | `LogsFolder` | `logs` | Folder for the logs of ffmpeg. At startup only the 10 newest session logs are kept; no other file in the folder is touched. Clippy's own logs are always in `logs` next to the program |
-| `ShortClipSeconds` | `30` | Short clip length (F8) |
-| `LongClipSeconds` | `180` | Long clip length (F9) |
+| `BufferStorageMode` | `ram_only` | Replay storage, either `ram_only` or `hybrid` |
+| `MaxBufferMemoryMB` | `1024` | Shared video and audio buffer limit in MiB for Only RAM (1–4096) |
+| `ShortClipSeconds` | `30` | Short clip length (F8), greater than 0 and up to 1800 seconds |
+| `LongClipSeconds` | `180` | Long clip length (F9), greater than 0 and up to 1800 seconds |
 | `ShortClipHotkey` | `F8` | Short clip hotkey (`F1`–`F24`, `NumPad0`–`NumPad9`) |
 | `LongClipHotkey` | `F9` | Long clip hotkey (`F1`–`F24`, `NumPad0`–`NumPad9`) |
 | `PlaySoundNotification` | `true` | Play a sound when a clip is saved, and another one when it could not be |
@@ -108,20 +110,18 @@ If you choose a limit or a folder in the tray and the clips already there are ov
 
 Clips are saved **strictly** when you ask for one, with a hotkey or from the tray menu. On exit (Exit in the tray menu) Clippy saves nothing extra and releases its resources immediately.
 
-### Memory architecture and bitrate
+### Replay storage and memory
 
-Clippy continuously holds the last 190 seconds of history (310 when the long clip is set to 5 minutes) in a two-tier store:
-1. **RAM head (Tier 1):** only the last 32 seconds of already-encoded video stream live in memory.
-2. **Disk cache (Tier 2):** frames older than 32 seconds spill into temporary segments under `%TEMP%\Clippy\spool` (on Linux `~/.cache/Clippy/spool`). They are gone as soon as Clippy ends, even if it crashes or you sign out.
+Clippy aims to keep **190 seconds** of encoded video and audio. That gives the three-minute clip an extra 10 seconds to find a starting keyframe. A longer clip or `--record` run extends the target, so a five-minute clip gets 310 seconds.
 
-| `VideoBitrateMbps` | RAM head (32 s) usage |
-|---|---|
-| 12 | ~48 MB |
-| 8 | ~32 MB |
-| 6 (default) | ~24 MB |
-| 4 | ~16 MB |
+* **Only RAM (Default)** keeps the replay in memory. Clippy starts no spool writers and creates no replay files. The OS may still use the Windows pagefile or Linux swap. Settings, logs and saved MP4s still go to disk. New installations and older configs with a missing or invalid `BufferStorageMode` use this mode.
+* **Hybrid (RAM + SSD)** keeps about 32 seconds in memory and writes older packets to temporary files in `%TEMP%\Clippy\spool` on Windows or normally `~/.cache/Clippy/spool` on Linux. An explicit `hybrid` setting survives updates.
 
-The short clip (F8, 30 s) is cut **100% from RAM in 0.001 seconds**. The long one (F9, 180 s) is stitched quickly from RAM plus the SSD cache. Total memory use stays at ~50–120 MB while recording; for the moment of saving, the size of the clip comes on top.
+Choose **Buffer Storage** in the tray, then **Restart** to apply the change. The menu shows which mode is active and which will take effect after restart. **Save any replay you want to keep first.** Restart clears unsaved history.
+
+In Only RAM, `MaxBufferMemoryMB` limits the allocated video and audio packet buffers together. At 6 Mbps, 190 seconds of video alone is about 143 MB before audio and allocation overhead. If the limit is reached, Clippy drops the oldest data up to a decodable keyframe and warns once per session. Clips and `--record` output can be shorter. Clippy never switches to disk automatically.
+
+Total process memory also includes the encoders, up to 16 MiB of reusable packet buffers and temporary export data. For a short clip Clippy copies only the packets from the selected keyframe to the end of the clip.
 
 ### HEVC (H.265) codec efficiency
 
@@ -155,6 +155,7 @@ Right-click the tray icon next to the clock for the menu. On Windows a double-cl
 | **Open Config** | open the settings file, `config.json`, in a text editor |
 | **Short Clip Duration** | short clip length: 15 / 30 / 60 seconds |
 | **Long Clip Duration** | long clip length: 1 / 2 / 3 / 5 minutes |
+| **Buffer Storage** | choose **Only RAM (Default)** or **Hybrid (RAM + SSD)**, then select **Restart** |
 | **Video Bitrate** | bitrate: 2 to 50 Mbps; every row says how large a minute of clip gets |
 | **Video Encoder** | encoder. Windows: `nvenc_direct` (0-copy VRAM), `h264_nvenc` or `libx264`. Linux: NVENC or the CPU. A row that needs ffmpeg is grey until there is one |
 | **Video Codec** | codec: `HEVC (H.265)` or `H.264` |
@@ -167,11 +168,11 @@ Right-click the tray icon next to the clock for the menu. On Windows a double-cl
 | **Ignore Discord Sound** | Windows only, on by default: the people you talk to in Discord are not in the clip, and while Discord runs the rest is recorded from all outputs at once. Works for the Discord app, not for Discord in a browser. A game started from inside Discord is left out with it |
 | **Start with System** | Linux only: start Clippy when you log in |
 | **Open Logs Folder** | open the `logs` folder next to the program |
-| **Check for Updates** | check GitHub for a new version and install it. Once one is known, the row reads **Update to v1.10.0** |
+| **Check for Updates** | check GitHub for a new version and install it. When available, the row shows the version, e.g. **Update to v1.12.0** |
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
 
-Settings apply on the fly, except that a new bitrate, codec or encoder needs **Restart** on Windows. They are saved to `config.json` automatically. Only the value you changed is written: your comments and manual edits stay. If the file has a mistake that makes it unreadable, Clippy says so, runs on the defaults, and keeps your file as `config.json.bad` before writing a new one. A single value that cannot be used is reported at startup and its default is used until you correct it.
+Most settings apply immediately. **Buffer Storage** requires **Restart** on both platforms. On Windows a new bitrate, codec or encoder also requires **Restart**. Clippy saves changes to `config.json` automatically and keeps your comments and manual edits. If the file has a mistake that makes it unreadable, Clippy says so, runs on the defaults, and keeps your file as `config.json.bad` before writing a new one. A single value that cannot be used is reported at startup and its default is used until you correct it.
 
 ---
 

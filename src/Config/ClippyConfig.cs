@@ -26,6 +26,13 @@ public sealed class ClippyConfig
 
     /// <summary>Where the logs of ffmpeg go. The program's own stay in <see cref="LogPaths.LogsDirectory"/>.</summary>
     public string LogsFolder { get; set; } = "logs";
+
+    /// <summary>Only an explicit "hybrid" enables temporary replay files, including on upgrade.</summary>
+    public string BufferStorageMode { get; set; } = "ram_only";
+
+    /// <summary>Combined video and audio packet budget in MiB for Only RAM. Export uses extra memory.</summary>
+    public int MaxBufferMemoryMB { get; set; } = 1024;
+
     public double ShortClipSeconds { get; set; } = 30;
     public double LongClipSeconds { get; set; } = 180;
     public string ShortClipHotkey { get; set; } = "F8";
@@ -105,8 +112,8 @@ public sealed class ClippyConfig
 
     /// <summary>
     /// Video bitrate in Mbps, used by the hardware (NVENC) rate control. The replay holds encoded
-    /// video, so this is close to a direct multiplier on the memory of its head, on its disk tail and on
-    /// the size of a clip. Clamped to 2-50, because below 2 the picture falls apart and above 50 the
+    /// video, so this is close to a direct multiplier on the size of the history and each saved clip.
+    /// Clamped to 2-50, because below 2 the picture falls apart and above 50 the
     /// files grow without any visible gain.
     /// Ignored by the software fallback, which is CRF-controlled and quality-targeted by design.
     /// </summary>
@@ -368,10 +375,12 @@ public sealed class ClippyConfig
             unusable.Add(name);
         }
 
-        // A negative clip length would make ExportClip slice an empty window, and a hotkey that
-        // is not a function key can never be pressed, so both are corrected here.
-        Check(nameof(ShortClipSeconds), ShortClipSeconds > 0, () => ShortClipSeconds = 30);
-        Check(nameof(LongClipSeconds), LongClipSeconds > 0, () => LongClipSeconds = 180);
+        BufferStorageMode = BufferStorageMode.ToLowerInvariant();
+        Check(nameof(BufferStorageMode), BufferStorageMode is "ram_only" or "hybrid", () => BufferStorageMode = "ram_only");
+        Check(nameof(MaxBufferMemoryMB), MaxBufferMemoryMB is >= 1 and <= 4096, () => MaxBufferMemoryMB = 1024);
+        // As with --record, a single clip can request at most half an hour of history.
+        Check(nameof(ShortClipSeconds), ShortClipSeconds is > 0 and <= 1800, () => ShortClipSeconds = 30);
+        Check(nameof(LongClipSeconds), LongClipSeconds is > 0 and <= 1800, () => LongClipSeconds = 180);
         Check(nameof(ShortClipHotkey), TryParseHotkey(ShortClipHotkey, out _), () => ShortClipHotkey = "F8");
         Check(nameof(LongClipHotkey), TryParseHotkey(LongClipHotkey, out _), () => LongClipHotkey = "F9");
         Check(nameof(MaxClipsFolderSizeGB), SupportedClipLimitsGB.Contains(MaxClipsFolderSizeGB), () => MaxClipsFolderSizeGB = 0);

@@ -32,6 +32,7 @@ internal static class ConfigSelfTest
     {
         var failures = 0;
         failures += Check("Config: a change leaves the rest of the file alone", ChangeKeepsTheFile);
+        failures += Check("Config: replay defaults, migration and explicit Hybrid survive reload", ReplaySettings);
         failures += Check("Config: a broken file is kept and reported", BrokenFile);
         failures += Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
         failures += Check("Config: the storage limit never moves to another folder", LimitStaysWithItsFolder);
@@ -226,6 +227,44 @@ internal static class ConfigSelfTest
         });
 
         Console.WriteLine("       kept as .bad without touching an earlier copy; a wrong value costs only itself");
+    }
+
+    private static void ReplaySettings()
+    {
+        const string old = """{ "LongClipHotkey": "F12", "FutureSetting": true } // mine""";
+        foreach (var original in new[] { null, old })
+        {
+            WithConfigFile(original, path =>
+            {
+                var config = ClippyConfig.LoadFrom(path);
+                Expect((config.BufferStorageMode, config.MaxBufferMemoryMB, config.Problem),
+                    ("ram_only", 1024, (string?)null), "new or upgraded profile");
+                if (original is not null)
+                    Expect(File.ReadAllText(path), old, "untouched older file");
+                config.Update(c => (c.BufferStorageMode, c.MaxBufferMemoryMB) = ("hybrid", 512));
+                PickBitrate(ClippyConfig.LoadFrom(path), 12);
+                var saved = ClippyConfig.LoadFrom(path);
+                Expect((saved.BufferStorageMode, saved.MaxBufferMemoryMB), ("hybrid", 512), "explicit settings");
+                if (original is not null)
+                {
+                    Expect(saved.LongClipHotkey, "F12", "old hotkey");
+                    Expect(File.ReadAllText(path).Contains("\"FutureSetting\": true"), true, "unknown setting");
+                }
+            });
+        }
+
+        foreach (var fields in new[]
+        {
+            """ "BufferStorageMode": "disk", "MaxBufferMemoryMB": 0 """,
+            """ "BufferStorageMode": null, "MaxBufferMemoryMB": 4097 """,
+            """ "BufferStorageMode": 1, "MaxBufferMemoryMB": "bad" """,
+        })
+            WithConfigFile("{ " + fields + ", \"ShortClipSeconds\": 0, \"LongClipSeconds\": 1801, \"VideoBitrateMbps\": 20 }", path =>
+            {
+                var c = ClippyConfig.LoadFrom(path);
+                Expect((c.BufferStorageMode, c.MaxBufferMemoryMB, c.ShortClipSeconds, c.LongClipSeconds, c.VideoBitrateMbps),
+                    ("ram_only", 1024, 30.0, 180.0, 20), "invalid fields");
+            });
     }
 
     private static void CorrectionsAreReported()

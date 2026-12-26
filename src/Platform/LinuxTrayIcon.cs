@@ -120,9 +120,11 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdSubQuota = 6009;
     private const uint IdSubAudio = 6010;
     private const uint IdSubMic = 6011;             // Microphone submenu (Linux-only)
+    private const uint IdSubStorage = 6012;
     private const uint IdSepBase = 7000;            // separators take sequential ids from here
 
     private readonly IHost host;
+    private readonly string activeStorage;
     private LinuxDbus? bus;
     private Thread? registrationThread;
     private uint menuRevision = 1;
@@ -135,7 +137,11 @@ internal sealed class LinuxTrayIcon : IDisposable
     private IReadOnlyList<(string Name, string Description)> audioSinks = [];
     private IReadOnlyList<(string Name, string Description)> microphones = [];
 
-    public LinuxTrayIcon(IHost host) => this.host = host;
+    public LinuxTrayIcon(IHost host)
+    {
+        this.host = host;
+        activeStorage = host.Config.BufferStorageMode;
+    }
 
     /// <summary>
     /// Brings the tray up on a background thread: registration must never delay or fail the
@@ -486,6 +492,11 @@ internal sealed class LinuxTrayIcon : IDisposable
         root.Children.Add(Submenu(IdSubLongDuration, "Long Clip Duration",
             [.. TraySettings.LongClips.Select((clip, i) =>
                 Radio(IdLongClipBase + (uint)i, clip.Label, config.LongClipSeconds, clip.Seconds))]));
+        var saved = config.BufferStorageMode;
+        var hybrid = saved == "hybrid" ? 1 : 0;
+        root.Children.Add(Submenu(IdSubStorage, "Buffer Storage",
+            RadioInt(TraySettings.OnlyRam, TraySettings.StorageLabel(activeStorage, saved, "ram_only"), hybrid, 0),
+            RadioInt(TraySettings.Hybrid, TraySettings.StorageLabel(activeStorage, saved, "hybrid"), hybrid, 1)));
         root.Children.Add(Submenu(IdSubBitrate, "Video Bitrate",
             [.. TraySettings.BitratesMbps.Select((mbps, i) =>
                 RadioInt(IdBitrateBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps, mbps))]));
@@ -873,6 +884,11 @@ internal sealed class LinuxTrayIcon : IDisposable
                 if (!File.Exists(host.ConfigPath))
                     config.Save();
                 OpenPath(host.ConfigPath);
+                break;
+            case TraySettings.OnlyRam:
+            case TraySettings.Hybrid:
+                TraySettings.ChooseStorage(config, activeStorage, (uint)id);
+                BumpMenu();
                 break;
             case IdEncoderHardware: SaveEncoding("Video encoder NVENC", c => c.VideoEncoder = "nvenc_direct"); break;
             case IdEncoderCpu: SaveEncoding("Video encoder CPU", c => c.VideoEncoder = "libx264"); break;

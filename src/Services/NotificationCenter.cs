@@ -66,6 +66,15 @@ internal static class NotificationCenter
         HoldMs = 4500,
     });
 
+    /// <summary>Called once per recording, after releasing the replay lock.</summary>
+    public static void ReplayLimited()
+    {
+        const string message = "Replay memory limit reached. Clips may be shorter. Choose Hybrid for more history.";
+        Console.WriteLine(message);
+        // A slow desktop notification must not block an encoder or PipeWire callback.
+        _ = Task.Run(() => Reply(message, holdMs: 6500));
+    }
+
     /// <summary>
     /// A hotkey that saved nothing. Shown even in Sound Only mode: a sound cannot give the reason, and it
     /// can be turned off. The player would find out hours later that the moment is gone.

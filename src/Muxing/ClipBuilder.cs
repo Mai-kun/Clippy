@@ -18,6 +18,28 @@ internal sealed record BuiltClip(Mp4Writer Writer, double Seconds, int SilentFra
 /// <summary>Turns the packets of a slice of the history into the two tracks of one clip.</summary>
 internal static class ClipBuilder
 {
+    /// <summary>Take both tracks from the same point in history, starting at the first saved picture.</summary>
+    public static (List<StoredPacket> Video, List<StoredPacket> Audio) SliceReplay(
+        RingBuffer video, RingBuffer audio, DiskSpooler? videoSpool, DiskSpooler? audioSpool, double from, double to)
+    {
+        // In Only RAM, either stream can evict the other. Hold their shared lock across both copies.
+        // Hybrid owns separate rings and must never wait for the spool while holding a ring lock.
+        if (videoSpool is null && audioSpool is null)
+        {
+            lock (video.Gate)
+                return Snapshot();
+        }
+        return Snapshot();
+
+        (List<StoredPacket>, List<StoredPacket>) Snapshot()
+        {
+            var pictures = SliceFromKeyframe(video, videoSpool, from, to);
+            if (pictures.Count == 0)
+                return (pictures, []);
+            return (pictures, DiskSpooler.SliceHybrid(audio, audioSpool, pictures[0].CaptureClockSeconds, to));
+        }
+    }
+
     /// <summary>
     /// The video of a clip that is wanted from <paramref name="from"/> on. It begins with the last
     /// keyframe up to then, as nothing behind one can be decoded without it. A clip is that much longer
@@ -25,20 +47,16 @@ internal static class ClipBuilder
     /// </summary>
     public static List<StoredPacket> SliceFromKeyframe(RingBuffer ring, DiskSpooler? spool, double from, double to)
     {
-        // The usual 30 seconds and the keyframe in front of them are in memory, and the disk can be busy.
-        if (ring.OldestSeconds <= from)
-        {
-            var head = ring.Slice(0, to);
-            if (LastKeyframe(head, from) is >= 0 and var first)
-                return head.GetRange(first, head.Count - first);
-        }
+        var head = ring.SliceFromKeyframe(from, to, allowShorter: spool is null);
+        if (spool is null || head.Count > 0)
+            return head;
 
         // Keyframes are 1 to 3 seconds apart, but an encoder that counts pictures makes them much rarer
         // on a still screen.
         for (var reach = 2.0; ; reach *= 5)
         {
             var packets = DiskSpooler.SliceHybrid(ring, spool, from - reach, to);
-            var start = LastKeyframe(packets, from);
+            var start = packets.FindLastIndex(p => p.IsKeyframe && p.CaptureClockSeconds <= from);
             if (start > 0)
                 packets.RemoveRange(0, start);
 
@@ -47,9 +65,6 @@ internal static class ClipBuilder
                 return packets;
         }
     }
-
-    private static int LastKeyframe(List<StoredPacket> packets, double upTo) =>
-        packets.FindLastIndex(p => p.IsKeyframe && p.CaptureClockSeconds <= upTo);
 
     /// <summary>
     /// The first keyframe becomes the start of the clip, for both tracks. Null when there is none, so
@@ -64,7 +79,7 @@ internal static class ClipBuilder
             return null;
         }
 
-        var stream = video.GetRange(start, video.Count - start);
+        var stream = start == 0 ? video : video.GetRange(start, video.Count - start);
         var pictures = stream.Where(p => AnnexBParser.IsPicture(p.Span, format.Hevc));
         var times = TrackAligner.Align(Times(pictures), Times(audio));
         Console.WriteLine($"[align] video slice {Range(video)}, first keyframe at {times.Zero:F3} s, audio slice {Range(audio)}");

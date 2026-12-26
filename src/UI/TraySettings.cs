@@ -56,6 +56,39 @@ internal static class TraySettings
 
     public static readonly (int Seconds, string Label)[] LongClips = [(60, "1 minute"), (120, "2 minutes"), (180, "3 minutes"), (300, "5 minutes")];
 
+    public const uint OnlyRam = 1801, Hybrid = 1802;
+
+    private static string StorageName(string mode) => mode == "hybrid" ? "Hybrid (RAM + SSD)" : "Only RAM (Default)";
+
+    // The check mark follows the saved choice. While a change is pending, name both states.
+    public static string StorageLabel(string active, string saved, string mode)
+    {
+        var label = StorageName(mode);
+        return active == saved ? label : label + (active == mode ? " (active)" : " (after Restart)");
+    }
+
+    public static void ChooseStorage(ClippyConfig config, string active, uint id)
+    {
+        var mode = id == Hybrid ? "hybrid" : "ram_only";
+        var previous = config.BufferStorageMode;
+        if (previous == mode)
+            return;
+
+        var notice = config.Update(c => c.BufferStorageMode = mode);
+        // Update also reports successful repairs. Only roll back a choice that didn't stick.
+        if (notice is not null && config.OnDisk()?.BufferStorageMode != mode)
+        {
+            config.BufferStorageMode = previous;
+            NotificationCenter.Reply(notice);
+            return;
+        }
+
+        var message = mode == active
+            ? "Buffer storage change cancelled. Replay history is unchanged."
+            : $"Choose Restart to switch to {StorageName(mode)}. Restart clears replay history.";
+        NotificationCenter.Reply(notice is null ? message : $"{notice} {message}", holdMs: 8000);
+    }
+
     /// <summary>The row that saves a clip, with the key that does the same.</summary>
     public static string SaveLabel(double seconds, string key)
     {

@@ -110,9 +110,9 @@ internal sealed partial class ScreenCapture : IDisposable
         // STALENESS. If the pipeline died -- ffmpeg exited, NVENC reset, the frame pool stalled --
         // the ring simply stops filling and still looks healthy. Without this check F9 happily cuts a
         // clip out of frozen frames and the user gets a video that plays but shows nothing new.
-        if (videoRing is { Count: > 0 })
+        if (videoRing.LatestTimestamp is { } newest)
         {
-            var staleFor = to - videoRing.NewestSeconds;
+            var staleFor = to - newest;
             if (staleFor > MaxCaptureStalenessSeconds)
             {
                 Console.WriteLine($"Export: capture pipeline FROZEN -- the newest frame is " +
@@ -147,12 +147,7 @@ internal sealed partial class ScreenCapture : IDisposable
             Console.WriteLine($"Export: free-space check skipped ({ex.GetType().Name}: {ex.Message}).");
         }
 
-        // Both tiers: the RAM head first, then (for a clip longer than RamHeadSeconds) the disk
-        // tail spliced on. See DiskSpooler.SliceHybrid for why this order cannot lose or duplicate
-        // a packet that was evicted mid-export. The sound goes back as far as the video does.
-        var videoPackets = ClipBuilder.SliceFromKeyframe(videoRing, videoSpool, from, to);
-        var start = videoPackets.Count > 0 ? videoPackets[0].CaptureClockSeconds : from;
-        var audioPackets = DiskSpooler.SliceHybrid(audioRing, audioSpool, start, to);
+        var (videoPackets, audioPackets) = ClipBuilder.SliceReplay(videoRing, audioRing, videoSpool, audioSpool, from, to);
 
         // A replacement that writes the same kind of stream went on in the same history.
         var current = encoder;
@@ -289,25 +284,16 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     private IVideoEncoder? encoder;
 
-    // Phase 4: the encoders feed these in-memory rings instead of writing files, and a clip is
-    // produced by slicing them. The only thing the two share is the capture clock on each packet.
-    // Since the hybrid-storage stage the rings are only the RAM HEAD: they hold the freshest
-    // RamHeadSeconds, and everything they trim is handed to the DiskSpooler instead of being lost,
-    // so the exportable history still spans ReplayHistorySeconds in total (RAM + disk).
+    // Both streams share the replay budget in Only RAM. Hybrid gives each a disk tail.
     private RingBuffer? videoRing;
     private RingBuffer? audioRing;
 
-    /// <summary>Tier 2 for each stream; created together with its ring and disposed with the run.</summary>
     private DiskSpooler? videoSpool;
     private DiskSpooler? audioSpool;
     private int videoWidth;
     private int videoHeight;
 
-    // How much stays in RAM. 32 s is the shortest window that still serves a 30 s F8 clip with margin,
-    // and every second of it is paid for twice -- once in memory and once in disk writes. At 6 Mbit/s
-    // the head holds ~25 MB instead of the ~35 MB a 45 s window cost, which is most of the idle-RAM
-    // difference between the two settings. The old 190 s ring was what cost 250+ MB; this is a trim,
-    // not a redesign.
+    // Hybrid keeps the usual F8 clip and a keyframe margin in memory.
     private const double RamHeadSeconds = 32;
 
     // Phase 7 safety limits. A capture that has not produced a frame for this long is broken, and
@@ -534,7 +520,6 @@ internal sealed partial class ScreenCapture : IDisposable
         // The tray owns the process lifetime: "Exit" has to run the same teardown as Ctrl+C, or
         // stopping from the menu would leave the ffmpeg pipes and the ring buffer unwritten.
         using var trayIcon = options.Tray ? new TrayIcon(capture.Config, () => capture.ClipsDirectory, capture.RequestStop) : null;
-        trayIcon?.Start();
 
         // The shared notification pipeline takes over the "where does a payload land" question:
         // the presenter owns one overlay card (or falls back to the tray balloon) for everything
@@ -553,22 +538,12 @@ internal sealed partial class ScreenCapture : IDisposable
             // The Audio Device menu has to reach the live loopback, not just the config file.
             trayIcon.switchAudioDevice = capture.SwitchAudioDevice;
             trayIcon.applyAudioSettings = capture.ApplyAudioSettings;
-
-            if (options.Updated)
-            {
-                AnnounceUpdateCompleted();
-            }
-
-            // Fire and forget, deliberately. This is a network call on the way to recording, and a
-            // user whose network hangs must still get their recorder running now, not in ten seconds.
-            if (options.Config.CheckForUpdates)
-                _ = Task.Run(UpdateService.CheckInBackgroundAsync);
         }
 
-        return capture.Capture(options.Duration);
+        return capture.Capture(options.Duration, options.Updated);
     }
 
-    private int Capture(TimeSpan? duration)
+    private int Capture(TimeSpan? duration, bool updated = false)
     {
         Console.WriteLine($"Capture output: {outputDirectory}");
         Console.WriteLine("Waiting for frames from Windows.Graphics.Capture.");
@@ -580,32 +555,34 @@ internal sealed partial class ScreenCapture : IDisposable
         };
         Console.CancelKeyPress += cancelHandler;
 
-        double History() => DiskSpooler.ReplayHistorySeconds(config, duration);
-        if (videoPath is not null)
-        {
-            Console.WriteLine($"Recording [{videoEncoder}] into a hybrid ring: {RamHeadSeconds:F0}s RAM head + " +
-                              $"disk spool up to {History():F0}s total.");
-            Console.WriteLine("Nothing is written until an export happens (F8 saves 30 s, F9 saves 3 min).");
-
-            // Tier 2 first: the ring needs its eviction sink at construction time, because the very
-            // first trim can happen on the first Push after the head fills.
-            //
-            // The spool's limit is a DISK SPAN, not the total history: its cutoff runs on evicted
-            // packet time, which already sits RamHeadSeconds behind the wall clock (the RAM head
-            // holds everything newer).
-            videoSpool = new DiskSpooler("video", () => History() - RamHeadSeconds);
-            audioSpool = new DiskSpooler("audio", () => History() - RamHeadSeconds);
-            videoRing = new RingBuffer(RamHeadSeconds, isVideo: true) { OnEvicted = videoSpool.Evict };
-            audioRing = new RingBuffer(RamHeadSeconds, isVideo: false) { OnEvicted = audioSpool.Evict };
-        }
-        PrepareFolders();
-
         // Declared outside the try so the teardown in the finally can still change the answer: a
         // shutdown that failed must not report success to whatever started this run.
         var exitCode = 0;
 
         try
         {
+            // Choose the mode before the tray can change the setting for the next run.
+            if (videoPath is not null)
+            {
+                (videoRing, audioRing, videoSpool, audioSpool) =
+                    RingBuffer.CreateReplay(config, duration, RamHeadSeconds, NotificationCenter.ReplayLimited);
+                var storage = videoSpool is null
+                    ? $"Only RAM ({config.MaxBufferMemoryMB} MiB limit)"
+                    : $"Hybrid ({RamHeadSeconds:F0}s in RAM plus disk)";
+                Console.WriteLine($"Recording [{videoEncoder}] into {storage}, up to " +
+                                  $"{DiskSpooler.ReplayHistorySeconds(config, duration):F0}s of history.");
+            }
+
+            if (tray is not null)
+            {
+                tray.Start();
+                if (updated)
+                    AnnounceUpdateCompleted();
+                if (config.CheckForUpdates)
+                    _ = Task.Run(UpdateService.CheckInBackgroundAsync);
+            }
+            PrepareFolders();
+
             // Phase 6: the low-level keyboard hook only records the key and signals an event; a
             // dedicated worker thread performs the export. Not a pool thread -- an export takes
             // seconds, and the pool is shared with everything else in the process.
@@ -688,8 +665,9 @@ internal sealed partial class ScreenCapture : IDisposable
             {
                 StopEncoders();
 
-                // The final export (in the try above) has already read both tiers; now the disk tail
-                // can close its files, as nothing pushes into it any more.
+                // The final export has finished and neither encoder can push more packets.
+                videoRing?.Clear();
+                audioRing?.Clear();
                 videoSpool?.Dispose();
                 audioSpool?.Dispose();
                 CloseCapture();
@@ -1546,9 +1524,9 @@ internal sealed partial class ScreenCapture : IDisposable
             // Behind an old encoder the new one starts where that one ended, and so fills the time between
             // with silence like any other pause. A player does not show a hole in a sound track: it plays
             // on, and everything behind the hole comes too early.
-            if (audioRing!.Count > 0)
+            if (audioRing!.LatestTimestamp is { } latest)
             {
-                var end = audioRing.NewestSeconds + (AudioTimeline.SamplesPerFrame / (double)capture.SampleRate);
+                var end = latest + (AudioTimeline.SamplesPerFrame / (double)capture.SampleRate);
                 opened.Write([], (long)((masterZeroSeconds + end) * 10_000_000));
             }
 

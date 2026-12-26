@@ -2,7 +2,7 @@
 namespace Clippy;
 
 /// <summary>
-/// The replay ring and its disk tail, tied to the one stream format whose packets they hold.
+/// The replay ring and its optional Hybrid disk tail, tied to one stream format.
 ///
 /// A clip carries a single set of parameter sets, the newest, so a packet from before a codec,
 /// resolution or encoder change cannot be decoded in it. The history therefore starts over with the

@@ -24,6 +24,7 @@ internal static class ClipBuilderSelfTest
         var failures = 0;
         failures += Check("clip: never shorter than asked for while the history holds more", NeverTooShort);
         failures += Check("clip: starts with a keyframe, and loses nothing behind it", StartsWithKeyframe);
+        failures += Check("clip: Only RAM preserves equal-time NAL order and audio alignment", ReplaySnapshot);
         failures += Check("clip: HEVC pictures are told from the other units", HevcPictures);
         failures += Check("clip: sound from before the first picture is dropped", EarlySound);
         failures += Check("clip: a late start of the sound is filled with silence", LateSound);
@@ -70,6 +71,29 @@ internal static class ClipBuilderSelfTest
             if (Directory.Exists(directory))
                 Directory.Delete(directory, recursive: true);
         }
+    }
+
+    private static string? ReplaySnapshot()
+    {
+        var (video, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig(), null, 32);
+        video.Push([0x65, 1], 9, true);
+        video.Push([0x06, 2], 10, false);
+        video.Push([0x65, 3], 10, true);
+        video.Push([0x06, 4], 10.1, false);
+        video.Push([0x06, 5], 10.1, false);
+        video.Push([0x41, 6], 10.1, false);
+        video.Push([0x41, 7], 10.2, false);
+        audio.Push(Unit(9.9, Stereo48 + "A1").Span, 9.9, true);
+        audio.Push(Unit(10, Stereo48 + "A2").Span, 10, true);
+        audio.Push(Unit(10.1, Stereo48 + "A3").Span, 10.1, true);
+
+        var (pictures, sound) = ClipBuilder.SliceReplay(video, audio, null, null, 10.05, 10.1);
+        video.Clear();
+        audio.Clear();
+        if (pictures.Count != 4 || !pictures[0].IsKeyframe || sound.Count != 2)
+            return "the snapshot did not start at the selected keyframe";
+        return Compare(ClipBuilder.Build(H264, pictures, sound),
+            "0:6503, 100:0604+0605+4106", "0:A2, 100:A3", seconds: 0.2);
     }
 
     private static string? StartsWithKeyframe()

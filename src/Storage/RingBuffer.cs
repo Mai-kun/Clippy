@@ -1,10 +1,7 @@
-using System.Buffers;
-
 namespace Clippy;
 
 /// <summary>
-/// Time-ordered packet store. One instance per stream: video and audio are never interleaved here,
-/// their only shared reference is the capture clock stamped on each packet.
+/// Time-ordered packet store. Video and audio use separate rings on the same capture clock.
 ///
 /// Trim rules differ by stream, because only video has inter-frame dependencies:
 ///  - video: drop by time, then advance the head to the first keyframe so a slice never starts inside
@@ -13,9 +10,55 @@ namespace Clippy;
 internal sealed class RingBuffer
 {
     private readonly List<StoredPacket> packets = [];
-    private readonly double maxSeconds;
+    private readonly Func<double> maxSeconds;
     private readonly bool isVideo;
+    private readonly MemoryBudget? budget;
+    private long retainedBytes;
     private int head;
+
+    // Both encoders lock this same object in Only RAM. Either can evict from either
+    // track, with no second lock to acquire and no per-packet accounting objects.
+    private sealed class MemoryBudget
+    {
+        public readonly long Limit;
+        public readonly RingBuffer Video;
+        public readonly RingBuffer Audio;
+        private Action? onLimited;
+
+        public MemoryBudget(Func<double> history, long limit, Action? onLimited)
+        {
+            Limit = limit;
+            Video = new RingBuffer(history, isVideo: true, this);
+            Audio = new RingBuffer(history, isVideo: false, this);
+            this.onLimited = onLimited;
+        }
+
+        public Action? TakeWarning()
+        {
+            var warning = onLimited;
+            onLimited = null;
+            return warning;
+        }
+
+        public Action? Enforce()
+        {
+            if (Video.retainedBytes + Audio.retainedBytes <= Limit)
+                return null;
+
+            do
+            {
+                var oldest = Audio.retainedBytes == 0 || (Video.retainedBytes > 0 &&
+                    Video.packets[Video.head].CaptureClockSeconds <= Audio.packets[Audio.head].CaptureClockSeconds)
+                    ? Video : Audio;
+                oldest.EvictHead();
+                oldest.SkipUndecodableVideo();
+            } while (Video.retainedBytes + Audio.retainedBytes > Limit);
+
+            Video.Compact();
+            Audio.Compact();
+            return TakeWarning();
+        }
+    }
 
     /// <summary>Set by the self-test to prove the trim assertions can actually fail.</summary>
     internal bool TrimDisabledForTest;
@@ -31,10 +74,44 @@ internal sealed class RingBuffer
     /// </summary>
     public Action<StoredPacket>? OnEvicted;
 
-    public RingBuffer(double maxSeconds, bool isVideo)
+    public RingBuffer(double maxSeconds, bool isVideo) : this(() => maxSeconds, isVideo) { }
+
+    private RingBuffer(Func<double> maxSeconds, bool isVideo, MemoryBudget? budget = null)
     {
         this.maxSeconds = maxSeconds;
         this.isVideo = isVideo;
+        this.budget = budget;
+        gate = budget ?? new object();
+    }
+
+    /// <summary>Both platforms use the same history depth, including live clip length changes.</summary>
+    public static (RingBuffer Video, RingBuffer Audio, DiskSpooler? VideoSpool, DiskSpooler? AudioSpool)
+        CreateReplay(ClippyConfig config, TimeSpan? duration, double ramHeadSeconds,
+            Action? onLimited = null, string? directory = null)
+    {
+        double History() => DiskSpooler.ReplayHistorySeconds(config, duration);
+        if (config.BufferStorageMode != "hybrid")
+        {
+            var budget = new MemoryBudget(History, config.MaxBufferMemoryMB * 1024L * 1024, onLimited);
+            return (budget.Video, budget.Audio, null, null);
+        }
+
+        double DiskHistory() => History() - ramHeadSeconds;
+        var video = new RingBuffer(ramHeadSeconds, isVideo: true);
+        var audio = new RingBuffer(ramHeadSeconds, isVideo: false);
+        var videoSpool = new DiskSpooler("video", DiskHistory, directory);
+        try
+        {
+            var audioSpool = new DiskSpooler("audio", DiskHistory, directory);
+            video.OnEvicted = videoSpool.Evict;
+            audio.OnEvicted = audioSpool.Evict;
+            return (video, audio, videoSpool, audioSpool);
+        }
+        catch
+        {
+            videoSpool.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -42,7 +119,14 @@ internal sealed class RingBuffer
     /// so every access to the list is serialised, the one-line properties included: a trim moves the
     /// list under them.
     /// </summary>
-    private readonly object gate = new();
+    private readonly object gate;
+
+    internal object Gate => gate;
+
+    internal long RetainedBytes
+    {
+        get { lock (gate) return retainedBytes; }
+    }
 
     public int Count
     {
@@ -51,12 +135,14 @@ internal sealed class RingBuffer
 
     public double OldestSeconds
     {
-        get { lock (gate) return Count > 0 ? packets[head].CaptureClockSeconds : 0; }
+        get { lock (gate) return packets.Count > head ? packets[head].CaptureClockSeconds : 0; }
     }
 
-    public double NewestSeconds
+    public double NewestSeconds => LatestTimestamp ?? 0;
+
+    public double? LatestTimestamp
     {
-        get { lock (gate) return Count > 0 ? packets[^1].CaptureClockSeconds : 0; }
+        get { lock (gate) return packets.Count > head ? packets[^1].CaptureClockSeconds : null; }
     }
 
     public IReadOnlyList<StoredPacket> Packets
@@ -67,6 +153,11 @@ internal sealed class RingBuffer
     /// <summary>Copies data directly from a span into a pooled packet buffer.</summary>
     public void Push(ReadOnlySpan<byte> data, double captureClockSeconds, bool isKeyframe)
     {
+        if (budget is not null && data.Length > budget.Limit)
+        {
+            DropOversized(budget);
+            return;
+        }
         var rented = PacketBufferPool.Rent(data.Length);
         data.CopyTo(rented);
         Push(rented, data.Length, captureClockSeconds, isKeyframe);
@@ -75,34 +166,69 @@ internal sealed class RingBuffer
     /// <summary>Takes ownership of a rented buffer.</summary>
     public void Push(byte[] rented, int length, double captureClockSeconds, bool isKeyframe)
     {
+        if (rented.Length == 0)
+            return;
+        if (budget is not null && rented.LongLength > budget.Limit)
+        {
+            PacketBufferPool.Return(rented);
+            DropOversized(budget);
+            return;
+        }
+
+        Action? warning;
         lock (gate)
         {
             packets.Add(new StoredPacket(rented, length, captureClockSeconds, isKeyframe));
+            retainedBytes += rented.LongLength;
             if (!TrimDisabledForTest)
             {
-                Trim();
+                TrimLocked();
             }
+            warning = budget?.Enforce();
         }
+        warning?.Invoke();
+    }
+
+    private void DropOversized(MemoryBudget shared)
+    {
+        // Never join pictures across a missing reference or splice AAC across a gap.
+        // The next decodable packet starts this track again.
+        Action? warning;
+        lock (gate)
+        {
+            Clear();
+            warning = shared.TakeWarning();
+        }
+        warning?.Invoke();
     }
 
     public void Trim()
     {
-        while (Count > 1)
+        lock (gate)
+            TrimLocked();
+    }
+
+    private void TrimLocked()
+    {
+        var seconds = maxSeconds();
+        while (packets.Count - head > 1)
         {
             var span = packets[^1].CaptureClockSeconds - packets[head].CaptureClockSeconds;
-            if (span <= maxSeconds)
+            if (span <= seconds)
                 break;
             EvictHead();
         }
 
-        // A slice must start on a keyframe, otherwise it decodes from garbage until the next I-frame.
-        if (isVideo)
-        {
-            while (Count > 1 && !packets[head].IsKeyframe)
-                EvictHead();
-        }
-
+        SkipUndecodableVideo();
         Compact();
+    }
+
+    private void SkipUndecodableVideo()
+    {
+        // Hybrid keeps its last packet in memory until its successor arrives.
+        var keep = budget is null ? 1 : 0;
+        while (isVideo && packets.Count - head > keep && !packets[head].IsKeyframe)
+            EvictHead();
     }
 
     /// <summary>
@@ -113,7 +239,8 @@ internal sealed class RingBuffer
     private void EvictHead()
     {
         var packet = packets[head];
-        head++;
+        retainedBytes -= packet.Data.LongLength;
+        packets[head++] = null!; // Release the reference immediately, even before Compact runs.
         if (OnEvicted is { } sink)
             sink(packet);
         else
@@ -130,21 +257,54 @@ internal sealed class RingBuffer
     /// </summary>
     public List<StoredPacket> Slice(double from, double to)
     {
-        var result = new List<StoredPacket>();
         lock (gate)
         {
-            for (var i = head; i < packets.Count; i++)
-            {
-                var t = packets[i].CaptureClockSeconds;
-                if (t < from || t > to)
-                    continue;
-                var src = packets[i];
-                var copy = new byte[src.Length];
-                src.Span.CopyTo(copy);
-                result.Add(new StoredPacket(copy, src.Length, src.CaptureClockSeconds, src.IsKeyframe));
-            }
+            var end = EndIndex(to);
+            var first = end;
+            while (first > head && packets[first - 1].CaptureClockSeconds >= from)
+                first--;
+            return CopyRange(first, end);
         }
+    }
 
+    /// <summary>
+    /// Find the starting picture before copying. Use its index because several NAL units can
+    /// share a timestamp. Hybrid can look further back on disk when the keyframe is missing.
+    /// </summary>
+    internal List<StoredPacket> SliceFromKeyframe(double from, double to, bool allowShorter)
+    {
+        lock (gate)
+        {
+            var end = EndIndex(to);
+            var first = end;
+            for (var i = end - 1; i >= head; i--)
+            {
+                if (!packets[i].IsKeyframe)
+                    continue;
+                if (packets[i].CaptureClockSeconds <= from)
+                    return CopyRange(i, end);
+                first = i;
+            }
+            return allowShorter ? CopyRange(first, end) : [];
+        }
+    }
+
+    private int EndIndex(double to)
+    {
+        var end = packets.Count;
+        while (end > head && packets[end - 1].CaptureClockSeconds > to)
+            end--;
+        return end;
+    }
+
+    private List<StoredPacket> CopyRange(int first, int end)
+    {
+        var result = new List<StoredPacket>(end - first);
+        for (var i = first; i < end; i++)
+        {
+            var src = packets[i];
+            result.Add(new StoredPacket(src.Span.ToArray(), src.Length, src.CaptureClockSeconds, src.IsKeyframe));
+        }
         return result;
     }
 
@@ -157,6 +317,7 @@ internal sealed class RingBuffer
                 packets[i].Release();
             packets.Clear();
             head = 0;
+            retainedBytes = 0;
         }
     }
 

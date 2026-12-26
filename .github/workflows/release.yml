@@ -175,9 +175,15 @@ jobs:
                     Select-Object -First 1
           if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup' }
 
-          # The tag, which the Linux job compares with the version compiled into the program. In a
-          # manual run it is the name of the branch, which is only a label here.
-          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          # A branch build must produce the same installer as the tagged release.
+          $source = Get-Content -Raw src/Services/UpdateService.cs
+          if ($source -cnotmatch 'public const string CurrentVersion = "v(\d+\.\d+\.\d+)";') {
+            throw 'Cannot read CurrentVersion'
+          }
+          $version = $Matches[1]
+          if (-not (Select-String -Quiet -SimpleMatch "#define PublishVersion `"$version`"" installer/clippy.iss)) {
+            throw "Inno Setup and Clippy disagree on version $version"
+          }
 
           & $iscc.FullName "/DPublishVersion=$version" "installer\clippy.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit $LASTEXITCODE" }
@@ -327,7 +333,7 @@ jobs:
   # publishing Windows assets first and appending the Linux archive later. The tag itself still
   # exists -- it is the thing that triggered this run -- but with no release object attached.
   release:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     needs: [build, build-linux]
     permissions:
@@ -347,6 +353,18 @@ jobs:
           test -f dist/Clippy-Setup.exe
           test -f dist/Clippy-win-x64.zip
           test -f dist/Clippy-linux-x64.tar.gz
+
+      # The release action can update an existing release on a rerun. Refuse that case,
+      # including drafts, and fail closed if GitHub cannot list the releases.
+      - name: Require an unused release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "::error::Release $GITHUB_REF_NAME already exists"
+            exit 1
+          fi
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
@@ -368,6 +386,11 @@ jobs:
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
           name: Clippy ${{ github.ref_name }}
           body: |
+            ### Replay storage
+            **Only RAM** is the default on Windows and Linux, including upgrades without a storage preference. Clippy keeps replay packets in memory and copies only the clip you save, starting at a keyframe.
+
+            Audio and video share a 1,024 MiB budget by default. When it fills, Clippy trims the oldest footage and warns once per session. To keep older footage on disk, choose **Buffer Storage → Hybrid (RAM + SSD)** in the tray, then **Restart**. Restart clears unsaved history.
+
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
             - **Portable archive (`Clippy-win-x64.zip`):** Standalone zero-install folder. Extract anywhere and launch `Clippy.exe`.

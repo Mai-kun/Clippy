@@ -39,7 +39,9 @@ internal static class LinuxUserFolder
     {
         try
         {
-            Directory.Delete(Path.Combine(FormerLocation, "spool"), recursive: true);
+            if (!Directory.Exists(FormerLocation) || (File.GetAttributes(FormerLocation) & FileAttributes.ReparsePoint) != 0)
+                return;
+            DiskSpooler.Cleanup(Path.Combine(FormerLocation, "spool"));
             Directory.Delete(FormerLocation);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

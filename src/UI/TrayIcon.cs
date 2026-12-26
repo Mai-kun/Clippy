@@ -334,6 +334,7 @@ public sealed partial class TrayIcon : IDisposable
     /// <summary>The same for the Microphone submenu.</summary>
     private List<(string Id, string Name)> microphones = [];
     private readonly Action onExit;
+    private readonly string activeStorage;
     private readonly Func<string> outputFolder;
     private Thread? thread;
     private nint window;
@@ -362,6 +363,7 @@ public sealed partial class TrayIcon : IDisposable
     public TrayIcon(ClippyConfig config, Func<string> outputFolder, Action onExit)
     {
         this.config = config;
+        activeStorage = config.BufferStorageMode;
         this.outputFolder = outputFolder;
         this.onExit = onExit;
     }
@@ -779,6 +781,10 @@ public sealed partial class TrayIcon : IDisposable
             case IDC_CHECK_UPDATES:
                 _ = Task.Run(() => UpdateService.CheckAndReportAsync(userInitiated: true));
                 break;
+            case TraySettings.OnlyRam:
+            case TraySettings.Hybrid:
+                TraySettings.ChooseStorage(config, activeStorage, id);
+                break;
             case IDC_ENCODER_DIRECT:
                 ApplySetting("Encoder: Direct NVENC.", c => c.VideoEncoder = "nvenc_direct", needsRestart: true);
                 break;
@@ -856,6 +862,11 @@ public sealed partial class TrayIcon : IDisposable
 
         Submenu(menu, "Long Clip Duration", [.. TraySettings.LongClips
             .Select((clip, i) => new Row(LongClipIdBase + (uint)i, clip.Label, config.LongClipSeconds == clip.Seconds))]);
+
+        var saved = config.BufferStorageMode;
+        Submenu(menu, "Buffer Storage",
+            new(TraySettings.OnlyRam, TraySettings.StorageLabel(activeStorage, saved, "ram_only"), saved == "ram_only"),
+            new(TraySettings.Hybrid, TraySettings.StorageLabel(activeStorage, saved, "hybrid"), saved == "hybrid"));
 
         Submenu(menu, "Video Bitrate", [.. TraySettings.BitratesMbps
             .Select((mbps, i) => new Row(BitrateIdBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps == mbps))]);

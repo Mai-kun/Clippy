@@ -49,7 +49,9 @@ internal sealed class DiskSpooler : IDisposable
     private readonly double segmentSeconds;
 
     /// <summary>Evicted packets awaiting disk. Ownership travels with the packet.</summary>
-    private readonly BlockingCollection<StoredPacket> queue = new();
+    private readonly BlockingCollection<(long Sequence, StoredPacket Packet)> queue = new();
+    private long enqueued;
+    private double lastEvicted = double.NegativeInfinity;
 
     /// <summary>Guards the segments and the discard boundary.</summary>
     private readonly object gate = new();
@@ -72,7 +74,7 @@ internal sealed class DiskSpooler : IDisposable
         public readonly double Start = start;
 
         /// <summary>What the file holds, in the order of the payloads in it.</summary>
-        public readonly List<(double Time, int Length, bool IsKeyframe)> Packets = [];
+        public readonly List<(double Time, int Length, bool IsKeyframe, long Sequence)> Packets = [];
 
         /// <summary>Bytes written so far, which is where the next payload goes.</summary>
         public long Length;
@@ -121,21 +123,40 @@ internal sealed class DiskSpooler : IDisposable
     }
 
     /// <summary>
-    /// Deletes the spool folder at startup: a power loss, or a version whose segments did not go away
-    /// by themselves, can have left something in it. Never throws: a locked file costs some temp disk
-    /// space until the next start, and that is no reason not to record.
-    /// Only the holder of the instance lock may call this, because two recorders share the folder.
+    /// Remove abandoned segments after acquiring the instance lock, even on a switch to Only RAM.
+    /// A user can point the clips folder here, so never remove a directory recursively.
     /// </summary>
-    public static void Cleanup()
+    public static void Cleanup() => Cleanup(RootDirectory);
+
+    internal static void Cleanup(string directory)
     {
         try
         {
-            if (Directory.Exists(RootDirectory))
-                Directory.Delete(RootDirectory, recursive: true);
+            if (!Directory.Exists(directory) || (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                return;
+
+            foreach (var path in Directory.EnumerateFiles(directory, "*.tmp"))
+            {
+                var name = Path.GetFileNameWithoutExtension(path);
+                var current = (name.StartsWith("video-", StringComparison.Ordinal) || name.StartsWith("audio-", StringComparison.Ordinal))
+                    && name.Length == 38 && Guid.TryParseExact(name.AsSpan(6), "N", out _);
+                var legacy = (name.StartsWith("spool_video_", StringComparison.Ordinal) || name.StartsWith("spool_audio_", StringComparison.Ordinal))
+                    && name.Length > 12 && !name.AsSpan(12).ContainsAnyExceptInRange('0', '9');
+                if (!current && !legacy)
+                    continue;
+
+                try { File.Delete(path); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Console.WriteLine($"Spool: could not delete {path} ({ex.Message}).");
+                }
+            }
+            if (!Directory.EnumerateFileSystemEntries(directory).Any())
+                Directory.Delete(directory);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Console.WriteLine($"Spool: could not clean {RootDirectory} ({ex.Message}); retried at the next start.");
+            Console.WriteLine($"Spool: could not clean {directory} ({ex.Message}); retried at the next start.");
         }
     }
 
@@ -160,7 +181,8 @@ internal sealed class DiskSpooler : IDisposable
 
         try
         {
-            queue.Add(packet);
+            lastEvicted = packet.CaptureClockSeconds;
+            queue.Add((++enqueued, packet));
         }
         catch (InvalidOperationException)
         {
@@ -190,7 +212,7 @@ internal sealed class DiskSpooler : IDisposable
     /// Returns plain GC-owned arrays -- the same contract as <see cref="RingBuffer.Slice"/>: callers
     /// must not release them, and nothing here returns buffers to the pool.
     /// </summary>
-    public List<StoredPacket> ReadRange(double from, double to)
+    public List<StoredPacket> ReadRange(double from, double to, long through = long.MaxValue)
     {
         lock (gate)
         {
@@ -202,7 +224,7 @@ internal sealed class DiskSpooler : IDisposable
 
                 try
                 {
-                    Read(segment, from, to, result);
+                    Read(segment, from, to, through, result);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -231,7 +253,7 @@ internal sealed class DiskSpooler : IDisposable
 
             while (queue.TryTake(out var stale))
             {
-                stale.Release();
+                stale.Packet.Release();
                 lock (pendingGate)
                 {
                     pending--;
@@ -251,84 +273,38 @@ internal sealed class DiskSpooler : IDisposable
     }
 
     /// <summary>
-    /// The export's unified view across both tiers: the RAM head first, then, for a clip that goes back
-    /// further, everything the disk still holds for the window, merged into one time-ordered list.
-    ///
-    /// Order of operations is what makes this gap-free: Slice snapshots the ring, then Flush drains
-    /// every packet the ring may have evicted since (eviction enqueues under the ring's own lock, so
-    /// anything missing from the head is already queued by the time Slice returns), then ReadRange
-    /// reads a disk that is complete for the window. The only possible overlap is a packet evicted
-    /// between Slice and Flush that is also in the head snapshot; it is dropped by signature so no
-    /// access unit is written into the clip twice.
+    /// Capture the last eviction number under the same lock as the RAM snapshot. Packets
+    /// evicted afterwards are already in that copy, even if the writer beats us to the disk.
+    /// Different NAL units can have identical timestamps, lengths and keyframe flags.
     /// </summary>
     public static List<StoredPacket> SliceHybrid(RingBuffer ring, DiskSpooler? spool, double from, double to)
     {
-        var head = ring.Slice(from, to);
-        // A clip that the head covers does not wait for the disk, which may be busy or stuck.
-        if (spool is null || ring.OldestSeconds <= from)
-            return head;
+        if (spool is null)
+            return ring.Slice(from, to);
 
-        spool.Flush();
-        var tail = spool.ReadRange(from, to);
-        if (tail.Count == 0)
-            return head;
-        if (head.Count == 0)
-            return tail;
-
-        // ONE list, built in one pass. The earlier version built the merged list and then ran
-        // RemoveAll over the disk half with a HashSet of head signatures -- a second full pass and a
-        // second index of the same ~9000 packets, which is the sort of duplication a 3-minute export
-        // does not need: the payload arrays are shared either way, only the index is duplicated.
-        //
-        // Overlap is possible but rare -- only packets evicted between the Slice above and the Flush
-        // below can be in both -- and it shows up as EQUAL capture times, because the same packet
-        // carries the same time. So a two-pointer merge by time handles it inline: on a tie the disk
-        // copy is emitted first (it was evicted first) and the RAM copy only when the two are
-        // genuinely different packets, which keeps a duplicate access unit out of the clip without a
-        // set lookup and without a second list.
-        var merged = new List<StoredPacket>(tail.Count + head.Count);
-        var i = 0;
-        var j = 0;
-        while (i < tail.Count && j < head.Count)
+        List<StoredPacket> head;
+        long through;
+        lock (ring.Gate)
         {
-            var diskTime = tail[i].CaptureClockSeconds;
-            var ramTime = head[j].CaptureClockSeconds;
-
-            if (diskTime < ramTime)
-            {
-                merged.Add(tail[i++]);
-            }
-            else if (diskTime > ramTime)
-            {
-                merged.Add(head[j++]);
-            }
-            else
-            {
-                var samePacket = tail[i].Length == head[j].Length && tail[i].IsKeyframe == head[j].IsKeyframe;
-                merged.Add(tail[i++]);
-                if (!samePacket)
-                    merged.Add(head[j]);
-                j++;
-            }
+            head = ring.Slice(from, to);
+            if (spool.lastEvicted < from)
+                return head;
+            through = spool.enqueued;
         }
 
-        while (i < tail.Count)
-            merged.Add(tail[i++]);
-        while (j < head.Count)
-            merged.Add(head[j++]);
-
-        Console.WriteLine($"Spool: hybrid slice merged {tail.Count} packets from disk with {head.Count} from RAM.");
-        return merged;
+        spool.Flush();
+        var tail = spool.ReadRange(from, to, through);
+        tail.AddRange(head);
+        return tail;
     }
-
 
     private void WriteLoop()
     {
-        foreach (var packet in queue.GetConsumingEnumerable())
+        foreach (var (sequence, packet) in queue.GetConsumingEnumerable())
         {
             try
             {
-                Write(packet);
+                Write(sequence, packet);
             }
             catch (Exception ex)
             {
@@ -356,7 +332,7 @@ internal sealed class DiskSpooler : IDisposable
         }
     }
 
-    private void Write(StoredPacket packet)
+    private void Write(long sequence, StoredPacket packet)
     {
         lock (gate)
         {
@@ -369,7 +345,7 @@ internal sealed class DiskSpooler : IDisposable
 
             var segment = segments[^1];
             RandomAccess.Write(segment.File, packet.Span, segment.Length);
-            segment.Packets.Add((t, packet.Length, packet.IsKeyframe));
+            segment.Packets.Add((t, packet.Length, packet.IsKeyframe, sequence));
             segment.Length += packet.Length;
 
             // Whole segments that fell out of the combined RAM + disk history go, except the one being
@@ -397,11 +373,13 @@ internal sealed class DiskSpooler : IDisposable
         return file;
     }
 
-    private static void Read(Segment segment, double from, double to, List<StoredPacket> result)
+    private static void Read(Segment segment, double from, double to, long through, List<StoredPacket> result)
     {
         var offset = 0L;
-        foreach (var (time, length, isKeyframe) in segment.Packets)
+        foreach (var (time, length, isKeyframe, sequence) in segment.Packets)
         {
+            if (sequence > through)
+                break;
             if (time >= from && time <= to)
             {
                 var payload = new byte[length];

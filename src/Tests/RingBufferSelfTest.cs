@@ -23,6 +23,10 @@ internal static class RingBufferSelfTest
         failures += Check("slice: honours the requested range", SliceRespectsRange);
         failures += Check("buffer: padding past Length never leaks", PaddingDoesNotLeak);
         failures += Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
+        failures += Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
+        failures += Check("replay: one memory budget, VBR spikes and oversized packets", ReplayBudget);
+        failures += Check("replay: concurrent capture cannot overwrite snapshots", ReplayConcurrency);
+        failures += Check("spool: cleanup keeps clips and unrelated files", SpoolCleanup);
         failures += Check("buffer: oldest and newest time read during pushes", ConcurrentPushAndTimes);
         failures += Check("pool: fine-grained buckets minimize slack and reuse buffers", PacketBufferPoolReuseAndSlack);
         failures += Check("pool: trim drops cached buffers", PacketBufferPoolTrim);
@@ -30,6 +34,7 @@ internal static class RingBufferSelfTest
         failures += Check("spool: segments older than the history limit are deleted", SpoolPrunesOldSegments);
         failures += Check("spool: a longer clip setting deepens the history of a running recorder", SpoolHistoryFollowsSettings);
         failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
+        failures += Check("spool: distinct NAL units can share a timestamp across tiers", SpoolEqualTimes);
         failures += Check("spool: the files are out of reach and go away by themselves", SpoolLeavesNothingBehind);
         failures += Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
         failures += Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
@@ -63,6 +68,155 @@ internal static class RingBufferSelfTest
     }
 
     private static byte[] Rented(int size = 64) => PacketBufferPool.Rent(size);
+
+    private static string? ReplayHistory()
+    {
+        foreach (var mode in new[] { "ram_only", "hybrid" })
+        {
+            var dir = TestSpoolDirectory();
+            try
+            {
+                var config = new ClippyConfig { BufferStorageMode = mode };
+                var (video, audio, vs, ads) = RingBuffer.CreateReplay(config, null, 32, directory: dir);
+                using var videoSpool = vs;
+                using var audioSpool = ads;
+                var hybrid = mode == "hybrid";
+                if ((vs is not null) != hybrid || (ads is not null) != hybrid ||
+                    (video.OnEvicted is not null) != hybrid || (audio.OnEvicted is not null) != hybrid)
+                    return $"unexpected disk writers for {mode}";
+
+                for (var i = 0; i <= 200; i++)
+                {
+                    video.Push(Rented(8192), 8192, i, i % 2 == 0);
+                    audio.Push([(byte)i], i, true);
+                }
+                foreach (var seconds in new[] { 30, 180 })
+                {
+                    var before = GC.GetAllocatedBytesForCurrentThread();
+                    var (v, a) = ClipBuilder.SliceReplay(video, audio, vs, ads, 200 - seconds, 200);
+                    var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                    if (v.Count != seconds + 1 || a.Count != v.Count || !v[0].IsKeyframe ||
+                        v[0].CaptureClockSeconds != 200 - seconds || a[0].Span[0] != 200 - seconds)
+                        return $"{mode} lost part of the {seconds} second clip";
+                    // Payload is 248 KiB. Copying all 190 seconds would allocate over 1.4 MiB.
+                    if (!hybrid && seconds == 30 && allocated > 512 * 1024)
+                        return $"short clip allocated {allocated} bytes";
+                }
+                if (!hybrid)
+                {
+                    if (video.OldestSeconds != 10 || audio.OldestSeconds != 10 || Directory.Exists(dir))
+                        return "Only RAM lost history or opened the spool directory";
+                    config.LongClipSeconds = 300;
+                    video.Push([1], 320, true);
+                    if (video.OldestSeconds != 10)
+                        return "history did not follow a live change in duration";
+                }
+                video.Clear();
+                audio.Clear();
+            }
+            finally { TryDelete(dir); }
+        }
+        var recording = RingBuffer.CreateReplay(new ClippyConfig(), TimeSpan.FromMinutes(10), 32);
+        recording.Video.Push([1], 0, true);
+        recording.Video.Push([2], 610, true);
+        return recording.Video.Count == 2 ? null : "fixed duration recording was trimmed early";
+    }
+
+    private static string? ReplayBudget()
+    {
+        const int mib = 1024 * 1024;
+        var warnings = 0;
+        var (video, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig { MaxBufferMemoryMB = 1 },
+            null, 32, () => warnings++);
+        // A single byte of payload in each quarter MiB array. Audio pushes the video past the limit.
+        for (var i = 0; i < 4; i++)
+            video.Push(Rented(mib / 4), 1, i, i % 2 == 0);
+        if (video.RetainedBytes != mib || warnings != 0)
+            return "the exact byte limit was not respected";
+        audio.Push([1], 4, true);
+        if (video.OldestSeconds != 2 || video.RetainedBytes != mib / 2 || audio.RetainedBytes != 512)
+            return "audio did not evict the oldest GOP";
+        video.Push(new byte[mib + 1], 5, false);
+        video.Push([1], 6, false);
+        if (video.Count != 0 || video.RetainedBytes != 0)
+            return "video depends on an oversized packet";
+        video.Push([2], 7, true);
+        audio.Push(Rented(mib + 1), 1, 8, true);
+        if (video.Count != 1 || audio.Count != 0 || warnings != 1)
+            return "oversized audio broke recovery or caused repeated warnings";
+        for (var i = 0; i < 512; i++)
+        {
+            var size = i % 13 == 0 ? 400_000 : 4097;
+            video.Push(Rented(size), size, 10 + i / Fps, i % 5 == 0);
+            audio.Push([1], 10 + i / Fps, true);
+            if (video.RetainedBytes + audio.RetainedBytes > mib || (video.Count > 0 && !video.Packets[0].IsKeyframe))
+                return $"invalid history after VBR packet {i}";
+        }
+        video.Clear();
+        audio.Clear();
+        if (video.RetainedBytes + audio.RetainedBytes != 0 || video.Count + audio.Count != 0 || warnings != 1)
+            return "clear left packets charged or repeated the warning";
+
+        PacketBufferPool.Trim();
+        PacketBufferPool.Return(new byte[PacketBufferPool.MaxCachedBytes]);
+        PacketBufferPool.Return(new byte[512]);
+        var cached = PacketBufferPool.CachedBytes;
+        PacketBufferPool.Trim();
+        return cached == PacketBufferPool.MaxCachedBytes && PacketBufferPool.CachedBytes == 0
+            ? null : $"pool retained {cached} bytes before trim and {PacketBufferPool.CachedBytes} after";
+    }
+
+    private static string? ReplayConcurrency()
+    {
+        var (video, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig { MaxBufferMemoryMB = 1 }, null, 32);
+        static void Push(RingBuffer ring, int i, bool key)
+        {
+            var data = Rented(8192);
+            BitConverter.TryWriteBytes(data, i);
+            ring.Push(data, sizeof(int), i, key);
+        }
+        Push(video, 0, true);
+        Push(audio, 0, true);
+        var first = ClipBuilder.SliceReplay(video, audio, null, null, 0, 0);
+        Parallel.Invoke(
+            () => { for (var i = 1; i <= 4096; i++) Push(video, i, i % 4 == 0); },
+            () => { for (var i = 1; i <= 4096; i++) Push(audio, i, true); },
+            () =>
+            {
+                for (var i = 0; i < 128; i++)
+                {
+                    var end = video.NewestSeconds;
+                    var (v, a) = ClipBuilder.SliceReplay(video, audio, null, null, end - 30, end);
+                    if ((v.Count > 0 && !v[0].IsKeyframe) || v.Concat(a).Any(p => BitConverter.ToInt32(p.Span) != p.CaptureClockSeconds))
+                        throw new InvalidOperationException("packet overwritten during export");
+                }
+            });
+        if (video.RetainedBytes + audio.RetainedBytes > 1024 * 1024)
+            return "shared budget exceeded";
+        video.Clear();
+        audio.Clear();
+        return BitConverter.ToInt32(first.Video.Single().Span) == 0 && BitConverter.ToInt32(first.Audio.Single().Span) == 0
+            ? null : "snapshot changed after buffer reuse";
+    }
+
+    private static string? SpoolCleanup()
+    {
+        var dir = TestSpoolDirectory();
+        try
+        {
+            Directory.CreateDirectory(dir);
+            string[] stale = [$"video-{Guid.NewGuid():N}.tmp", $"audio-{Guid.NewGuid():N}.tmp",
+                "spool_video_01.tmp", "spool_audio_42.tmp"];
+            string[] keep = ["clip.mp4", "audio-mine.tmp", "spool_video_personal.tmp"];
+            foreach (var name in stale.Concat(keep))
+                File.WriteAllText(Path.Combine(dir, name), "data");
+            DiskSpooler.Cleanup(dir);
+            return stale.Any(name => File.Exists(Path.Combine(dir, name))) ||
+                   keep.Any(name => !File.Exists(Path.Combine(dir, name)))
+                ? "cleanup removed unrelated files or left old segments" : null;
+        }
+        finally { TryDelete(dir); }
+    }
 
     private static string? LimiterReachesTheFullRate()
     {
@@ -528,6 +682,27 @@ internal static class RingBufferSelfTest
         }
 
         return null;
+    }
+
+    private static string? SpoolEqualTimes()
+    {
+        var dir = TestSpoolDirectory();
+        try
+        {
+            using var spool = new DiskSpooler("video", 190, dir);
+            var ring = new RingBuffer(1, isVideo: true) { OnEvicted = spool.Evict };
+            ring.Push([0x65, 1], 0, true);
+            ring.Push([0x06, 2], 2, false);
+            ring.Push([0x06, 3], 2, false);
+            // Trim advanced past the previous GOP. One unit is already on disk, the other in RAM.
+            var slice = DiskSpooler.SliceHybrid(ring, spool, 0, 2);
+            var tied = DiskSpooler.SliceHybrid(ring, spool, 2, 2);
+            ring.Clear();
+            return slice.Select(p => p.Span[1]).SequenceEqual(new byte[] { 1, 2, 3 }) &&
+                   tied.Select(p => p.Span[1]).SequenceEqual(new byte[] { 2, 3 })
+                ? null : "equal-time packets were reordered or dropped";
+        }
+        finally { TryDelete(dir); }
     }
 
     private static string TestSpoolDirectory() =>
