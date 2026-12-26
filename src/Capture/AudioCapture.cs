@@ -5,7 +5,8 @@ using NAudio.CoreAudioApi;
 namespace Clippy;
 
 /// <summary>
-/// System audio via WASAPI loopback, on the same capture clock as the video.
+/// System audio via WASAPI loopback, on the same capture clock as the video, with the microphone mixed in
+/// and Discord left out if the user wants that.
 ///
 /// ponytail: raw PCM goes to the encoder, so there is no WAV header and nothing to patch. The mix
 /// format of the endpoint the recording starts on is passed through verbatim rather than resampled:
@@ -21,6 +22,9 @@ internal sealed class AudioCapture : IDisposable
 {
     private readonly Stopwatch stopwatch;
     private readonly LoopbackSupervisor supervisor;
+    private readonly DiscordFilter? discord;
+    private readonly ILoopbackEndpoints microphones;
+    private readonly LoopbackTimings? timings;
 
     public delegate void AudioDataHandler(ReadOnlySpan<byte> buffer, long qpcPosition);
 
@@ -54,17 +58,39 @@ internal sealed class AudioCapture : IDisposable
     private int packetsSeen;
     private bool disposed;
 
-    // Capture thread only, and rebuilt for each recorder.
+    // The two capture threads take turns with everything from here to the levels. Never held while a
+    // supervisor is disposed: that waits for its thread, which may be waiting for this.
+    private readonly object mixGate = new();
+
+    // Rebuilt for each recorder.
     private ILoopbackRecorder? currentSource;
     private AudioFormatConverter converter = null!;
     private GainRamp volumeGain = null!;
-    private AudioLimiter? limiter;
+    private ILoopbackRecorder? currentMicrophone;
+    private AudioFormatConverter microphoneConverter = null!;
+
+    private readonly AudioLimiter limiter;
+
+    // For the sound of the mixer, which is in the output format already.
+    private readonly AudioFormatConverter mixedConverter;
+
+    // There is one from the first packet of a microphone until it is switched off. Without it the system
+    // sound takes the short way, untouched where it can be.
+    private AudioMixer? mixer;
+    private bool microphoneOn;
+    private long recordedUntil;
+
+    // Guards the microphone being switched, by the tray and by the thread that starts the sound.
+    private readonly object settingsGate = new();
+    private LoopbackSupervisor? microphone;
+    private string? microphoneTarget;
 
     // Levels since the last export, for the per-export log line. ponytail: plain floats written on the
     // callback thread and read on export, a torn read only skews one diagnostic line.
     private float rawPeak;
     private float outPeak;
     private float lastGain = 1f;
+    private float microphonePeak;
 
     /// <param name="targetDeviceIdOrName">
     /// The raw config/tray value: null, empty or "default" follows the system default output; anything else
@@ -74,8 +100,15 @@ internal sealed class AudioCapture : IDisposable
     /// The format of the capture this one replaces: a clip can hold only one sample rate, and the sound of
     /// both ends up in the same history. Null for the first one, which takes the format of the device.
     /// </param>
-    public AudioCapture(Stopwatch stopwatch, string? targetDeviceIdOrName = null, PcmFormat? outputFormat = null)
-        : this(stopwatch, targetDeviceIdOrName, new WasapiEndpoints(), outputFormat: outputFormat)
+    public AudioCapture(
+        Stopwatch stopwatch, string? targetDeviceIdOrName = null, PcmFormat? outputFormat = null, bool ignoreDiscord = false)
+        : this(
+            stopwatch,
+            targetDeviceIdOrName,
+            new DiscordFilter(
+                new WasapiEndpoints(), ignoreDiscord, DiscordFilter.FindDiscord, (process, id) => new ProcessLoopback(process, id), Report),
+            new WasapiEndpoints(DataFlow.Capture),
+            outputFormat: outputFormat)
     {
     }
 
@@ -84,11 +117,17 @@ internal sealed class AudioCapture : IDisposable
         Stopwatch stopwatch,
         string? targetDeviceIdOrName,
         ILoopbackEndpoints endpoints,
+        ILoopbackEndpoints microphones,
         LoopbackTimings? timings = null,
         PcmFormat? outputFormat = null)
     {
         this.stopwatch = stopwatch;
+        this.microphones = microphones;
+        this.timings = timings;
         supervisor = new LoopbackSupervisor(endpoints, targetDeviceIdOrName, OnDataAvailable, Report, timings);
+        discord = endpoints as DiscordFilter;
+        if (discord is not null)
+            discord.Changed = () => supervisor.Refresh("Discord started or closed");
 
         // The encoder is configured once, before the first packet, so the format has to be known here.
         // With no output device to ask, the common one: the clip gets its sound when a device appears.
@@ -98,6 +137,8 @@ internal sealed class AudioCapture : IDisposable
             (supervisor.Prepare()?.Format is { } format && MfAudioEncoder.Accepts(format)
                 ? format
                 : PcmFormat.Float32(48000, 2));
+        limiter = new AudioLimiter(OutputFormat.SampleRate, OutputFormat.Channels);
+        mixedConverter = new AudioFormatConverter(OutputFormat, OutputFormat);
     }
 
     /// <summary>The console is hidden once the recorder lives in the tray, so the log gets it too.</summary>
@@ -108,11 +149,16 @@ internal sealed class AudioCapture : IDisposable
     }
 
     /// <summary>All active sound-output endpoints, as (ID, friendly name) -- for the tray menu and the log.</summary>
-    public static List<(string Id, string Name)> GetActivePlaybackDevices()
+    public static List<(string Id, string Name)> GetActivePlaybackDevices() => GetActiveDevices(DataFlow.Render);
+
+    /// <summary>The same for the microphones.</summary>
+    public static List<(string Id, string Name)> GetActiveMicrophones() => GetActiveDevices(DataFlow.Capture);
+
+    private static List<(string Id, string Name)> GetActiveDevices(DataFlow flow)
     {
         var result = new List<(string, string)>();
         using var enumerator = new MMDeviceEnumerator();
-        using var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+        using var devices = enumerator.EnumerateAudioEndPoints(flow, DeviceState.Active);
         foreach (var dev in devices)
         {
             using (dev)
@@ -172,10 +218,81 @@ internal sealed class AudioCapture : IDisposable
     public void Start() => supervisor.Start();
 
     /// <summary>
-    /// Undoes the volume slider, converts to the output format and keeps the result within full scale.
-    /// The result is valid until the next packet.
+    /// Puts "Ignore Discord Sound" and the Microphone menu into force while the recording keeps running.
+    /// Returns at once, except that switching the microphone off waits until it is released.
     /// </summary>
-    private ReadOnlySpan<byte> Process(ILoopbackRecorder source, ReadOnlySpan<byte> packet)
+    public void ApplySettings(ClippyConfig config)
+    {
+        // The config is read in here, so that of two calls at once the later one has the last word.
+        lock (settingsGate)
+        {
+            if (disposed)
+                return;
+
+            if (discord is not null && discord.Enabled != config.IgnoreDiscord)
+            {
+                discord.Enabled = config.IgnoreDiscord;
+                supervisor.Refresh($"Discord {(config.IgnoreDiscord ? "left out" : "recorded again")}");
+            }
+
+            if (!config.RecordMicrophone)
+            {
+                StopMicrophone();
+            }
+            else if (microphone is null)
+            {
+                lock (mixGate)
+                    microphoneOn = true;
+                microphoneTarget = config.MicrophoneDevice;
+                microphone = new LoopbackSupervisor(microphones, microphoneTarget, OnMicrophoneData, Report, timings, "Microphone");
+                microphone.Start();
+            }
+            else if (microphoneTarget != config.MicrophoneDevice)
+            {
+                microphoneTarget = config.MicrophoneDevice;
+                microphone.SwitchTo(microphoneTarget);
+            }
+        }
+    }
+
+    /// <summary>The caller holds settingsGate.</summary>
+    private void StopMicrophone()
+    {
+        lock (mixGate)
+        {
+            microphoneOn = false;
+            mixer?.Flush();
+            mixer = null;
+        }
+        microphone?.Dispose();
+        microphone = null;
+    }
+
+    /// <summary>
+    /// Undoes the volume slider and converts to the rate and channels of the output format. The result may
+    /// exceed full scale, and is valid until the next packet.
+    /// </summary>
+    private Span<float> Decode(ILoopbackRecorder source, ReadOnlySpan<byte> packet)
+    {
+        var samples = converter.Decode(packet);
+        rawPeak = Math.Max(rawPeak, Peak(samples));
+        lastGain = source.ReadGain() ?? lastGain;
+        volumeGain.Apply(samples, source.Format.Channels, lastGain);
+        return converter.Convert(samples);
+    }
+
+    /// <summary>
+    /// Keeps samples within full scale, which they can leave by the volume compensation, a downmix, the
+    /// ripple of a resampler or the microphone on top, and turns them into the bytes the encoder takes.
+    /// </summary>
+    private ReadOnlySpan<byte> Encode(AudioFormatConverter with, Span<float> samples)
+    {
+        limiter.Process(samples);
+        outPeak = Math.Max(outPeak, Peak(samples));
+        return with.Encode(samples);
+    }
+
+    private void UseSource(ILoopbackRecorder source)
     {
         if (!ReferenceEquals(source, currentSource))
         {
@@ -183,25 +300,9 @@ internal sealed class AudioCapture : IDisposable
             lastGain = 1f;
             converter = new AudioFormatConverter(source.Format, OutputFormat);
             volumeGain = new GainRamp();
-            limiter = new AudioLimiter(OutputFormat.SampleRate, OutputFormat.Channels);
             if (source.Format != OutputFormat)
                 Report($"Audio: the device delivers {source.Format}; converting to {OutputFormat}, which the encoder was started with.");
         }
-
-        // An integer format has no headroom to exceed and no slider to undo: bit-exact is better.
-        if (!source.Format.IsFloat && source.Format == OutputFormat)
-            return packet;
-
-        var samples = converter.Decode(packet);
-        rawPeak = Math.Max(rawPeak, Peak(samples));
-        lastGain = source.ReadGain() ?? lastGain;
-        volumeGain.Apply(samples, source.Format.Channels, lastGain);
-
-        // Last, because a downmix and the ripple of a resampler can exceed full scale as well.
-        samples = converter.Convert(samples);
-        limiter!.Process(samples);
-        outPeak = Math.Max(outPeak, Peak(samples));
-        return converter.Encode(samples);
     }
 
     private static float Peak(ReadOnlySpan<float> samples)
@@ -217,16 +318,17 @@ internal sealed class AudioCapture : IDisposable
     {
         static string Db(float v) => v > 0 ? $"{20 * Math.Log10(v):F1} dBFS" : "silence";
         var report = $"WASAPI buffers={bufferCount}, peak raw {Db(rawPeak)} -> recorded {Db(outPeak)}, " +
-            $"volume compensation +{20 * Math.Log10(lastGain):F1} dB, limiter {20 * Math.Log10(limiter?.LowestGain ?? 1):F1} dB";
+            $"volume compensation +{20 * Math.Log10(lastGain):F1} dB, limiter {20 * Math.Log10(limiter.LowestGain):F1} dB, " +
+            (microphoneOn ? $"microphone {(mixer is null ? "on, nothing received yet" : $"peak {Db(microphonePeak)}")}" : "microphone off");
         rawPeak = 0f;
         outPeak = 0f;
-        limiter?.ResetLowestGain();
+        microphonePeak = 0f;
+        limiter.ResetLowestGain();
         return report;
     }
 
     private void OnDataAvailable(ILoopbackRecorder source, ReadOnlySpan<byte> buffer, long qpcPosition)
     {
-        var span = Process(source, buffer);
         Interlocked.Increment(ref bufferCount);
         Interlocked.Add(ref totalBytes, buffer.Length);
         if (firstBufferHundredNanos == 0)
@@ -257,9 +359,58 @@ internal sealed class AudioCapture : IDisposable
         // filled here: the packet's qpcPosition is its real render time, on the same clock as
         // Stopwatch.GetTimestamp(), and the encoder's AudioTimeline turns the distance between two
         // packets into silence.
+        var (position, duration) = Place(source, buffer, qpcPosition);
+        lock (mixGate)
+        {
+            UseSource(source);
+            if (mixer is not null)
+            {
+                mixer.Add(AudioMixer.System, Decode(source, buffer), position);
+                return;
+            }
+
+            // An integer format has no headroom to exceed and no slider to undo: bit-exact is better.
+            var exact = !source.Format.IsFloat && source.Format == OutputFormat;
+            sink?.Invoke(exact ? buffer : Encode(converter, Decode(source, buffer)), position);
+            if (duration > 0)
+                recordedUntil = position + duration;
+        }
+    }
+
+    private void OnMicrophoneData(ILoopbackRecorder source, ReadOnlySpan<byte> buffer, long qpcPosition)
+    {
+        var (position, _) = Place(source, buffer, qpcPosition);
+        lock (mixGate)
+        {
+            if (!microphoneOn || buffer.IsEmpty)
+                return;
+
+            if (!ReferenceEquals(source, currentMicrophone))
+            {
+                currentMicrophone = source;
+                microphoneConverter = new AudioFormatConverter(source.Format, OutputFormat);
+            }
+
+            mixer ??= new AudioMixer(OutputFormat.SampleRate, OutputFormat.Channels, Math.Max(recordedUntil, position - 10_000_000), OnMixed);
+            var samples = microphoneConverter.Convert(microphoneConverter.Decode(buffer));
+            microphonePeak = Math.Max(microphonePeak, Peak(samples));
+            mixer.Add(AudioMixer.Microphone, samples, position);
+        }
+    }
+
+    /// <summary>Called by the mixer, inside mixGate.</summary>
+    private void OnMixed(Span<float> samples, long position)
+    {
+        sink?.Invoke(Encode(mixedConverter, samples), position);
+        recordedUntil = position + (samples.Length / OutputFormat.Channels * 10_000_000L / OutputFormat.SampleRate);
+    }
+
+    /// <summary>When a packet was heard and how long it is, in 100 ns units.</summary>
+    private static (long Position, long Duration) Place(ILoopbackRecorder source, ReadOnlySpan<byte> packet, long qpcPosition)
+    {
         var now = (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
-        var duration = buffer.Length / source.Format.BlockAlign * 10_000_000L / source.Format.SampleRate;
-        sink?.Invoke(span, AudioTimeline.PlausiblePosition(qpcPosition, now, duration));
+        var duration = packet.Length / source.Format.BlockAlign * 10_000_000L / source.Format.SampleRate;
+        return (AudioTimeline.PlausiblePosition(qpcPosition, now, duration), duration);
     }
 
     /// <summary>
@@ -275,10 +426,15 @@ internal sealed class AudioCapture : IDisposable
     /// <summary>The sink is not called again after this returns.</summary>
     public void Dispose()
     {
-        if (disposed)
-            return;
-        disposed = true;
-        supervisor.Dispose();
+        lock (settingsGate)
+        {
+            if (disposed)
+                return;
+            disposed = true;
+            discord?.Dispose();
+            supervisor.Dispose();
+            StopMicrophone();
+        }
 
         Console.WriteLine(
             $"Audio: {bufferCount} buffers, {totalBytes} bytes, started at {Interlocked.Read(ref firstBufferHundredNanos) / 10_000.0:F3}s on the capture clock.");

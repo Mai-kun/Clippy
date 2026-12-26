@@ -5,7 +5,7 @@ internal delegate void LoopbackPacketHandler(ReadOnlySpan<byte> packet, long qpc
 
 internal delegate void SupervisedPacketHandler(ILoopbackRecorder source, ReadOnlySpan<byte> packet, long qpcPosition);
 
-/// <summary>One capture stream on one render endpoint. It cannot be restarted once it has ended.</summary>
+/// <summary>One capture stream, of what an endpoint plays or of a microphone. It cannot be restarted once it has ended.</summary>
 /// <remarks>
 /// <see cref="IDisposable.Dispose"/> waits for the thread that delivers packets, so it must not be
 /// called from a callback, nor while holding a lock a callback takes.
@@ -27,14 +27,24 @@ internal interface ILoopbackRecorder : IDisposable
     void Start(LoopbackPacketHandler onPacket, Action<Exception?> onEnded);
 }
 
-/// <summary>The machine's render endpoints. Everything here may block and may throw.</summary>
+/// <summary>How the stream to open relates to the device the user chose.</summary>
+internal enum EndpointMatch
+{
+    /// <summary>It is that device, or the default one if that is the choice.</summary>
+    Chosen,
+
+    /// <summary>The device is not there, and the default one is standing in for it.</summary>
+    StandIn,
+
+    /// <summary>It is a stream of another kind that belongs to no device; see <see cref="DiscordFilter"/>.</summary>
+    NoDevice,
+}
+
+/// <summary>The machine's outputs, or its microphones. Everything here may block and may throw.</summary>
 internal interface ILoopbackEndpoints
 {
-    /// <summary>
-    /// The endpoint a config value stands for right now. <c>IsFallback</c> means the chosen device is
-    /// not there and the default one is standing in for it.
-    /// </summary>
-    (string Id, bool IsFallback) Resolve(string? target);
+    /// <summary>What a config value stands for right now.</summary>
+    (string Id, EndpointMatch Match) Resolve(string? target);
 
     ILoopbackRecorder Open(string deviceId, string reason);
 
@@ -69,11 +79,11 @@ internal sealed record LoopbackTimings(TimeSpan[] Retries, TimeSpan StableAfter,
 /// </summary>
 internal sealed class LoopbackSupervisor : IDisposable
 {
-    private sealed class Session(ILoopbackRecorder recorder, string? target, bool isFallback)
+    private sealed class Session(ILoopbackRecorder recorder, string? target, EndpointMatch match)
     {
         public readonly ILoopbackRecorder Recorder = recorder;
         public string? Target = target;
-        public bool IsFallback = isFallback;
+        public EndpointMatch Match = match;
         public bool Ended;
         public long StartedAt;
     }
@@ -82,6 +92,7 @@ internal sealed class LoopbackSupervisor : IDisposable
     private readonly SupervisedPacketHandler onPacket;
     private readonly Action<string> log;
     private readonly LoopbackTimings timings;
+    private readonly string subject;
 
     // Guards the state below. Held for a few instructions at a time, never across a call into a recorder
     // or an endpoint.
@@ -107,8 +118,10 @@ internal sealed class LoopbackSupervisor : IDisposable
         string? target,
         SupervisedPacketHandler onPacket,
         Action<string> log,
-        LoopbackTimings? timings = null)
+        LoopbackTimings? timings = null,
+        string subject = "Audio")
     {
+        this.subject = subject;
         this.endpoints = endpoints;
         this.target = target;
         this.onPacket = onPacket;
@@ -124,13 +137,13 @@ internal sealed class LoopbackSupervisor : IDisposable
     {
         try
         {
-            var (id, isFallback) = endpoints.Resolve(target);
-            prepared = new Session(endpoints.Open(id, "capture start"), target, isFallback);
+            var (id, match) = endpoints.Resolve(target);
+            prepared = new Session(endpoints.Open(id, "capture start"), target, match);
             return prepared.Recorder;
         }
         catch (Exception ex)
         {
-            log($"Audio: no output device can be recorded yet ({ex.GetType().Name}: {ex.Message}); waiting for one.");
+            log($"{subject}: no output device can be recorded yet ({ex.GetType().Name}: {ex.Message}); waiting for one.");
             return null;
         }
     }
@@ -155,12 +168,21 @@ internal sealed class LoopbackSupervisor : IDisposable
     {
         lock (gate)
         {
+            target = newTarget;
+            Refresh("device switch");
+        }
+    }
+
+    /// <summary>The same for a target that stays, when the endpoints may now have another answer to it.</summary>
+    public void Refresh(string reason)
+    {
+        lock (gate)
+        {
             if (stopping)
                 return;
-            target = newTarget;
             attempt = 0;
             dueAt = null;
-            Request(TimeSpan.Zero, "device switch");
+            Request(TimeSpan.Zero, reason);
         }
     }
 
@@ -176,8 +198,8 @@ internal sealed class LoopbackSupervisor : IDisposable
     {
         lock (gate)
         {
-            if (IsDefault(target) || current is not { Ended: false, IsFallback: false })
-                Settle("default output changed");
+            if (IsDefault(target) || current is not { Ended: false, Match: EndpointMatch.Chosen })
+                Settle("default device changed");
         }
     }
 
@@ -186,8 +208,8 @@ internal sealed class LoopbackSupervisor : IDisposable
     {
         lock (gate)
         {
-            if (current is not { Ended: false, IsFallback: false })
-                Settle("output device appeared");
+            if (current is not { Ended: false, Match: EndpointMatch.Chosen })
+                Settle("device appeared");
         }
     }
 
@@ -219,8 +241,8 @@ internal sealed class LoopbackSupervisor : IDisposable
         }
         catch (Exception ex)
         {
-            log($"Audio: Windows does not report device changes ({ex.GetType().Name}: {ex.Message}); " +
-                "a new default output is only followed after the old one is gone.");
+            log($"{subject}: Windows does not report device changes ({ex.GetType().Name}: {ex.Message}); " +
+                "a new default device is only followed after the old one is gone.");
         }
 
         while (WaitForRequest(out var reason))
@@ -288,7 +310,7 @@ internal sealed class LoopbackSupervisor : IDisposable
         Session? next = null;
         try
         {
-            var (id, isFallback) = endpoints.Resolve(wanted);
+            var (id, match) = endpoints.Resolve(wanted);
             if (running is not null)
             {
                 if (string.Equals(running.Recorder.DeviceId, id, StringComparison.OrdinalIgnoreCase))
@@ -296,13 +318,13 @@ internal sealed class LoopbackSupervisor : IDisposable
                     lock (gate)
                     {
                         running.Target = wanted;
-                        running.IsFallback = isFallback;
+                        running.Match = match;
                     }
                     return;
                 }
 
                 // The chosen device vanished from the list but its stream has not ended: that decides.
-                if (isFallback && !running.IsFallback && running.Target == wanted)
+                if (match == EndpointMatch.StandIn && running.Match == EndpointMatch.Chosen && running.Target == wanted)
                     return;
             }
 
@@ -313,7 +335,7 @@ internal sealed class LoopbackSupervisor : IDisposable
             }
             else
             {
-                next = new Session(endpoints.Open(id, reason), wanted, isFallback);
+                next = new Session(endpoints.Open(id, reason), wanted, match);
             }
 
             // Started before it takes over, so a device that opens but does not start costs nothing. Its
@@ -336,7 +358,7 @@ internal sealed class LoopbackSupervisor : IDisposable
                 Retry();
             }
             if (!repeated)
-                log($"Audio: {reason} failed ({failure}); " +
+                log($"{subject}: {reason} failed ({failure}); " +
                     (running is null ? "retrying until a device answers." : "still recording the previous device, retrying."));
             return;
         }
@@ -383,7 +405,7 @@ internal sealed class LoopbackSupervisor : IDisposable
             Retry();
         }
 
-        log($"Audio: capture ended ({Describe(failure)}); reconnecting.");
+        log($"{subject}: capture ended ({Describe(failure)}); reconnecting.");
     }
 
     /// <summary>Asks for another attempt after the next pause. The caller holds gate.</summary>
@@ -449,7 +471,7 @@ internal sealed class LoopbackSupervisor : IDisposable
         else if (!running.Join(TimeSpan.FromSeconds(5)))
             // A driver that never returns from a call. The thread is a background one, so it cannot keep
             // the process alive, and waiting longer would only make the tray's Exit hang with it.
-            log("Audio: the device did not answer within 5 s; exiting without it.");
+            log($"{subject}: the device did not answer within 5 s; exiting without it.");
     }
 }
 #endif

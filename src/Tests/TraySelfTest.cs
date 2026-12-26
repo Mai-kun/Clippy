@@ -302,8 +302,9 @@ internal static class TraySelfTest
                     var text = new char[256];
                     var length = GetMenuStringW(from, (uint)i, text, text.Length, MF_BYPOSITION);
                     var label = new string(text, 0, length);
+                    const string discord = "Ignore Discord Sound";
                     rows.Add(new Row((int)GetMenuItemID(from, i), label, (state & MF_CHECKED) != 0, (state & MF_GRAYED) == 0,
-                        inSubmenu, Toggles: label == "Play Sound"));
+                        inSubmenu || label == discord, Toggles: label is "Play Sound" or "Record Microphone" or discord));
                 }
             }
         }

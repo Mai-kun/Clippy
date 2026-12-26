@@ -87,6 +87,12 @@ public sealed partial class TrayIcon : IDisposable
     private const uint IDC_AUDIO_DEFAULT = 5000;
     private const uint AudioDeviceIdBase = 5001;
     private const int MaxAudioDevices = 99;
+
+    // The microphones, with the ids they have in the Linux menu.
+    private const uint IDC_MIC_ENABLED = 1701;
+    private const uint IDC_MIC_DEFAULT = 1702;
+    private const uint IDC_IGNORE_DISCORD = 1703;
+    private const uint MicDeviceIdBase = 5101;
     private const uint IDC_ENCODER_NVENC = 1401;
     private const uint IDC_ENCODER_X264 = 1402;
     private const uint IDC_CODEC_HEVC = 1404;
@@ -317,10 +323,16 @@ public sealed partial class TrayIcon : IDisposable
     /// live loopback, not just the config file. Invoked with the endpoint's ID.</summary>
     public Action<string>? switchAudioDevice;
 
+    /// <summary>Set beside it: puts IgnoreDiscord and the microphone settings of the config into force.</summary>
+    public Action? applyAudioSettings;
+
     /// <summary>The render endpoints drawn in the Audio Device submenu, rebuilt on every menu open.
     /// The returned menu ids index into this same list, so a device unplugged after the menu was
     /// drawn still resolves to the row the user actually saw.</summary>
     private List<(string Id, string Name)> audioDevices = [];
+
+    /// <summary>The same for the Microphone submenu.</summary>
+    private List<(string Id, string Name)> microphones = [];
     private readonly Action onExit;
     private readonly Func<string> outputFolder;
     private Thread? thread;
@@ -737,6 +749,13 @@ public sealed partial class TrayIcon : IDisposable
             return;
         }
 
+        if (id >= MicDeviceIdBase && id - MicDeviceIdBase < (uint)Math.Min(microphones.Count, MaxAudioDevices))
+        {
+            var (deviceId, deviceName) = microphones[(int)(id - MicDeviceIdBase)];
+            ApplyAudioSetting($"Microphone: {deviceName}.", c => c.MicrophoneDevice = deviceId);
+            return;
+        }
+
         switch (id)
         {
             case IDC_SAVE_SHORT:
@@ -794,6 +813,21 @@ public sealed partial class TrayIcon : IDisposable
                 // What a saved clip will sound like, custom file included.
                 if (on)
                     ExportNotification.PlayExportSaved(config.CustomSoundPath);
+                break;
+            case IDC_MIC_ENABLED:
+                var record = !config.RecordMicrophone;
+                ApplyAudioSetting($"Microphone recording: {(record ? "on" : "off")}.", c => c.RecordMicrophone = record);
+                break;
+            case IDC_MIC_DEFAULT:
+                ApplyAudioSetting("Microphone: Default (System).", c => c.MicrophoneDevice = "default");
+                break;
+            case IDC_IGNORE_DISCORD:
+                var ignore = !config.IgnoreDiscord;
+                ApplyAudioSetting(
+                    ignore
+                        ? "Discord is left out of clips. While it runs, the sound of all output devices is recorded."
+                        : "Discord is recorded again.",
+                    c => c.IgnoreDiscord = ignore);
                 break;
             case IDC_PICK_FOLDER:
                 PickClipsFolder();
@@ -866,6 +900,8 @@ public sealed partial class TrayIcon : IDisposable
             .Select((gb, i) => new Row(LimitIdBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB == gb))]);
 
         AppendAudioSubmenu(menu);
+        AppendMicrophoneSubmenu(menu);
+        AppendMenu(menu, MF_STRING | (config.IgnoreDiscord ? MF_CHECKED : 0), IDC_IGNORE_DISCORD, "Ignore Discord Sound");
     }
 
     /// <summary>
@@ -902,40 +938,59 @@ public sealed partial class TrayIcon : IDisposable
     /// </summary>
     private void AppendAudioSubmenu(nint parent)
     {
-        var current = config.AudioDevice;
-        var isDefault = string.IsNullOrWhiteSpace(current)
-            || string.Equals(current, "default", StringComparison.OrdinalIgnoreCase);
-
         var sub = CreatePopupMenu();
-        AppendMenu(sub, MF_STRING | (isDefault ? MF_CHECKED : 0), IDC_AUDIO_DEFAULT, "Default (System)");
+        audioDevices = AppendDevices(sub, config.AudioDevice, IDC_AUDIO_DEFAULT, AudioDeviceIdBase, AudioCapture.GetActivePlaybackDevices);
+        AppendMenu(parent, MF_POPUP, (nuint)sub, "Audio Device");
+    }
+
+    /// <summary>
+    /// Whether the user's voice gets into the clips, then the same choice of device. The title says whether
+    /// it does, because that is worth knowing without opening anything.
+    /// </summary>
+    private void AppendMicrophoneSubmenu(nint parent)
+    {
+        var on = config.RecordMicrophone;
+        var sub = CreatePopupMenu();
+        AppendMenu(sub, MF_STRING | (on ? MF_CHECKED : 0), IDC_MIC_ENABLED, "Record Microphone");
+        AppendMenu(sub, MF_SEPARATOR, 0, "");
+        microphones = AppendDevices(sub, config.MicrophoneDevice, IDC_MIC_DEFAULT, MicDeviceIdBase, AudioCapture.GetActiveMicrophones);
+        AppendMenu(parent, MF_POPUP, (nuint)sub, $"Microphone (now {(on ? "on" : "off")})");
+    }
+
+    /// <summary>"Default (System)", a separator and a row for every device, which are returned.</summary>
+    private static List<(string Id, string Name)> AppendDevices(
+        nint sub, string current, uint defaultId, uint idBase, Func<List<(string Id, string Name)>> list)
+    {
+        var isDefault = LoopbackSupervisor.IsDefault(current);
+        AppendMenu(sub, MF_STRING | (isDefault ? MF_CHECKED : 0), defaultId, "Default (System)");
         AppendMenu(sub, MF_SEPARATOR, 0, "");
 
+        List<(string Id, string Name)> devices;
         try
         {
-            audioDevices = AudioCapture.GetActivePlaybackDevices();
+            devices = list();
         }
         catch (Exception ex)
         {
             // A menu that kills the process because COM hiccuped would be worse than a short menu;
             // the Default row alone still lets the user get back to a working configuration.
-            audioDevices = [];
+            devices = [];
             Console.WriteLine($"Settings: could not list audio devices ({ex.GetType().Name}); showing Default only.");
         }
 
-        var count = Math.Min(audioDevices.Count, MaxAudioDevices);
+        var count = Math.Min(devices.Count, MaxAudioDevices);
         for (var i = 0; i < count; i++)
         {
-            var (id, name) = audioDevices[i];
+            var (id, name) = devices[i];
             // Matched against both forms on purpose: the config now stores the ID, but a hand-edited
             // file or an older selection may hold the friendly name, and a check mark that silently
             // goes missing is how a setting starts looking broken.
             var isCurrent = !isDefault
                 && (string.Equals(current, id, StringComparison.OrdinalIgnoreCase)
                     || string.Equals(current, name, StringComparison.OrdinalIgnoreCase));
-            AppendMenu(sub, MF_STRING | (isCurrent ? MF_CHECKED : 0), AudioDeviceIdBase + (uint)i, name);
+            AppendMenu(sub, MF_STRING | (isCurrent ? MF_CHECKED : 0), idBase + (uint)i, name);
         }
-
-        AppendMenu(parent, MF_POPUP, (nuint)sub, "Audio Device");
+        return devices;
     }
 
     /// <summary>
@@ -973,6 +1028,12 @@ public sealed partial class TrayIcon : IDisposable
         Console.WriteLine($"Settings: audio device set to '{deviceName}' ({deviceId}).");
         switchAudioDevice?.Invoke(deviceId);
         ShowNotification("Clippy", notice ?? $"Audio device set to: {deviceName}");
+    }
+
+    private void ApplyAudioSetting(string text, Action<ClippyConfig> change)
+    {
+        ApplySetting(text, change);
+        applyAudioSettings?.Invoke();
     }
 
     /// <summary>A row of a submenu. One that is not enabled is shown grey and cannot be clicked.</summary>

@@ -75,6 +75,9 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     public void SwitchAudioDevice(string deviceIdOrName) => audio?.SwitchDevice(deviceIdOrName);
 
+    /// <summary>The same for the microphone and for leaving Discord out.</summary>
+    public void ApplyAudioSettings() => audio?.ApplySettings(config);
+
     /// <summary>
     /// The --updated announcement: the summary of what changed travels in the marker file the
     /// apply wrote before the restart; a missing one degrades to the generic card.
@@ -549,6 +552,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
             // The Audio Device menu has to reach the live loopback, not just the config file.
             trayIcon.switchAudioDevice = capture.SwitchAudioDevice;
+            trayIcon.applyAudioSettings = capture.ApplyAudioSettings;
 
             if (options.Updated)
             {
@@ -1535,7 +1539,7 @@ internal sealed partial class ScreenCapture : IDisposable
             audio?.Dispose();
             audioEncoder?.Dispose();
 
-            capture = new AudioCapture(stopwatch, config.AudioDevice, audioFormat);
+            capture = new AudioCapture(stopwatch, config.AudioDevice, audioFormat, config.IgnoreDiscord);
             opened = StartAudioEncoder(capture);
             opened.StartDrain(audioRing!);
 
@@ -1557,6 +1561,7 @@ internal sealed partial class ScreenCapture : IDisposable
             }
 
             capture.Start();
+            capture.ApplySettings(config);
             Report($"Audio: system loopback [{capture.Format}]");
             (audioFormat, audioProblem) = (capture.OutputFormat, null);
             (capture, opened) = (null, null);
