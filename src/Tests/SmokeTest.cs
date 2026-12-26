@@ -18,20 +18,36 @@ internal static class SmokeTest
         failures += Check("D3D11: hardware device", D3D11Device);
         failures += Check("WASAPI: endpoints + loopback recorder", Wasapi);
         failures += Check("Media Foundation: startup/shutdown", MediaFoundation);
-        failures += Check("Notification: supported styles and fallback", NotificationTypes);
         failures += Check("Tray icon: comes back when the taskbar is recreated", TrayIconReturns);
-        failures += Check("Export notification: custom sound path resolution", CustomSoundPath);
         failures += Check("Export notification: winmm takes the embedded sounds", EmbeddedSounds);
-        failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
         failures += Check("Overlay: layout, fade and drawn pixels", () => Expect(NotificationCardSelfTest.Run(), 0, "failed card checks"));
-        failures += Check("Clip stamp: duration rounds to the nearest second", ClipDurationRounding);
-        failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
-        failures += Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
         failures += Check("Audio: the timeline stays on the capture clock", () => Expect(AudioTimelineSelfTest.Run(), 0, "failed timeline checks"));
         failures += Check("Config, quota, logs and updates", () => Expect(ConfigSelfTest.Run(), 0, "failed checks"));
-        failures += Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
+        failures += Check("Windows: everything that needs no device", () => Expect(RunWithoutDevices(), 0, "failed checks"));
 
         Console.WriteLine(failures == 0 ? "SMOKE: OK" : $"SMOKE: FAILED ({failures})");
+        return failures;
+    }
+
+    /// <summary>
+    /// The Windows part that needs no graphics card, sound device or taskbar, so that it can run for every
+    /// pull request.
+    /// </summary>
+    public static int RunWithoutDevices()
+    {
+        int failures = 0;
+        ConfigSelfTest.WithOwnLogs(() =>
+        {
+            failures += Check("Notification: supported styles and fallback", NotificationTypes);
+            failures += Check("Export notification: custom sound path resolution", CustomSoundPath);
+            failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
+            failures += Check("Clip stamp: duration rounds to the nearest second", ClipDurationRounding);
+            failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
+            failures += Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
+            failures += Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
+        });
+
+        Console.WriteLine(failures == 0 ? "WINDOWS SELFTEST: OK" : $"WINDOWS SELFTEST: FAILED ({failures})");
         return failures;
     }
 

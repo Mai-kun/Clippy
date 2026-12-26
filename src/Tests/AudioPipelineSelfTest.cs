@@ -18,16 +18,29 @@ internal static class AudioPipelineSelfTest
 
     private static readonly PcmFormat Stereo = PcmFormat.Float32(Rate, 2);
 
+    /// <summary>
+    /// Media Foundation is an optional part of Windows Server and of the N editions, and its AAC encoder
+    /// comes and goes with it.
+    /// </summary>
+    private static readonly bool HasAacEncoder = File.Exists(Path.Combine(Environment.SystemDirectory, "mfaacenc.dll"));
+
     public static void Run()
     {
-        EncoderGaps();
-        EncoderOverflow();
+        if (HasAacEncoder)
+        {
+            EncoderGaps();
+            EncoderOverflow();
+            ReplacedPair();
+        }
+        else
+        {
+            Console.WriteLine("[SKIP] audio encoder: this Windows has no Media Foundation");
+        }
         LimiterLevels();
         GainChanges();
         FormatConversion();
         FormatChangeInCapture();
         UnusualDevices();
-        ReplacedPair();
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
@@ -312,7 +325,8 @@ internal static class AudioPipelineSelfTest
             Require(capture.OutputFormat == expected, $"{device} is recorded as {capture.OutputFormat} instead of {expected}");
 
             // The encoder has to agree, and the bytes it gets have to be in that format.
-            using (MfAudioEncoder.Start(capture.OutputFormat, 0)) { }
+            if (HasAacEncoder)
+                using (MfAudioEncoder.Start(capture.OutputFormat, 0)) { }
             long bytes = 0;
             var packets = 0;
             capture.Sink = (buffer, _) =>

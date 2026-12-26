@@ -97,6 +97,16 @@ if (args.Contains("--test-linux"))
 #endif
 }
 
+if (args.Contains("--test-windows"))
+{
+#if WINDOWS
+    return Clippy.SmokeTest.RunWithoutDevices();
+#else
+    Console.WriteLine("Windows-only test.");
+    return 0;
+#endif
+}
+
 if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
     return PrintUsage();
 
@@ -410,6 +420,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-card                notification card self-test");
     Console.WriteLine("  --test-config              settings, tray menu, clips quota, logs and updater self-test");
     Console.WriteLine("  --test-linux               what the Linux recorder does after a failure (Linux only)");
+    Console.WriteLine("  --test-windows             the part of --smoke that needs no device: sound, updates, exit (Windows only)");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");

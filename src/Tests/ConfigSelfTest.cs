@@ -11,18 +11,22 @@ internal static class ConfigSelfTest
     public static int Run()
     {
         var failures = 0;
-        var logs = LogPaths.LogsDirectory;
-        // The code under test logs what it does. That is no news for the user's own log, and a release is
-        // packed from the folder this runs in: whatever is written there would be shipped.
-        InFolder(folder =>
-        {
-            LogPaths.LogsDirectory = folder;
-            try { failures = RunChecks(); }
-            finally { LogPaths.LogsDirectory = logs; }
-        });
+        WithOwnLogs(() => failures = RunChecks());
         Console.WriteLine(failures == 0 ? "CONFIG SELFTEST: OK" : $"CONFIG SELFTEST: FAILED ({failures})");
         return failures;
     }
+
+    /// <summary>
+    /// The code under test logs what it does. That is no news for the user's own log, and a release is
+    /// packed from the folder this runs in: whatever is written there would be shipped.
+    /// </summary>
+    internal static void WithOwnLogs(Action action) => InFolder(folder =>
+    {
+        var logs = LogPaths.LogsDirectory;
+        LogPaths.LogsDirectory = folder;
+        try { action(); }
+        finally { LogPaths.LogsDirectory = logs; }
+    });
 
     private static int RunChecks()
     {
