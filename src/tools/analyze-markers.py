@@ -6,8 +6,8 @@ python3 analyze-markers.py --self-test
 All times in ms. Positive offset = audio later. Report the first visible frame
 and 10 ms tone window. Compare against source clock/flush error separately
 (latency-source-check.py). Neither scan-out nor speaker latency is calibrated.
-Periodic markers cannot detect a shift of exactly five seconds. Check container
-timing and full decoding separately with check-replay-clips.py.
+Periodic markers cannot detect a shift of exactly five seconds. Both streams
+are decoded fully and checked against the demuxed timelines.
 """
 import argparse
 import array
@@ -24,7 +24,7 @@ from pathlib import Path
 def probe(path, stream, entries):
     return json.loads(subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", stream, "-show_entries",
-        "stream=duration,sample_rate:" + entries, "-of", "json", str(path)]))
+        "stream=duration,sample_rate,start_time,codec_name,width,height:" + entries, "-of", "json", str(path)]))
 
 
 def decode(path, *args):
@@ -40,20 +40,28 @@ def timestamps(items):
     return pts
 
 
+def packets(info):
+    rows = info["packets"]
+    pts = timestamps(rows)
+    if any(float(a["dts_time"]) >= float(b["dts_time"]) for a, b in zip(rows, rows[1:])):
+        raise ValueError("Non-monotonic decoding timestamps")
+    return pts
+
+
 def video(path, fullscreen):
     # No B frames in the direct capture pipeline. Require one decoded image
     # per ordered packet. Never infer VFR presentation times from a nominal FPS.
-    info = probe(path, "v:0", "packet=pts_time")
-    pts = timestamps(info["packets"])
+    info = probe(path, "v:0", "packet=pts_time,dts_time")
+    pts = packets(info)
     origin = "(iw-64)/2:(ih-48)/2" if fullscreen else "iw-352:156"
     pixels = decode(path, "-map", "0:v:0", "-vf", f"crop=64:48:{origin},scale=8:6,format=gray",
-                    "-fps_mode", "passthrough", "-f", "rawvideo")
+                    "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-f", "rawvideo")
     if len(pixels) != 48 * len(pts):
         raise ValueError("Video decode and packet counts disagree")
     luma = [sum(pixels[i:i+48]) / 48 for i in range(0, len(pixels), 48)]
     # A flash already active at the cut has no observable onset.
     flashes = [i for i in range(1, len(pts)) if luma[i-1] < 60 and luma[i] > 200]
-    return pts, flashes, round(1000 * float(info["streams"][0]["duration"]), 3)
+    return pts, flashes, info["streams"][0]
 
 
 def tones(samples, rate):
@@ -80,15 +88,17 @@ def tones(samples, rate):
 
 
 def audio(path):
-    info = probe(path, "a:0", "frame=pts_time,nb_samples")
-    pts = timestamps(info["frames"])
+    info = probe(path, "a:0", "packet=pts_time,dts_time")
+    packets(info)
+    frames = probe(path, "a:0", "frame=pts_time,nb_samples")["frames"]
+    pts = timestamps(frames)
     rate = int(info["streams"][0]["sample_rate"])
     samples = array.array("h")
     samples.frombytes(decode(path, "-map", "0:a:0", "-ac", "1", "-f", "s16le"))
     if sys.byteorder == "big":
         samples.byteswap()
     starts = [0]
-    for frame in info["frames"]:
+    for frame in frames:
         starts.append(starts[-1] + int(frame["nb_samples"]))
     if starts[-1] != len(samples):
         raise ValueError("Audio decode and frame sample counts disagree")
@@ -97,7 +107,7 @@ def audio(path):
     for onset in tones(samples, rate):
         index = bisect.bisect_right(starts, onset) - 1
         beeps.append(round(pts[index] + 1000 * (onset - starts[index]) / rate, 3))
-    return beeps, round(1024000 / rate, 3)
+    return beeps, round(1024000 / rate, 3), info["streams"][0]
 
 
 def report(pts, flashes, duration, beeps):
@@ -159,9 +169,18 @@ def main():
         parser.error("Provide at least one clip")
     incomplete = False
     for path in paths:
-        beeps, aac = audio(path)
-        result = report(*video(path, args.fullscreen), beeps)
-        print(json.dumps(dict(path=str(path), aac_packet=aac, **result)), flush=True)
+        beeps, aac, sound = audio(path)
+        pts, flashes, picture = video(path, args.fullscreen)
+        duration = 1000 * float(picture["duration"])
+        start = 1000 * (float(picture["start_time"]) - float(sound["start_time"]))
+        end = start + duration - 1000 * float(sound["duration"])
+        gaps = sorted(b-a for a, b in zip(pts, pts[1:]))
+        distribution = {str(p): round(gaps[math.ceil(p * len(gaps)/100)-1], 3)
+                        for p in (50, 95, 99, 99.9, 100)} if gaps else {}
+        result = report(pts, flashes, round(duration, 3), beeps)
+        print(json.dumps(dict(path=str(path), aac_packet=aac, video_track=picture, audio_track=sound,
+                              start_ms=round(start, 3), end_ms=round(end, 3), frames=len(pts),
+                              pts_delta_ms=distribution, **result)), flush=True)
         incomplete |= None in result["thirds_median"]
     return int(incomplete)
 
