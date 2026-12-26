@@ -60,9 +60,20 @@ try {
         if (!$NoAudio) { $options += '--audio' }
         if ($Export) { $options += @('--export-at=330','--export-dur=30') }
         if ($StressExports) { $options += @('--export-at=210','--export-dur=30','--stress-exports') }
-        $child = Start-Process -FilePath "$run/Clippy.exe" -WorkingDirectory $run -WindowStyle Hidden -PassThru `
-            -ArgumentList $options -RedirectStandardOutput "$run/stdout" -RedirectStandardError "$run/stderr" `
-            -Environment @{ TEMP=$run; TMP=$run; CLIPPY_PROFILE='1' }
+        # Drain both pipes asynchronously. File redirection can stall Console.WriteLine
+        # inside the capture lock on a busy disk. The run is bounded to 30 minutes.
+        $start = [Diagnostics.ProcessStartInfo]::new("$run/Clippy.exe")
+        $start.WorkingDirectory = $run
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+        $start.Environment['TEMP'] = $start.Environment['TMP'] = $run
+        $start.Environment['CLIPPY_PROFILE'] = '1'
+        foreach ($arg in $options) { $start.ArgumentList.Add($arg) }
+        $child = [Diagnostics.Process]::Start($start)
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
+        $meta.output_capture = 'async'
         $target = $child.Id
         $meta.target_pid = $target
         $meta.binary_sha256 = (Get-FileHash "$run/Clippy.exe").Hash
@@ -83,13 +94,13 @@ try {
     }
     if ($child) {
         $child.WaitForExit()
-        $lines = Get-Content -LiteralPath "$run/stdout"
+        $lines = $stdout.GetAwaiter().GetResult() -split '\r?\n'
         $samples = @($lines -match '^\[sample\] ' -replace '^\[sample\] ','')
         if (!$samples.Count -or $child.ExitCode) { throw "Profiler failed, exit $($child.ExitCode)" }
         @('utc,elapsed,received,admitted,skipped,encoded,repeated,repeat_checks,repeat_busy,video_packets,audio_packets,callbacks,payload,allocated,pool,pending,video_queue_peak,audio_queue_peak,spool_bytes,spool_writes,alloc_total,heap,gen0,gen1,gen2,pause_ms,contentions,video_depth') + $samples | Set-Content "$dir/replay.csv"
         @('utc,seconds,stage,ms,ws,private,peak_ws,alloc_total,heap,pause_ms') + @($lines -match '^\[export\] ' -replace '^\[export\] ','') | Set-Content "$dir/export.csv"
         @('utc,elapsed,index,generation,concurrent,compacted,pause1_ms,pause2_ms,rents,hits,new_bytes,small,medium,big,large_alloc,very_large_alloc,returns,cached_returns,max_gap_ms,gaps') + @($lines -match '^\[memory\] ' -replace '^\[memory\] ','') | Set-Content "$dir/memory.csv"
-        $native = @(Get-Content "$run/stderr" | Where-Object { $_ -match '^\[nvenc-profile\]' })
+        $native = @($stderr.GetAwaiter().GetResult() -split '\r?\n' | Where-Object { $_ -match '^\[nvenc-profile\]' })
         @('stage,calls,mean_us,p50_us,p95_us,p99_us,max_us,overflow') + @($native | ForEach-Object {
             (($_ -split ' ' | Select-Object -Skip 1) -replace '^[^=]+=','') -join ','
         }) | Set-Content "$dir/nvenc.csv"
@@ -100,8 +111,8 @@ try {
             (Select-String -Quiet -SimpleMatch 'Microphone (capture start)' -LiteralPath "$run/logs/update.log")
         $meta.encode_failures = @($lines -match 'a picture was not encoded').Count
         $meta.mft = [bool]($lines -match '^\[mft\] audio encoder')
-        $meta.stdout_bytes = (Get-Item "$run/stdout").Length
-        $meta.stderr_bytes = (Get-Item "$run/stderr").Length
+        $meta.stdout_bytes = [Text.Encoding]::UTF8.GetByteCount($stdout.Result)
+        $meta.stderr_bytes = [Text.Encoding]::UTF8.GetByteCount($stderr.Result)
         $meta.log_bytes = (Get-ChildItem "$run/logs" -File | Measure-Object Length -Sum).Sum
         $meta.spool_directory = Test-Path "$run/Clippy/spool"
         $meta.mp4_bytes = @(Get-ChildItem "$run/clips" -Filter '*.mp4' | Sort-Object Name | ForEach-Object Length)

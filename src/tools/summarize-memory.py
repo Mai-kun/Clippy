@@ -116,6 +116,7 @@ def exports(case, stages, memory, monitor):
             row[key + "_ms"] = float(group[key]["ms"])
         row["cleanup_ms"] = row["trim_ms"] - row["file_ms"]
         row["gc_delta_ms"] = float(s["pause_ms"]) - float(group["begin"]["pause_ms"])
+        row["cleanup_pause_delta_ms"] = float(s["pause_ms"]) - float(group["file"]["pause_ms"])
         for key in ("ws", "private"):
             row[key + "_max_mib"] = max(int(mark[key]) for mark in group.values()) / MIB
         # A fault sample ending just after trim can include export work. Report
@@ -140,7 +141,7 @@ for path in sorted(root.glob("*/memory.csv")):
     replay = read(directory / "replay.csv")
     monitor = read(directory / "monitor.csv")
     memory = read(path)
-    origin = statistics.median(utc(s) - float(s["elapsed"]) for s in replay)
+    origin = statistics.median(utc(s) - float(s["elapsed"]) for s in memory)
     runs.append(summary(directory.name, replay, memory, monitor, origin, 350))
     end = float(replay[-1]["elapsed"])
     if end > 400:
