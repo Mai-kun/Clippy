@@ -690,6 +690,7 @@ internal sealed partial class ScreenCapture : IDisposable
             if (disposed || framePool is not { } pool)
                 return;
 
+            long fetch = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
             var frame = pool.TryGetNextFrame();
             if (frame is null)
                 return;
@@ -697,6 +698,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // From here on the frame belongs to heldFrame, on every way out of this method. That covers
             // the ones the limiter skips: the last of a burst is what stays on the screen.
             HoldFrame(frame);
+            if (fetch != 0) CaptureTrace.Write(12, fetch, Stopwatch.GetTimestamp(), frame.SystemRelativeTime.Ticks);
             if (ReplayProfile.Enabled) received++;
 
             // An encoder that ended is replaced by CheckCaptureHealth.
@@ -721,7 +723,9 @@ internal sealed partial class ScreenCapture : IDisposable
             }
 
             var currentFrame = ++frameCount;
+            long log = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
             LogFrameTiming();
+            if (log != 0) CaptureTrace.Write(16, log, Stopwatch.GetTimestamp());
 
             if (videoPath is not null)
             {
@@ -732,7 +736,13 @@ internal sealed partial class ScreenCapture : IDisposable
                 // qpcPosition it is that clock in real time (100 ns units), not in counter ticks, so
                 // the stopwatch origin is subtracted once and both tracks share one hardware clock.
                 var captureSeconds = frame.SystemRelativeTime.TotalSeconds - masterZeroSeconds;
-                if (!limiter.Admit(captureSeconds))
+                bool accepted = limiter.Admit(captureSeconds);
+                if (CaptureTrace.Enabled)
+                {
+                    long decision = Stopwatch.GetTimestamp();
+                    CaptureTrace.Write(13, decision, decision, accepted ? 1 : 0);
+                }
+                if (!accepted)
                 {
                     if (ReplayProfile.Enabled) skipped++;
                     return;
@@ -847,7 +857,9 @@ internal sealed partial class ScreenCapture : IDisposable
 
         // The texture is opened here and released immediately after: the encoder reads it where it
         // lives, and heldFrame is what keeps the surface from being recycled.
+        long prepare = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
         using var texture = CaptureInterop.GetTexture(frame.Surface);
+        if (prepare != 0) CaptureTrace.Write(14, prepare, Stopwatch.GetTimestamp());
 
         // The capture and the direct encoder work on the same D3D11 device, so that one takes the texture
         // where it is. ffmpeg takes pixels in system memory.
@@ -947,8 +959,13 @@ internal sealed partial class ScreenCapture : IDisposable
             tray?.SetTip(stopped.IsSet ? "Clippy - closing"
                 : problem is { } reason ? $"Clippy - not recording: {reason}"
                 : "Clippy - recording");
+            long sample = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
             if (ReplayProfile.Enabled) SampleReplay();
-            if (CaptureTrace.Enabled) CaptureTrace.Drain();
+            if (sample != 0)
+            {
+                CaptureTrace.Write(17, sample, Stopwatch.GetTimestamp());
+                CaptureTrace.Drain();
+            }
             Volatile.Write(ref healthCheckRunning, 0);
         }
     }
@@ -1129,6 +1146,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     private void RestartVideoPipeline(int newWidth, int newHeight)
     {
+        long start = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
         if (videoPath is not null && videoRing is { } ring)
         {
             // Its last pictures go into the ring, and must not end up behind those of the new one.
@@ -1153,6 +1171,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         videoWidth = newWidth;
         videoHeight = newHeight;
+        if (start != 0) CaptureTrace.Write(19, start, Stopwatch.GetTimestamp());
     }
 
     /// <summary>

@@ -183,6 +183,7 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
     /// <param name="captureSeconds">When the picture was on the screen; its place in the history.</param>
     public void PushTexture(ID3D11Texture2D texture, double captureSeconds)
     {
+        long start = CaptureTrace.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         var forceIdr = captureSeconds - lastIdrSeconds >= MaxIdrIntervalSeconds;
 
         int isKey = 0;
@@ -233,6 +234,9 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
         // NVENC hands over whole access units, so there is nothing to wait for. Without the flush the
         // parser holds the last NAL back until the next picture, a full second away on a still screen.
         parser.Flush(captureSeconds, Push);
+        if (start != 0)
+            CaptureTrace.Write(15, start, System.Diagnostics.Stopwatch.GetTimestamp(),
+                GC.GetTotalPauseDuration().Ticks, GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2));
     }
 
     private void Push(ReadOnlySpan<byte> data, bool isIdr, double captureSeconds) =>

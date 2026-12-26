@@ -20,6 +20,7 @@ internal static class ReplayProfile
     internal static void FrameEncoded()
     {
         long now = Stopwatch.GetTimestamp();
+        if (CaptureTrace.Enabled) CaptureTrace.Write(24, now, now);
         lock (Timing.Gaps)
         {
             if (Timing.Last != 0)
@@ -85,12 +86,18 @@ internal sealed partial class ScreenCapture
 
     private void ExportMark(string stage, double seconds)
     {
+        long start = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
         if (stage == "begin")
             exportStart = Stopwatch.GetTimestamp();
         var elapsed = Stopwatch.GetElapsedTime(exportStart).TotalMilliseconds;
         using var process = Process.GetCurrentProcess();
         Console.WriteLine(FormattableString.Invariant(
             $"[export] {DateTime.UtcNow:O},{seconds},{stage},{elapsed:F3},{process.WorkingSet64},{process.PrivateMemorySize64},{process.PeakWorkingSet64},{GC.GetTotalAllocatedBytes()},{GC.GetTotalMemory(false)},{GC.GetTotalPauseDuration().TotalMilliseconds:F3}"));
+        if (start != 0)
+            CaptureTrace.Write(18, start, Stopwatch.GetTimestamp(), stage switch
+            {
+                "begin" => 0, "snapshot" => 1, "mux" => 2, "file" => 3, "trim" => 4, _ => -1
+            }, (long)seconds);
     }
 }
 #endif
