@@ -26,7 +26,7 @@ internal static class ClipBuilder
         // Hybrid owns separate rings and must never wait for the spool while holding a ring lock.
         if (videoSpool is null && audioSpool is null)
         {
-            lock (video.Gate)
+            using (new RingBuffer.SnapshotGate(video))
                 return Snapshot();
         }
         return Snapshot();

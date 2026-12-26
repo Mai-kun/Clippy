@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Clippy;
 
 /// <summary>
@@ -128,6 +130,33 @@ internal sealed class RingBuffer
 
     internal object Gate => gate;
 
+    // Trace identifies the shared Only RAM gate as 0 and the independent Hybrid
+    // gates as 1 (video) and 2 (audio). Record only the outer snapshot acquisition.
+    private int GateId => budget is not null ? 0 : isVideo ? 1 : 2;
+
+    internal readonly ref struct SnapshotGate
+    {
+        private readonly RingBuffer ring;
+        private readonly long requested, acquired;
+
+        internal SnapshotGate(RingBuffer ring)
+        {
+            this.ring = ring;
+            bool trace = CaptureTrace.Enabled && !Monitor.IsEntered(ring.gate);
+            requested = trace ? Stopwatch.GetTimestamp() : 0;
+            Monitor.Enter(ring.gate);
+            acquired = trace ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        public void Dispose()
+        {
+            long released = acquired != 0 ? Stopwatch.GetTimestamp() : 0;
+            Monitor.Exit(ring.gate);
+            if (acquired != 0)
+                CaptureTrace.Write(10, requested, released, acquired, ring.GateId);
+        }
+    }
+
     internal long RetainedBytes
     {
         get { lock (gate) return retainedBytes; }
@@ -181,8 +210,12 @@ internal sealed class RingBuffer
         }
 
         Action? warning;
+        bool trace = CaptureTrace.Enabled;
+        long requested = trace ? Stopwatch.GetTimestamp() : 0;
+        long acquired, released;
         lock (gate)
         {
+            acquired = trace ? Stopwatch.GetTimestamp() : 0;
             packets.Add(new StoredPacket(rented, length, captureClockSeconds, isKeyframe));
             retainedBytes += rented.LongLength;
             if (ReplayProfile.Enabled)
@@ -195,7 +228,10 @@ internal sealed class RingBuffer
                 TrimLocked();
             }
             warning = budget?.Enforce();
+            released = trace ? Stopwatch.GetTimestamp() : 0;
         }
+        if (trace)
+            CaptureTrace.Write(isVideo ? 8 : 9, requested, released, acquired, GateId);
         warning?.Invoke();
     }
 
@@ -285,7 +321,7 @@ internal sealed class RingBuffer
     /// </summary>
     internal List<StoredPacket> SliceFromKeyframe(double from, double to, bool allowShorter)
     {
-        lock (gate)
+        using (new SnapshotGate(this))
         {
             var end = EndIndex(to);
             var first = end;
@@ -311,12 +347,15 @@ internal sealed class RingBuffer
 
     private List<StoredPacket> CopyRange(int first, int end)
     {
+        long start = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
         var result = new List<StoredPacket>(end - first);
         for (var i = first; i < end; i++)
         {
             var src = packets[i];
             result.Add(new StoredPacket(src.Span.ToArray(), src.Length, src.CaptureClockSeconds, src.IsKeyframe));
         }
+        if (start != 0)
+            CaptureTrace.Write(11, start, Stopwatch.GetTimestamp(), result.Count, isVideo ? 1 : 2);
         return result;
     }
 

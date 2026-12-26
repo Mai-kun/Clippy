@@ -296,7 +296,7 @@ internal sealed class DiskSpooler : IDisposable
 
         List<StoredPacket> head;
         long through;
-        lock (ring.Gate)
+        using (new RingBuffer.SnapshotGate(ring))
         {
             head = ring.Slice(from, to);
             if (spool.lastEvicted < from)
