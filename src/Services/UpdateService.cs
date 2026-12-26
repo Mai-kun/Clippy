@@ -259,15 +259,18 @@ internal static class UpdateService
 
     /// <summary>
     /// The one line of the release notes the completed card shows: the first change GitHub lists under
-    /// "What's Changed", or the first line of text when there is no such list. The release workflow puts
-    /// the same installation instructions above that list every time, and they say nothing about what is
-    /// new. Markdown, the author and the link are stripped.
+    /// "What's Changed", or the first line of text when there is no such list, because no pull request was
+    /// merged. The release workflow puts the same "Installation Options" into every release, and they say
+    /// nothing about what is new. Markdown, the author and the link are stripped.
     /// </summary>
     internal static string ExtractChangeSummary(string body)
     {
         var lines = body.Split('\n').Select(line => line.Trim()).ToArray();
-        var changes = Array.FindIndex(lines, line => line.StartsWith('#') && line.Contains("What's Changed"));
-        foreach (var raw in lines.Skip(changes + 1))
+        int Heading(string text) => Array.FindIndex(lines, line => line.StartsWith('#') && line.Contains(text));
+        var notes = Heading("What's Changed") is >= 0 and var changes ? lines.Skip(changes + 1)
+            : Heading("Installation Options") is >= 0 and var installation ? lines.Take(installation)
+            : lines;
+        foreach (var raw in notes)
         {
             if (raw.StartsWith('#') || raw.StartsWith('!') || raw.StartsWith('<') || raw.StartsWith("**Full Changelog"))
                 continue;

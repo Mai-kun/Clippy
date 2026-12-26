@@ -216,19 +216,27 @@ internal static class NotificationCardSelfTest
 
     private static void UpdateSummary()
     {
-        const string generated = """
+        const string installation = """
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with shortcuts.
 
+            Hotkeys: **F8** — 30 seconds, **F9** — 3 minutes.
+
+
+            """;
+        const string link = "**Full Changelog**: https://github.com/Mai-kun/Clippy/compare/v1.8.0...v1.8.1";
+        const string generated = installation + """
             ## What's Changed
             * fix(nvenc): clips of 1 GB instead of 20 MB by @somebody in https://github.com/Mai-kun/Clippy/pull/4
 
-            **Full Changelog**: https://github.com/Mai-kun/Clippy/compare/v1.8.0...v1.8.1
-            """;
+
+            """ + link;
         Expect(UpdateService.ExtractChangeSummary(generated), "Clips of 1 GB instead of 20 MB", "generated notes");
         Expect(UpdateService.ExtractChangeSummary(generated.ReplaceLineEndings("\r\n")), "Clips of 1 GB instead of 20 MB", "notes with CRLF");
         Expect(UpdateService.ExtractChangeSummary("# 1.8.0\n\nUnified cards: the same on Windows and Linux.\n"),
             "Unified cards: the same on Windows and Linux.", "notes written by hand");
+        Expect(UpdateService.ExtractChangeSummary(installation + link), "", "a release without a pull request");
+        Expect(UpdateService.ExtractChangeSummary("Smaller clips.\n\n" + installation + link), "Smaller clips.", "notes above the installation options");
         Expect(UpdateService.ExtractChangeSummary("## What's Changed\n\n**Full Changelog**: https://x"), "", "notes without a change");
     }
 
