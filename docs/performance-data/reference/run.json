@@ -1,0 +1,18 @@
+{
+  "start_utc": "2026-12-26T15:14:53.6364475Z",
+  "mode": "reference",
+  "seconds": 155,
+  "codec": "hevc",
+  "audio": true,
+  "exports": false,
+  "interval_ms": 1000,
+  "gpu": true,
+  "existing_pids": [
+    13580
+  ],
+  "target_pid": 13580,
+  "end_utc": "2026-12-26T15:17:37.2609508Z",
+  "remaining_pids": [
+    13580
+  ]
+}

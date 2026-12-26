@@ -1,0 +1,99 @@
+{
+  "base": "9bdcde5019f31f40d27ae7157a5e79f1474a9125",
+  "windows": {
+    "rid": "win-x64",
+    "native_bridge_build_exit": 0,
+    "native_aot_publish_exit": 0,
+    "warning": "IL2104 SharpGen.Runtime",
+    "tests": [
+      {
+        "opt": "--test-parsers",
+        "exit": 0,
+        "skip": []
+      },
+      {
+        "opt": "--test-ring",
+        "exit": 0,
+        "skip": []
+      },
+      {
+        "opt": "--test-mp4",
+        "exit": 0,
+        "skip": [
+          "[SKIP] ffprobe not found in PATH or app directory; skipping deep PTS verification",
+          "[SKIP] mp4: PTS match the capture clock",
+          "[SKIP] mp4: mutation check (halved timestamps must fail)",
+          "[SKIP] mp4: both tracks survive in one file",
+          "[SKIP] mp4: audio PTS match the capture clock",
+          "[SKIP] mp4: audio mutation check (halved timestamps must fail)",
+          "[SKIP] mp4: ffprobe reads the HEVC track back as hevc",
+          "[SKIP] mp4: ffprobe sees AAC-LC and the real keyframes"
+        ]
+      },
+      {
+        "opt": "--test-audio-timeline",
+        "exit": 0,
+        "skip": []
+      },
+      {
+        "opt": "--test-card",
+        "exit": 0,
+        "skip": []
+      },
+      {
+        "opt": "--test-config",
+        "exit": 0,
+        "skip": []
+      },
+      {
+        "opt": "--test-windows",
+        "exit": 0,
+        "skip": []
+      },
+      {
+        "opt": "--test-nvenc-native",
+        "exit": 0,
+        "skip": []
+      },
+      {
+        "opt": "--smoke",
+        "exit": 0,
+        "skip": []
+      }
+    ],
+    "exe_sha256": "E75073A7FCF0D2C51C9DFD226B6E28D7C7F52F2285B7CCFE6055EC66C02EA40F",
+    "bridge_sha256": "4C6A5DB29426F2B53CCBE6D13738E42C9A56C8A203D04F67A96B4EFA301E129B"
+  },
+  "linux": {
+    "rid": "linux-x64",
+    "environment": "WSL Ubuntu 24.04, .NET SDK 10.0.405, Xvfb",
+    "native_aot_publish_exit": 0,
+    "pipewire_capture": false,
+    "bridge_build": false,
+    "output": [
+      "Clippy: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=340d35b76ed20e8b694b0a3e7386025b0a5b03b1, for GNU/Linux 3.2.0, stripped",
+      "ab2530bf12df96e80a29f5616c9fd298e658c820547c82796d8cc075c7cce389  Clippy",
+      "ffprobe version 6.1.1-3ubuntu5 Copyright (c) 2007-2023 the FFmpeg developers",
+      "parsers 0",
+      "PARSER SELFTEST: OK",
+      "ring 0",
+      "RING SELFTEST: OK",
+      "mp4 0",
+      "audio-timeline 0",
+      "AUDIO TIMELINE SELFTEST: OK",
+      "card 0",
+      "CARD SELFTEST: OK",
+      "config 0",
+      "CONFIG SELFTEST: OK",
+      "linux 0",
+      "LINUX SELFTEST: OK",
+      "overlay-lifecycle 0",
+      "OVERLAY LIFECYCLE: OK (all hidden)"
+    ]
+  },
+  "config_after": "6742A8D97D6E1B0807FDCA5E2E992BBDA6F9136D595CADB74237DDE0DB3A0FCC",
+  "installed_pids_after": [
+    13580
+  ],
+  "checked_utc": "2026-12-26T16:53:42.5538313Z"
+}

@@ -1,0 +1,36 @@
+{
+  "start_utc": "2026-12-26T15:24:25.6190118Z",
+  "mode": "hybrid",
+  "seconds": 390,
+  "codec": "hevc",
+  "audio": true,
+  "microphone": false,
+  "exports": true,
+  "interval_ms": 1000,
+  "gpu": true,
+  "existing_pids": [
+    13580
+  ],
+  "target_pid": 19544,
+  "binary_sha256": "E75073A7FCF0D2C51C9DFD226B6E28D7C7F52F2285B7CCFE6055EC66C02EA40F",
+  "bridge_sha256": "4C6A5DB29426F2B53CCBE6D13738E42C9A56C8A203D04F67A96B4EFA301E129B",
+  "video": [
+    "Encoding 1920x1080 into the ring."
+  ],
+  "mic_failures": 0,
+  "mic_opened": false,
+  "encode_failures": 0,
+  "mft": true,
+  "stdout_bytes": 96802,
+  "stderr_bytes": 547,
+  "log_bytes": 866.0,
+  "spool_directory": true,
+  "mp4_bytes": [
+    7199741,
+    44397818
+  ],
+  "end_utc": "2026-12-26T15:30:57.5528571Z",
+  "remaining_pids": [
+    13580
+  ]
+}

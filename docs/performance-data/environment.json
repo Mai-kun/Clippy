@@ -1,0 +1,21 @@
+{
+  "utc": "2026-12-26T15:14:27.7306045Z",
+  "version": "v1.12.0",
+  "base": "9bdcde5019f31f40d27ae7157a5e79f1474a9125",
+  "os": "Microsoft Windows 11 Pro",
+  "build": "10.0.26300",
+  "cpu": "AMD Ryzen 5 2600 Six-Core Processor            ",
+  "cores": 6,
+  "logical": 12,
+  "ram_kib": 16699656,
+  "gpu": "NVIDIA GeForce GTX 1660 SUPER",
+  "width": 1920,
+  "height": 1080,
+  "hz": 144,
+  "nvidia": "NVIDIA GeForce GTX 1660 SUPER, 610.88, 6144 MiB",
+  "installed_pid": 13580,
+  "installed_sha": "FECD80A698EFAB2CBB56F483C900A3235B6336486E0EE95F098EB88F0076E410",
+  "config_before": "6742A8D97D6E1B0807FDCA5E2E992BBDA6F9136D595CADB74237DDE0DB3A0FCC",
+  "power_plan": "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)",
+  "ps": "7.7.1"
+}

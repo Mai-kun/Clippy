@@ -1,0 +1,10 @@
+*
+!.gitignore
+!*/
+!/*.csv
+!/verification.json
+!/environment.json
+!*/nvenc.csv
+!*/export.csv
+!*/run.json
+!*/end-va.csv
