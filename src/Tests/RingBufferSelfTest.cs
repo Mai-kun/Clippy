@@ -24,6 +24,7 @@ internal static class RingBufferSelfTest
         failures += Check("buffer: padding past Length never leaks", PaddingDoesNotLeak);
         failures += Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
         failures += Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
+        failures += Check("replay: repeated snapshots survive capture resets in both modes", ReplaySnapshotsAcrossResets);
         failures += Check("replay: one memory budget, VBR spikes and oversized packets", ReplayBudget);
         failures += Check("replay: concurrent capture cannot overwrite snapshots", ReplayConcurrency);
         failures += Check("spool: cleanup keeps clips and unrelated files", SpoolCleanup);
@@ -120,6 +121,63 @@ internal static class RingBufferSelfTest
         recording.Video.Push([1], 0, true);
         recording.Video.Push([2], 610, true);
         return recording.Video.Count == 2 ? null : "fixed duration recording was trimmed early";
+    }
+
+    private static string? ReplaySnapshotsAcrossResets()
+    {
+        foreach (var mode in new[] { "ram_only", "hybrid" })
+        {
+            var dir = TestSpoolDirectory();
+            try
+            {
+                var config = new ClippyConfig { BufferStorageMode = mode };
+                var (video, audio, vs, ads) = RingBuffer.CreateReplay(config, null, 32, directory: dir);
+                using var videoSpool = vs;
+                using var audioSpool = ads;
+                for (var start = 0; start < 800; start += 200)
+                {
+                    for (var i = 0; i < 200; i++)
+                    {
+                        video.Push([(byte)i], start + i, i % 2 == 0);
+                        audio.Push([(byte)(255 - i)], start + i, true);
+                    }
+
+                    // The last picture is between keyframes. Both tracks must include the extra second.
+                    var end = start + 199;
+                    var shortClip = ClipBuilder.SliceReplay(video, audio, vs, ads, end - 30, end);
+                    var longClip = ClipBuilder.SliceReplay(video, audio, vs, ads, end - 180, end);
+                    video.Clear();
+                    audio.Clear();
+                    vs?.Reset(end);
+                    ads?.Reset(end);
+                    if (video.RetainedBytes + audio.RetainedBytes != 0 ||
+                        DiskSpooler.SliceHybrid(video, vs, start, end).Count != 0 ||
+                        DiskSpooler.SliceHybrid(audio, ads, start, end).Count != 0)
+                        return $"{mode} retained old history after reset at {end}";
+
+                    // Exercise reuse of returned buffers while the previous exports still own their copies.
+                    video.Push([255], end + 0.5, true);
+                    audio.Push([255], end + 0.5, true);
+                    foreach (var (clip, first) in new[] { (shortClip, 168), (longClip, 18) })
+                    {
+                        if (clip.Video.Count != 200 - first || clip.Audio.Count != clip.Video.Count || !clip.Video[0].IsKeyframe)
+                            return $"{mode} incomplete snapshot from {start + first}";
+                        for (var i = first; i < 200; i++)
+                        {
+                            var v = clip.Video[i - first];
+                            var a = clip.Audio[i - first];
+                            if (v.CaptureClockSeconds != start + i || a.CaptureClockSeconds != start + i ||
+                                v.Span[0] != i || a.Span[0] != 255 - i)
+                                return $"{mode} snapshot changed at {start + i}";
+                        }
+                    }
+                    video.Clear();
+                    audio.Clear();
+                }
+            }
+            finally { TryDelete(dir); }
+        }
+        return null;
     }
 
     private static string? ReplayBudget()
