@@ -38,8 +38,11 @@ try {
     if ($pattern.ExitCode) { throw "Pattern failed. Check $log" }
     Move-Item -LiteralPath $log -Destination "$dir/source.csv"
     Get-FileHash -LiteralPath $start.FileName | ForEach-Object Hash | Set-Content "$dir/source.sha256"
+} catch {
+    # Stop only this test pattern when the recorder failed to start.
+    if (!$pattern.HasExited) { [void]$pattern.CloseMainWindow() }
+    throw
 } finally {
-    # The source has a fixed lifetime. Never kill a process by name.
     $pattern.WaitForExit()
     $pattern.Dispose()
 }
