@@ -1,0 +1,69 @@
+{
+  "base": "9bdcde5",
+  "candidate": "d3206ae",
+  "windows_native_aot": 0,
+  "linux_native_aot": 0,
+  "exe_sha256": "DD6D8F811417604E6243A7B1BADB591CF79F1278B861CD4D9A7E5B6F6C236553",
+  "windows": {
+    "ring": {
+      "exit": 0,
+      "ok_lines": 27,
+      "skipped": 0
+    },
+    "parsers": {
+      "exit": 0,
+      "ok_lines": 12,
+      "skipped": 0
+    },
+    "mp4": {
+      "exit": 0,
+      "ok_lines": 21,
+      "skipped": 8
+    },
+    "audio-timeline": {
+      "exit": 0,
+      "ok_lines": 3,
+      "skipped": 0
+    },
+    "card": {
+      "exit": 0,
+      "ok_lines": 13,
+      "skipped": 0
+    },
+    "config": {
+      "exit": 0,
+      "ok_lines": 29,
+      "skipped": 0
+    },
+    "windows": {
+      "exit": 0,
+      "ok_lines": 6,
+      "skipped": 0
+    },
+    "nvenc-native": {
+      "exit": 0,
+      "ok_lines": 3,
+      "skipped": 0
+    },
+    "smoke": {
+      "exit": 0,
+      "ok_lines": 61,
+      "skipped": 0
+    }
+  },
+  "linux_tests_exit_0": [
+    "ring",
+    "parsers",
+    "mp4",
+    "audio-timeline",
+    "card",
+    "config",
+    "linux",
+    "overlay-lifecycle"
+  ],
+  "linux_pipewire": false,
+  "ffmpeg": "6.1.1",
+  "mp4_verified": 36,
+  "installed_pid": 13580,
+  "config_after": "6742A8D97D6E1B0807FDCA5E2E992BBDA6F9136D595CADB74237DDE0DB3A0FCC"
+}
