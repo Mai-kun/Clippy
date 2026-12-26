@@ -79,7 +79,7 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 | Parameter | Default | Description |
 |---|---|---|
 | `OutputFolder` | `clips` | Folder for saved clips |
-| `LogsFolder` | `logs` | Folder for debug logs. At startup only the 10 newest session logs are kept; no other file in the folder is touched |
+| `LogsFolder` | `logs` | Folder for the logs of ffmpeg. At startup only the 10 newest session logs are kept; no other file in the folder is touched. Clippy's own logs are always in `logs` next to the program |
 | `ShortClipSeconds` | `30` | Short clip length (F8) |
 | `LongClipSeconds` | `180` | Long clip length (F9) |
 | `ShortClipHotkey` | `F8` | Short clip hotkey (`F1`–`F24`, `NumPad0`–`NumPad9`) |
@@ -164,7 +164,7 @@ Right-click the tray icon next to the clock for the menu. On Windows a double-cl
 | **Audio Device** | which system output to capture: Default (System) or any active device — for multi-device setups where the default is not what you hear |
 | **Microphone** | Linux only: **Record Microphone** mixes it into the clip, and the rows below choose which one |
 | **Start with System** | Linux only: start Clippy when you log in |
-| **Open Logs Folder** | open the folder with debug logs |
+| **Open Logs Folder** | open the `logs` folder next to the program |
 | **Check for Updates** | check GitHub for a new version and install it. Once one is known, the row reads **Update to v1.10.0** |
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
@@ -202,6 +202,7 @@ Day to day you just click the shortcut. For automation and diagnostics:
 | `--smoke` | checks devices, tray, config, updates and sound one by one, without recording (Windows) |
 | `--test-parsers`, `--test-ring`, `--test-mp4`, `--test-audio-timeline`, `--test-card`, `--test-config` | built-in self-tests for containers, the buffer, audio time stamps, the notification card, and settings with the tray menu, quota, logs and updates |
 | `--test-linux` | built-in self-test of the Linux recorder: what it does after a failure (Linux) |
+| `--test-windows` | the part of `--smoke` that needs no device: the way of the sound from a device to the clip, updates and exit (Windows) |
 | `--test-nvenc-native` | 30-frame hardware test through direct NVENC in VRAM (Windows) |
 
 ---

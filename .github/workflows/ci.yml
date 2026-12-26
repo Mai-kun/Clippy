@@ -45,7 +45,7 @@ jobs:
           if (-not (Test-Path "$bin/clippy_nvenc.dll")) { throw 'clippy_nvenc.dll is not in the build output' }
           Copy-Item src/Tests/mp4-selftest-* $bin
           # Without the pipe PowerShell does not wait for a windowed program and sees no exit code.
-          foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--test-config') {
+          foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--test-config', '--test-windows') {
             & "$bin/Clippy.exe" $t | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "$t failed with exit $LASTEXITCODE" }
             "ok  $t"

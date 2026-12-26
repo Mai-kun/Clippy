@@ -167,10 +167,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         {
             Console.WriteLine($"Recording: could not create the clips folder {outputDirectory} ({ex.Message}).");
         }
-        var logsFolder = config.LogsFolder;
-        logsDirectory = System.IO.Path.IsPathRooted(logsFolder)
-            ? logsFolder
-            : Path.Combine(AppContext.BaseDirectory, logsFolder);
+        logsDirectory = LogPaths.ResolveDirectory(config);
     }
 
     public int Run()
@@ -254,9 +251,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // --export-at exports while the recording is still running, same as on Windows.
             if (options.ExportAt is { } at)
             {
-                midExportTimer = new Timer(_ => HandleTrigger((options.ExportDuration ?? 10) <= config.ShortClipSeconds
-                        ? LinuxHotkeyService.Trigger.Short
-                        : LinuxHotkeyService.Trigger.Long),
+                midExportTimer = new Timer(_ => RunExport(options.ExportDuration ?? 10),
                     null, TimeSpan.FromSeconds(at), Timeout.InfiniteTimeSpan);
             }
 
@@ -819,6 +814,11 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         clip.Writer.BuildToFile(path);
         Console.WriteLine($"Export: wrote {path} ({clip.Writer.SampleCount} samples)");
 
+        // Read before the collection below: a clip that is still used after it stays in memory whole.
+        var clipSeconds = clip.Seconds;
+        // A quiet desktop is recorded as silence, so a clip without a single frame means a dead capture.
+        var soundIsDown = options.WithAudio && clip.Writer.AudioSampleRate == 0;
+
         // The heap keeps a whole clip's worth of buffers until the next collection otherwise; the
         // Windows path pays the same once-per-export pause, and malloc_trim is glibc's half of the
         // working-set trim EmptyWorkingSet does there.
@@ -833,7 +833,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
             // The card says what the player actually wants to know -- length and disk cost -- through
             // the shared pipeline: the same words and the same card as on Windows.
-            NotificationCenter.ClipSaved(clip.Seconds, FileMegabytes(path));
+            NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path), soundIsDown);
 
             // After the file exists, not before: a quota check that ran first could delete the clip
             // this export is about to write.
@@ -891,8 +891,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     ClippyConfig LinuxTrayIcon.IHost.Config => config;
 
     string LinuxTrayIcon.IHost.ClipsFolder => outputDirectory;
-
-    string LinuxTrayIcon.IHost.LogsFolder => logsDirectory;
 
     string LinuxTrayIcon.IHost.ConfigPath => ClippyConfig.Path;
 

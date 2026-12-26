@@ -44,7 +44,8 @@ its output nor its exit code. On Linux run `./Clippy --test-ring` and so on; `--
 
 - `--smoke` checks the parts one by one: graphics and audio devices, tray menu, config file, updates,
   clip names, storage limit, sound. It does **not** record. After a change in capture, encoding or
-  export, also save a clip and play it.
+  export, also save a clip and play it. `--test-windows` is the part of it that needs no device and is
+  not in one of the other flags.
 - `--test-mp4` shells out to `ffprobe` and skips its deepest checks without it, so make sure
   `ffmpeg`/`ffprobe` are on your `PATH`. The recording it reads is not published: to run it from
   `publish/`, copy `src/Tests/mp4-selftest-*` there first.

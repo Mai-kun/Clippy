@@ -353,14 +353,13 @@ internal static class TraySelfTest
 
 #if LINUX
     /// <summary>A recorder that only remembers what the menu asked of it.</summary>
-    private sealed class Host(ClippyConfig config, string folder) : LinuxTrayIcon.IHost
+    internal sealed class Host(ClippyConfig config, string folder) : LinuxTrayIcon.IHost
     {
         public readonly List<string> Asked = [];
         public (string Name, string Description)[] Sinks = [("sink.a", "Speakers"), ("sink.b", "Headset")];
 
         public ClippyConfig Config => config;
         public string ClipsFolder => Path.Combine(folder, "clips");
-        public string LogsFolder => Path.Combine(folder, "logs");
         public string ConfigPath => Path.Combine(folder, "config.json");
         public readonly BlockingCollection<double> Saved = [];
         public string SaveClip(bool shortClip) { Saved.Add(shortClip ? config.ShortClipSeconds : config.LongClipSeconds); return ""; }

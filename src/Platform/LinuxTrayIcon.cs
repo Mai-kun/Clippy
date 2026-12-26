@@ -21,7 +21,6 @@ internal sealed class LinuxTrayIcon : IDisposable
     {
         ClippyConfig Config { get; }
         string ClipsFolder { get; }
-        string LogsFolder { get; }
         string ConfigPath { get; }
         /// <summary>Saves a clip on the caller's thread; returns the path or an empty string.</summary>
         string SaveClip(bool shortClip);
@@ -275,10 +274,10 @@ internal sealed class LinuxTrayIcon : IDisposable
         {
             body.ReadString();
             var property = body.ReadString();
-            // A property read returns a VARIANT; every SNI property is rebuilt on demand.
+            // Every property is rebuilt on demand. The reply is this one variant: a second one around it
+            // is read as a value of the wrong type.
             return WriteBody(w =>
             {
-                w.Signature("v");
                 switch (property)
                 {
                     case "Id": w.Variant("s", x => x.String("Clippy")); break;
@@ -334,7 +333,6 @@ internal sealed class LinuxTrayIcon : IDisposable
             var property = body.ReadString();
             return WriteBody(w =>
             {
-                w.Signature("v");
                 if (property == "Version")
                     w.Variant("u", x => x.UInt32(3));
                 else
@@ -856,7 +854,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 OpenFolder(host.ClipsFolder);
                 break;
             case IdOpenLogs:
-                OpenFolder(host.LogsFolder);
+                OpenFolder(LogPaths.LogsDirectory);
                 break;
             case IdOpenLastClip:
                 OpenLastClip();

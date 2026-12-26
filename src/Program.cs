@@ -97,6 +97,16 @@ if (args.Contains("--test-linux"))
 #endif
 }
 
+if (args.Contains("--test-windows"))
+{
+#if WINDOWS
+    return Clippy.SmokeTest.RunWithoutDevices();
+#else
+    Console.WriteLine("Windows-only test.");
+    return 0;
+#endif
+}
+
 if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
     return PrintUsage();
 
@@ -118,10 +128,11 @@ var handoff = args.Contains("--updated", StringComparer.OrdinalIgnoreCase)
 if (!LinuxSingleInstance.TryAcquireWithTimeout(handoff ? TimeSpan.FromSeconds(5) : TimeSpan.Zero))
 {
     Console.WriteLine("Clippy is already running");
-    // The shared pipeline routes it (a toast here -- the second process has no overlay of its
-    // own); ForceVisual so a Sound Only user still learns why nothing started.
-    NotificationCenter.SetPresenter(new LinuxNotificationPresenter(ClippyConfig.Load));
+    using var alreadyRunning = new LinuxNotificationPresenter(ClippyConfig.Load);
+    NotificationCenter.SetPresenter(alreadyRunning);
     NotificationCenter.AlreadyRunning();
+    // The card lives on a thread of this process, so leaving at once would take it off the screen.
+    Thread.Sleep(3500);
     NotificationCenter.SetPresenter(null);
     return 0;
 }
@@ -311,8 +322,8 @@ if (args.FirstOrDefault() == "--record")
     var videoEncoder = args.FirstOrDefault(a => a.StartsWith("--encoder=", StringComparison.Ordinal))?["--encoder=".Length..]
         ?? config.VideoEncoder;
     var withAudio = args.Any(a => a.Equals("--audio", StringComparison.OrdinalIgnoreCase));
-    // --export-at <seconds> exports while the recording is still running; --export-dur sets its
-    // length in seconds. Phase 6 replaces this timer with a hotkey.
+    // --export-at <seconds> exports while the recording is still running; --export-dur sets the length
+    // of that clip in seconds.
     TimeSpan? exportAt = null;
     if (args.FirstOrDefault(a => a.StartsWith("--export-at=", StringComparison.Ordinal)) is { } atArg
         && double.TryParse(atArg["--export-at=".Length..], CultureInfo.InvariantCulture, out var at) && at > 0)
@@ -409,6 +420,7 @@ static int PrintUsage()
     Console.WriteLine("  --test-card                notification card self-test");
     Console.WriteLine("  --test-config              settings, tray menu, clips quota, logs and updater self-test");
     Console.WriteLine("  --test-linux               what the Linux recorder does after a failure (Linux only)");
+    Console.WriteLine("  --test-windows             the part of --smoke that needs no device: sound, updates, exit (Windows only)");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");

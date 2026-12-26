@@ -122,7 +122,7 @@
     <None Include="ffmpeg.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
           Condition="Exists('ffmpeg.exe')" />
     <None Include="..\config.example.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <!-- Both licences ask to go with every copy. -->
+    <!-- The licences ask to go with every copy. -->
     <None Include="..\LICENSE;..\THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <!-- A real capture, committed deliberately. Mp4WriterSelfTest parses REAL SPS/PPS and compares
          real PTS against ffprobe; invented codec parameters would not exercise the paths that matter.
@@ -167,6 +167,13 @@
     <Copy SourceFiles="$(MSBuildProjectDirectory)\native-linux\target\release\libclippy_linux.so"
           DestinationFolder="$(PublishDir)"
           Condition="Exists('$(MSBuildProjectDirectory)\native-linux\target\release\libclippy_linux.so') AND '$(PublishDir)' != ''" />
+  </Target>
+  <!-- Native AOT links zlib, brotli and other parts of .NET into the program, and they ask for their
+       notices to go with it. The package of the AOT compiler carries them. -->
+  <Target Name="CopyDotNetNotices" AfterTargets="Build;Publish"
+          Condition="'$(PublishAot)' == 'true' AND '$(PublishDir)' != ''">
+    <Copy SourceFiles="@(ResolvedILCompilerPack->'%(PackageDirectory)/THIRD-PARTY-NOTICES.TXT')"
+          DestinationFiles="$(PublishDir)THIRD-PARTY-NOTICES-DOTNET.txt" />
   </Target>
   <!-- Peel-off debug copy from StripSymbols (see the property group above): released, never
        shipped. Deleting it here means every publish lands clean, not only the CI one. -->

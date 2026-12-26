@@ -21,12 +21,14 @@ internal static partial class LinuxSelfTest
         failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
         failures += Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
         failures += Check("portal: the lock screen is recognised", LockScreen);
+        failures += Check("tray: a panel that reads one property at a time gets its value", TrayProperties);
         failures += Check("ipc: clients of this and of an earlier version reach each other's recorder", CommandSocket);
         failures += Check("hotkeys: the portal's shortcuts save clips, and come back with a new portal", PortalKeys);
         failures += Check("hotkeys: SIGUSR1 and SIGUSR2 save a clip on an ordinary thread", SignalsSaveClips);
         failures += Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
         failures += Check("overlay: a card is shown, also after the X server was started again", OverlayCard);
         failures += Check("sound: only the copy of the built-in one is deleted after playing", SoundFiles);
+        failures += Check("video: the encoders on the CPU give a picture back at once", SoftwareEncodersKeepUp);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
@@ -98,6 +100,85 @@ internal static partial class LinuxSelfTest
         {
             Directory.Delete(folder, recursive: true);
         }
+    }
+
+    /// <summary>
+    /// A clip is cut from the pictures that have left the encoder, and a still screen has one picture a
+    /// second: an encoder that keeps ten in hand is ten seconds behind.
+    /// </summary>
+    private static string? SoftwareEncodersKeepUp()
+    {
+        const int width = 640, height = 360, pictures = 30;
+        // Two in the encoder, and the newest one in the parser, which cannot tell yet that it is whole.
+        const int expected = pictures - 3;
+        foreach (var (encoder, hevc) in new[] { ("libx264", false), ("libx265", true) })
+        {
+            Process ffmpeg;
+            try
+            {
+                ffmpeg = Process.Start(new ProcessStartInfo(FfmpegLocator.Executable,
+                [
+                    "-hide_banner", "-loglevel", "error",
+                    "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{width}x{height}", "-framerate", "60", "-i", "pipe:0",
+                    .. FfmpegArguments.Codec(encoder, 6), .. FfmpegArguments.KeyframeEverySecond, "-vf", FfmpegArguments.ToYuv,
+                    "-f", hevc ? "hevc" : "h264", "pipe:1",
+                ])
+                {
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                })!;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine("[SKIP] there is no ffmpeg here");
+                return null;
+            }
+
+            using (ffmpeg)
+            {
+                var errors = ffmpeg.StandardError.ReadToEndAsync();
+                var got = 0;
+                var reader = Task.Run(() =>
+                {
+                    var parser = new AnnexBParser(hevc);
+                    var buffer = new byte[8 * 1024];
+                    while (ffmpeg.StandardOutput.BaseStream.Read(buffer) is > 0 and var read)
+                    {
+                        parser.Append(buffer.AsSpan(0, read), 0, (nal, _, _) =>
+                        {
+                            if (AnnexBParser.IsPicture(nal, hevc))
+                                Interlocked.Increment(ref got);
+                        });
+                    }
+                });
+                try
+                {
+                    var picture = new byte[width * height * 4];
+                    for (var i = 0; i < pictures; i++)
+                    {
+                        Array.Fill(picture, (byte)(i * 8));
+                        ffmpeg.StandardInput.BaseStream.Write(picture);
+                    }
+                    ffmpeg.StandardInput.BaseStream.Flush();
+                }
+                catch (IOException)
+                {
+                    // It has ended, and its own words say more than this exception.
+                }
+                SpinWait.SpinUntil(() => Volatile.Read(ref got) >= expected || ffmpeg.HasExited, 10_000);
+                var ended = ffmpeg.HasExited;
+                ffmpeg.Kill();
+                reader.Wait();
+                if (ended && errors.Result.Contains("Unknown encoder"))
+                    Console.WriteLine($"[SKIP] this ffmpeg has no {encoder}");
+                else if (ended)
+                    return $"{encoder} ended: {errors.Result.Trim()}";
+                else if (got < expected)
+                    return $"{encoder} gave back {got} of {pictures} pictures";
+            }
+        }
+        return null;
     }
 
     /// <summary>
@@ -467,14 +548,18 @@ internal static partial class LinuxSelfTest
         try
         {
             LinuxHotkeyService.SocketPaths = [own, former];
-            var service = new LinuxHotkeyService(trigger => $"OK {trigger}", new ClippyConfig());
+            var clips = 0;
+            var service = new LinuxHotkeyService(trigger => $"OK {trigger} {++clips}", new ClippyConfig());
             service.StartIpc();
             LinuxHotkeyService.SocketPaths = [own, "/nowhere"];
-            if (LinuxHotkeyService.SendCommand("SHORT") != "Short")
+            if (LinuxHotkeyService.SendCommand("SHORT") != "Short 1")
                 return "no answer to a client of this version";
             LinuxHotkeyService.SocketPaths = [former, "/nowhere"];
-            if (LinuxHotkeyService.SendCommand("LONG") != "Long")
+            if (LinuxHotkeyService.SendCommand("LONG") != "Long 2")
                 return "no answer to a client of an earlier version";
+            // The compositor's shortcut and a key seen by Clippy itself can be the same press.
+            if (LinuxHotkeyService.SendCommand("LONG") != "Long 2")
+                return "a command that repeats another one saved a second clip";
             LinuxHotkeyService.SocketPaths = [own, former];
             service.Dispose();
             if (Directory.GetFileSystemEntries(folder, "*.sock", SearchOption.AllDirectories) is [var left, ..])
@@ -634,6 +719,42 @@ internal static partial class LinuxSelfTest
         desktop.SendSignal(sessionPath, "org.freedesktop.portal.Session", "Closed", "a{sv}", w => w.WriteOptionsDict(nothing));
         if (!closed.Wait(5000) || !closed.Result)
             return "the end of the session went unnoticed";
+        return null;
+    }
+
+    private static string? TrayProperties()
+    {
+        using var bus = PrivateBus.Start();
+        if (bus is null)
+            return null;
+
+        const string watcher = "org.kde.StatusNotifierWatcher";
+        using var panel = LinuxDbus.Connect();
+        // The bus numbers its connections, and the icon is the next one.
+        var item = $":1.{int.Parse(panel.Hello().Split('.')[1]) + 1}";
+        using var registered = new ManualResetEventSlim();
+        panel.AddMethodHandler("/StatusNotifierWatcher", watcher, "RegisterStatusNotifierItem", _ => { registered.Set(); return []; });
+        Own(panel, watcher);
+        panel.StartDispatch();
+        using var icon = new LinuxTrayIcon(new TraySelfTest.Host(new ClippyConfig(), bus.Folder));
+        icon.Start();
+        if (!registered.Wait(10_000))
+            return "the icon did not register";
+
+        using var reader = LinuxDbus.Connect();
+        reader.Hello();
+        foreach (var (path, property, type) in new[]
+        {
+            ("/StatusNotifierItem", "Id", "s"), ("/StatusNotifierItem", "Status", "s"), ("/StatusNotifierItem", "IconPixmap", "a(iiay)"),
+            ("/StatusNotifierItem", "Menu", "o"), ("/StatusNotifierItem", "ToolTip", "(sa(iiay)ss)"),
+            ("/MenuBar", "Version", "u"), ("/MenuBar", "Status", "s"),
+        })
+        {
+            var reply = reader.Call(item, path, "org.freedesktop.DBus.Properties", "Get", "ss",
+                w => { w.WriteString("any"); w.WriteString(property); }, 5000);
+            if (new DbusReader(reply.Body).ReadSignature() is var got && got != type)
+                return $"{property} has the type '{got}' instead of '{type}'";
+        }
         return null;
     }
 

@@ -24,7 +24,7 @@ public sealed class ClippyConfig
     /// </summary>
     public string OutputFolder { get; set; } = "clips";
 
-    /// <summary>Where debug artifacts go: ffmpeg logs, crash breadcrumbs.</summary>
+    /// <summary>Where the logs of ffmpeg go. The program's own stay in <see cref="LogPaths.LogsDirectory"/>.</summary>
     public string LogsFolder { get; set; } = "logs";
     public double ShortClipSeconds { get; set; } = 30;
     public double LongClipSeconds { get; set; } = 180;
