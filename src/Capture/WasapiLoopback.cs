@@ -5,24 +5,27 @@ using NAudio.Wave;
 
 namespace Clippy;
 
-/// <summary>The render endpoints Windows reports, behind the interface the supervisor works with.</summary>
-internal sealed class WasapiEndpoints : ILoopbackEndpoints
+/// <summary>
+/// The endpoints Windows reports, behind the interface the supervisor works with: the outputs, which are
+/// recorded by loopback, or the microphones.
+/// </summary>
+internal sealed class WasapiEndpoints(DataFlow flow = DataFlow.Render) : ILoopbackEndpoints
 {
     /// <summary>
-    /// The endpoint behind the user's choice. "default" (or nothing) is the system default render
+    /// The endpoint behind the user's choice. "default" (or nothing) is the system default
     /// endpoint; anything else is matched, case-insensitively, against the ID first (stable across
     /// reboots and Windows language changes) and then the friendly name (what a hand-edited config
     /// may hold). No match falls back to the default with a warning: a stale value in the config
     /// must cost at most one device, not the whole soundtrack.
     /// </summary>
-    public (string Id, bool IsFallback) Resolve(string? target)
+    public (string Id, EndpointMatch Match) Resolve(string? target)
     {
         using var enumerator = new MMDeviceEnumerator();
         var wantsDefault = LoopbackSupervisor.IsDefault(target);
 
         if (!wantsDefault)
         {
-            using var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            using var devices = enumerator.EnumerateAudioEndPoints(flow, DeviceState.Active);
             foreach (var device in devices)
             {
                 using (device)
@@ -30,22 +33,23 @@ internal sealed class WasapiEndpoints : ILoopbackEndpoints
                     if (string.Equals(device.ID, target, StringComparison.OrdinalIgnoreCase)
                         || string.Equals(device.FriendlyName, target, StringComparison.OrdinalIgnoreCase))
                     {
-                        return (device.ID, false);
+                        return (device.ID, EndpointMatch.Chosen);
                     }
                 }
             }
 
             Console.WriteLine(
-                $"[wasapi] audio device '{target}' is not among the active render endpoints; falling back to the system default.");
+                $"[wasapi] audio device '{target}' is not among the active {flow} endpoints; falling back to the system default.");
         }
 
-        using var fallback = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        return (fallback.ID, !wantsDefault);
+        using var fallback = enumerator.GetDefaultAudioEndpoint(flow, Role.Multimedia);
+        return (fallback.ID, wantsDefault ? EndpointMatch.Chosen : EndpointMatch.StandIn);
     }
 
-    public ILoopbackRecorder Open(string deviceId, string reason) => new WasapiLoopback(deviceId, reason);
+    public ILoopbackRecorder Open(string deviceId, string reason) =>
+        flow == DataFlow.Render ? new WasapiLoopback(deviceId, reason) : new WasapiMicrophone(deviceId, reason);
 
-    public IDisposable Watch(Action defaultChanged, Action deviceArrived) => new Watcher(defaultChanged, deviceArrived);
+    public IDisposable Watch(Action defaultChanged, Action deviceArrived) => new Watcher(flow, defaultChanged, deviceArrived);
 
     /// <summary>
     /// IMMNotificationClient through NAudio, whose callback object is source-generated COM and so needs
@@ -56,7 +60,7 @@ internal sealed class WasapiEndpoints : ILoopbackEndpoints
         private readonly MMDeviceEnumerator enumerator = new();
         private readonly MMDeviceNotificationClient client;
 
-        public Watcher(Action defaultChanged, Action deviceArrived)
+        public Watcher(DataFlow flow, Action defaultChanged, Action deviceArrived)
         {
             // No synchronization context: the handlers only leave a request, which is quick enough for the
             // thread Windows calls them on.
@@ -65,7 +69,7 @@ internal sealed class WasapiEndpoints : ILoopbackEndpoints
             // Windows reports the change once per role; Multimedia is the one Resolve asks for.
             client.DefaultDeviceChanged += (_, e) =>
             {
-                if (e.Flow == DataFlow.Render && e.Role == Role.Multimedia)
+                if (e.Flow == flow && e.Role == Role.Multimedia)
                     defaultChanged();
             };
             client.DeviceAdded += (_, _) => deviceArrived();
@@ -271,7 +275,7 @@ internal sealed class WasapiLoopback : ILoopbackRecorder
     /// Loopback endpoints usually report WAVE_FORMAT_EXTENSIBLE with a 32-bit float sub-format, so the
     /// sub-format GUID decides. Fails loudly rather than guessing: a wrong layout silently plays noise.
     /// </summary>
-    private static PcmFormat ToPcmFormat(WaveFormat format)
+    internal static PcmFormat ToPcmFormat(WaveFormat format)
     {
         var isFloat = format switch
         {
@@ -312,5 +316,110 @@ internal sealed class WasapiLoopback : ILoopbackRecorder
             handle.Free();
         }
     }
+}
+
+/// <summary>
+/// A microphone, at the level its own slider in Windows sets. That one is meant to be recorded: it is how
+/// loud the user wants to be.
+/// </summary>
+internal sealed class WasapiMicrophone : ILoopbackRecorder
+{
+    private readonly MMDevice device;
+    private readonly WasapiRecorder recorder;
+
+    public WasapiMicrophone(string deviceId, string reason)
+    {
+        using (var enumerator = new MMDeviceEnumerator())
+            device = enumerator.GetDevice(deviceId);
+
+        try
+        {
+            recorder = new WasapiRecorderBuilder().WithDevice(device).Build();
+        }
+        catch
+        {
+            device.Dispose();
+            throw;
+        }
+
+        try
+        {
+            DeviceId = device.ID;
+            Format = WasapiLoopback.ToPcmFormat(recorder.WaveFormat);
+            AudioFormatConverter.RequireSupported(Format);
+            UpdateService.LogDiagnostic($"Microphone ({reason}): '{device.FriendlyName}' ({DeviceId}), {Format}");
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public string DeviceId { get; } = "";
+
+    public PcmFormat Format { get; }
+
+    public float? ReadGain() => 1f;
+
+    public void Start(LoopbackPacketHandler onPacket, Action<Exception?> onEnded)
+    {
+        recorder.DataAvailable += (buffer, flags, devicePosition, qpcPosition) => onPacket(buffer, qpcPosition);
+        recorder.RecordingStopped += (_, e) => onEnded(e.Exception);
+        recorder.StartRecording();
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            recorder.Dispose();
+        }
+        finally
+        {
+            device.Dispose();
+        }
+    }
+}
+
+/// <summary>
+/// What Windows plays on all devices, without one process and its children. Taken before the volume sliders,
+/// so there is none to undo, and delivered in silence too.
+/// </summary>
+internal sealed class ProcessLoopback : ILoopbackRecorder
+{
+    private readonly WasapiRecorder recorder;
+
+    // Windows stamps these packets with a clock of the stream's own, not with the time the sound left for
+    // the device as loopback of an endpoint does. Measured against that on two sound cards: 8 to 38 ms late.
+    // It is different for every program that plays, shrinks as the card's clock falls behind, and grows again
+    // by one engine period when the queue runs dry. This is about the middle.
+    private const long StampedLate = 20 * 10_000;
+
+    /// <param name="processId">The process to leave out.</param>
+    public ProcessLoopback(uint processId, string deviceId)
+    {
+        DeviceId = deviceId;
+        // There is no device whose format could be asked for; the engine converts to this one.
+        recorder = new WasapiRecorderBuilder()
+            .WithProcessLoopback(processId, ProcessLoopbackMode.ExcludeTargetProcessTree)
+            .WithFormat(WaveFormat.CreateIeeeFloatWaveFormat(Format.SampleRate, Format.Channels))
+            .BuildAsync().GetAwaiter().GetResult();
+    }
+
+    public string DeviceId { get; }
+
+    public PcmFormat Format { get; } = PcmFormat.Float32(48000, 2);
+
+    public float? ReadGain() => 1f;
+
+    public void Start(LoopbackPacketHandler onPacket, Action<Exception?> onEnded)
+    {
+        recorder.DataAvailable += (buffer, flags, devicePosition, qpcPosition) => onPacket(buffer, qpcPosition - StampedLate);
+        recorder.RecordingStopped += (_, e) => onEnded(e.Exception);
+        recorder.StartRecording();
+    }
+
+    public void Dispose() => recorder.Dispose();
 }
 #endif

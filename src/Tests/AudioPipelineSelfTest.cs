@@ -41,6 +41,10 @@ internal static class AudioPipelineSelfTest
         FormatConversion();
         FormatChangeInCapture();
         UnusualDevices();
+        MixesOnTheClock();
+        MixesTwoClocks();
+        MicrophoneInCapture();
+        DiscordIsLeftOut();
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
@@ -283,7 +287,7 @@ internal static class AudioPipelineSelfTest
             Devices = { ["speakers"] = Stereo, ["headset"] = PcmFormat.Float32(44100, 8) },
             MakePacket = format => MemoryMarshal.AsBytes(Enumerable.Repeat(0.9f, format.SampleRate / 100 * format.Channels).ToArray().AsSpan()).ToArray(),
         };
-        var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), "speakers", endpoints, Fast);
+        var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), "speakers", endpoints, new FakeEndpoints(), Fast);
         Require(capture.OutputFormat == Stereo, $"the encoder would be built for {capture.OutputFormat}");
 
         var frames = 0;
@@ -320,7 +324,7 @@ internal static class AudioPipelineSelfTest
         foreach (var device in taken.Concat(converted))
         {
             var endpoints = new FakeEndpoints { Devices = { ["speakers"] = device } };
-            using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, endpoints, Fast);
+            using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, endpoints, new FakeEndpoints(), Fast);
             var expected = taken.Contains(device) ? device : Stereo;
             Require(capture.OutputFormat == expected, $"{device} is recorded as {capture.OutputFormat} instead of {expected}");
 
@@ -351,7 +355,7 @@ internal static class AudioPipelineSelfTest
     {
         var before = PcmFormat.Float32(44100, 2);
         var endpoints = new FakeEndpoints { Devices = { ["speakers"] = PcmFormat.Float32(96000, 8) } };
-        using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, endpoints, Fast, before);
+        using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, endpoints, new FakeEndpoints(), Fast, before);
         Require(capture.OutputFormat == before, $"the second capture delivers {capture.OutputFormat} after {before}");
         long bytes = 0;
         var packets = 0;
@@ -388,6 +392,251 @@ internal static class AudioPipelineSelfTest
         Console.WriteLine("       encoder: a second one goes on where the first ended, in the same format on another device");
     }
 
+    // ---- Microphone and Discord --------------------------------------------------------------------
+
+    /// <summary>A mixer, and everything it handed out on one time axis that starts at 0 s.</summary>
+    private sealed class MixRig
+    {
+        private static readonly long Start = Position(1000);
+        public readonly AudioMixer Mixer;
+        public readonly List<(double Seconds, int Frames)> Pieces = [];
+        public readonly float[] Heard = new float[Rate * 700];
+
+        public MixRig() => Mixer = new AudioMixer(Rate, 1, Start, (samples, position) =>
+        {
+            var at = (int)Math.Round((position - Start) / 1e7 * Rate);
+            Pieces.Add((at / (double)Rate, samples.Length));
+            samples.CopyTo(Heard.AsSpan(at));
+        });
+
+        public void Add(int input, float level, double seconds, int frames = PacketFrames) =>
+            Mixer.Add(input, Enumerable.Repeat(level, frames).ToArray(), Start + Position(seconds));
+
+        public float At(double seconds) => Heard[(int)(seconds * Rate)];
+
+        public double End => Pieces.Count == 0 ? 0 : Pieces[^1].Seconds + (Pieces[^1].Frames / (double)Rate);
+
+        public void RequireInOrder()
+        {
+            foreach (var (piece, next) in Pieces.Zip(Pieces.Skip(1)))
+                Require(next.Seconds >= piece.Seconds + (piece.Frames / (double)Rate) - 1e-9, $"what was mixed for {next.Seconds:F3} s overlaps what came before");
+        }
+    }
+
+    private static void MixesOnTheClock()
+    {
+        var rig = new MixRig();
+        // Both inputs, stamped with some jitter and the microphone 20 ms behind.
+        for (var i = 0; i < 200; i++)
+        {
+            rig.Add(AudioMixer.System, 0.25f, (i * PacketSeconds) + (i % 3 * 0.001));
+            if (i >= 2)
+                rig.Add(AudioMixer.Microphone, 0.5f, ((i - 2) * PacketSeconds) + (i % 2 * 0.002));
+        }
+        Require(rig.Heard.AsSpan(0, (int)(1.9 * Rate)).IndexOfAnyExcept(0.75f) < 0, $"the sum has a hole or a seam");
+        RequireNear(rig.End, 1.98, 0.001, "end of the mix while both inputs run");
+
+        // The system falls silent: the voice goes on, a fixed time behind.
+        for (var i = 198; i < 400; i++)
+            rig.Add(AudioMixer.Microphone, 0.5f, i * PacketSeconds);
+        Require((rig.At(1.99), rig.At(2.5), rig.At(3.7)) == (0.75f, 0.5f, 0.5f), "the voice is wrong once the system is silent");
+        RequireNear(rig.End, 4 - AudioMixer.MaxWaitSeconds, 0.001, "end of the mix with the voice alone");
+
+        // It plays again, and its packets are placed by their time although earlier ones are missing.
+        for (var i = 390; i < 600; i++)
+        {
+            rig.Add(AudioMixer.System, 0.25f, i * PacketSeconds);
+            if (i >= 400)
+                rig.Add(AudioMixer.Microphone, 0.5f, i * PacketSeconds);
+        }
+        Require((rig.At(3.89), rig.At(3.91), rig.At(5.9)) == (0.5f, 0.75f, 0.75f), "the system sound came back at the wrong time");
+
+        // Then nothing at all for five minutes: a pause, not five minutes of zeros.
+        var pieces = rig.Pieces.Count;
+        rig.Add(AudioMixer.Microphone, 0.5f, 300);
+        rig.Add(AudioMixer.System, 0.25f, 300);
+        rig.Mixer.Flush();
+        Require(rig.Pieces.Skip(pieces).Sum(p => p.Frames) <= PacketFrames, "a long pause was filled with silence");
+        Require(rig.At(300.005) == 0.75f, "the sound after a long pause is at the wrong time");
+        rig.RequireInOrder();
+
+        // Sound from before the mixer took over has been recorded already.
+        rig = new MixRig();
+        rig.Add(AudioMixer.Microphone, 0.5f, -0.015);
+        rig.Add(AudioMixer.Microphone, 0.5f, -0.005);
+        rig.Mixer.Flush();
+        Require(rig.Pieces is [{ Seconds: 0, Frames: PacketFrames / 2 }], "sound was recorded a second time when the mixer took over");
+
+        Console.WriteLine("       mixer: both inputs in place through jitter, pauses and a late start");
+    }
+
+    /// <summary>
+    /// Ten minutes with a microphone whose clock is 100 ppm slow. Without a correction it ends 60 ms late,
+    /// or with a hole every few minutes.
+    /// </summary>
+    private static void MixesTwoClocks()
+    {
+        foreach (var ppm in new[] { -100, 100 })
+        {
+            var rig = new MixRig();
+            for (var i = 0; i < 60_000; i++)
+            {
+                rig.Add(AudioMixer.System, 0, i * PacketSeconds);
+                // A step in the middle of every tenth second marks the time in the voice.
+                var seconds = i * PacketSeconds * (1 + (ppm * 1e-6));
+                rig.Add(AudioMixer.Microphone, seconds % 10 < 5 ? 0.25f : 0.5f, seconds);
+            }
+            for (var mark = 5; mark < 595; mark += 10)
+            {
+                var from = (int)((mark - 0.05) * Rate);
+                var at = from + rig.Heard.AsSpan(from, Rate / 10).IndexOfAnyExceptInRange(0.2f, 0.3f);
+                RequireNear(at / (double)Rate, mark, 0.015, $"a mark at {mark} s with a clock {ppm} ppm off");
+            }
+            Require(rig.Heard.AsSpan(0, 590 * Rate).IndexOf(0f) < 0, $"a clock {ppm} ppm off tears holes into the voice");
+            rig.RequireInOrder();
+        }
+        Console.WriteLine("       mixer: a clock 100 ppm off stays in place for ten minutes, without a hole");
+    }
+
+    private static byte[] Level(PcmFormat format, float level) =>
+        MemoryMarshal.AsBytes(Enumerable.Repeat(level, format.SampleRate / 100 * format.Channels).ToArray().AsSpan()).ToArray();
+
+    private static void MicrophoneInCapture()
+    {
+        var outputs = new FakeEndpoints { Devices = { ["speakers"] = Stereo }, Paced = true, MakePacket = f => Level(f, 0.25f) };
+        var microphones = new FakeEndpoints
+        {
+            Devices = { ["speakers"] = PcmFormat.Float32(Rate, 1), ["headset"] = PcmFormat.Float32(16000, 1) },
+            Paced = true,
+            MakePacket = f => Level(f, 0.5f),
+        };
+        using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, outputs, microphones, Fast);
+        var level = 0f;
+        var until = 0L;
+        var overlap = 0L;
+        capture.Sink = (buffer, position) =>
+        {
+            var samples = MemoryMarshal.Cast<byte, float>(buffer);
+            if (samples.IsEmpty)
+                return;
+            // Stamps of the straight path jitter by a little; the timeline of the encoder is made for that.
+            overlap = Math.Max(overlap, until - position);
+            until = position + (samples.Length / 2 * 10_000_000L / Rate);
+            Volatile.Write(ref level, samples[^1]);
+        };
+        void Expect(float wanted, string when) => Require(
+            SpinWait.SpinUntil(() => Math.Abs(Volatile.Read(ref level) - wanted) < 0.01f, 3000), $"the level is {level} instead of {wanted} {when}");
+
+        var config = new ClippyConfig();
+        capture.Start();
+        capture.ApplySettings(config);
+        Expect(0.25f, "without a microphone");
+        Require(microphones.Attempts == 0, "the microphone was opened although it is off");
+
+        for (var i = 0; i < 3; i++)
+        {
+            config.RecordMicrophone = true;
+            capture.ApplySettings(config);
+            Expect(0.75f, "with a microphone");
+            config.RecordMicrophone = false;
+            Within(3000, () => capture.ApplySettings(config), "switching the microphone off");
+            Expect(0.25f, "after the microphone was switched off");
+            Require(microphones.Opened.All(m => m.Disposed), "the microphone is still open after it was switched off");
+        }
+
+        config.RecordMicrophone = true;
+        capture.ApplySettings(config);
+        config.MicrophoneDevice = "headset";
+        capture.ApplySettings(config);
+        Require(SpinWait.SpinUntil(() => microphones.Last.DeviceId == "headset", 3000), "the other microphone was not opened");
+        Expect(0.75f, "with a 16 kHz microphone");
+
+        microphones.Devices.Clear();
+        microphones.Last.Fail(new COMException("gone", unchecked((int)0x88890004)));
+        Expect(0.25f, "after the microphone was unplugged");
+        microphones.Devices["headset"] = PcmFormat.Float32(16000, 1);
+        Expect(0.75f, "after it was plugged in again");
+
+        // Loopback says nothing while nothing plays, and the voice is recorded all the same.
+        outputs.Devices.Clear();
+        outputs.Last.Fail(null);
+        Expect(0.5f, "without system sound");
+
+        Within(3000, capture.Dispose, "stopping the capture");
+        Require(overlap < 200_000, $"the sound handed to the encoder overlaps by {overlap / 10_000.0:F1} ms");
+        Require(microphones.Opened.All(m => m.Disposed), "the microphone outlived the capture");
+        Console.WriteLine("       microphone: switched, changed, unplugged and alone, always at the right level");
+    }
+
+    private static void DiscordIsLeftOut()
+    {
+        DiscordFilter.ProcessEntry[] processes =
+        [
+            new(30, 20, "Discord.exe"), new(20, 7, "Discord.exe"), new(40, 20, "discord.exe"),
+            new(5, 1, "DiscordPTB.exe"), new(3, 1, "DiscordSystemHelper.exe"),
+        ];
+        Require(DiscordFilter.FindRoot(processes) == 20, "the first process of Discord was not found");
+        Require(DiscordFilter.FindRoot(processes[3..]) == 5, "Discord PTB was not found");
+        Require(DiscordFilter.FindRoot(processes[4..]) is null, "a helper was taken for Discord");
+
+        uint? running = null;
+        var opened = new ConcurrentQueue<FakeRecorder>();
+        var fails = false;
+        var log = new ConcurrentQueue<string>();
+        var outputs = new FakeEndpoints { Devices = { ["speakers"] = Stereo, ["headset"] = Stereo } };
+        using var filter = new DiscordFilter(outputs, true, () => running, (process, id) =>
+        {
+            var recorder = new FakeRecorder(id, Stereo) { StartFails = Volatile.Read(ref fails) };
+            opened.Enqueue(recorder);
+            return recorder;
+        }, log.Enqueue, TimeSpan.FromMilliseconds(5));
+        using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), "headset", filter, new FakeEndpoints(), Fast);
+        var config = new ClippyConfig { IgnoreDiscord = true };
+        capture.Start();
+        capture.ApplySettings(config);
+
+        // Whatever is recorded now: the newest stream that has not been released, of either kind.
+        void Expect(string id, string when) => Require(
+            SpinWait.SpinUntil(() => outputs.Opened.Concat(opened).Where(r => !r.Disposed).Select(r => r.DeviceId).ToList() is [var only] && only == id, 3000),
+            $"'{id}' is not what is recorded {when}");
+
+        Expect("headset", "without Discord");
+        running = 20;
+        Expect("everything but process 20", "once Discord runs");
+        running = 90;
+        Expect("everything but process 90", "after Discord was restarted");
+        outputs.DefaultChanged!();
+        Thread.Sleep(150);
+        Expect("everything but process 90", "after the default device changed");
+
+        config.IgnoreDiscord = false;
+        capture.ApplySettings(config);
+        Expect("headset", "after the switch was turned off");
+        config.IgnoreDiscord = true;
+        capture.ApplySettings(config);
+        Expect("everything but process 90", "after it was turned on again");
+        running = null;
+        Expect("headset", "after Discord was closed");
+
+        // A chosen device that is gone must not keep the stream without Discord alive.
+        running = 91;
+        Expect("everything but process 91", "with Discord again");
+        outputs.Devices.TryRemove("headset", out _);
+        config.IgnoreDiscord = false;
+        capture.ApplySettings(config);
+        Expect("speakers", "in place of the missing device");
+
+        // A Windows that refuses: some sound is better than none.
+        Volatile.Write(ref fails, true);
+        config.IgnoreDiscord = true;
+        capture.ApplySettings(config);
+        Require(SpinWait.SpinUntil(() => log.Any(l => l.Contains("does not deliver")), 3000), "a refusal is not logged");
+        Expect("speakers", "when Windows refuses");
+        Within(3000, capture.Dispose, "stopping the capture");
+        Require(opened.All(r => r.Disposed), "a stream without Discord was not released");
+        Console.WriteLine("       discord: left out while it runs, found again after a restart, the device is used otherwise");
+    }
+
     // ---- Device recovery ---------------------------------------------------------------------------
 
     private static readonly LoopbackTimings Fast = new(
@@ -403,6 +652,9 @@ internal static class AudioPipelineSelfTest
     {
         /// <summary>10 ms of silence, unless the test has something to say.</summary>
         public byte[] Packet { get; init; } = new byte[format.SampleRate / 100 * format.BlockAlign];
+
+        /// <summary>A packet every 10 ms like a device, for a test in which time matters.</summary>
+        public bool Paced { get; init; }
 
         private Thread? thread;
         private volatile bool stop;
@@ -422,14 +674,27 @@ internal static class AudioPipelineSelfTest
                 throw new COMException("device in use", unchecked((int)0x8889000A));
             thread = new Thread(() =>
             {
+                var next = System.Diagnostics.Stopwatch.GetTimestamp();
                 while (!stop && !end)
                 {
-                    onPacket(Packet, System.Diagnostics.Stopwatch.GetTimestamp());
-                    Thread.Yield();
+                    if (!Paced)
+                    {
+                        onPacket(Packet, System.Diagnostics.Stopwatch.GetTimestamp());
+                        Thread.Yield();
+                    }
+                    else if (System.Diagnostics.Stopwatch.GetTimestamp() < next)
+                    {
+                        Thread.Sleep(1);
+                    }
+                    else
+                    {
+                        onPacket(Packet, next - (System.Diagnostics.Stopwatch.Frequency / 100));
+                        next += System.Diagnostics.Stopwatch.Frequency / 100;
+                    }
                 }
 
                 // What was already in the device buffer still comes out after a stop.
-                for (var i = 0; stop && i < 20; i++)
+                for (var i = 0; stop && !Paced && i < 20; i++)
                     onPacket(Packet, System.Diagnostics.Stopwatch.GetTimestamp());
                 onEnded(stop ? null : failure);
             }) { IsBackground = true };
@@ -457,18 +722,19 @@ internal static class AudioPipelineSelfTest
         public readonly ConcurrentQueue<FakeRecorder> Opened = new();
         public volatile string Default = "speakers";
         public volatile bool StartFails;
+        public bool Paced;
         public int Attempts;
         public Func<PcmFormat, byte[]> MakePacket = format => new byte[format.SampleRate / 100 * format.BlockAlign];
 
         public FakeRecorder Last => Opened.Last();
 
-        public (string Id, bool IsFallback) Resolve(string? target)
+        public (string Id, EndpointMatch Match) Resolve(string? target)
         {
             Interlocked.Increment(ref Attempts);
             if (target is not null && Devices.ContainsKey(target))
-                return (target, false);
+                return (target, EndpointMatch.Chosen);
             return Devices.ContainsKey(Default)
-                ? (Default, !LoopbackSupervisor.IsDefault(target))
+                ? (Default, LoopbackSupervisor.IsDefault(target) ? EndpointMatch.Chosen : EndpointMatch.StandIn)
                 : throw new COMException("Element not found.", unchecked((int)0x80070490));
         }
 
@@ -485,7 +751,7 @@ internal static class AudioPipelineSelfTest
         public ILoopbackRecorder Open(string deviceId, string reason)
         {
             var format = Devices[deviceId];
-            var recorder = new FakeRecorder(deviceId, format) { StartFails = StartFails, Packet = MakePacket(format) };
+            var recorder = new FakeRecorder(deviceId, format) { StartFails = StartFails, Paced = Paced, Packet = MakePacket(format) };
             Opened.Enqueue(recorder);
             return recorder;
         }

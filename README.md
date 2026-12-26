@@ -94,8 +94,9 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 | `MaxClipsFolderSizeGB` | `0` | Disk quota for clips in GB. `0` = unlimited (10 / 20 / 30 / 50) |
 | `AudioEncoder` | `media_foundation` | Windows only. What encodes the sound: `media_foundation` (Windows' own AAC) / `ffmpeg` |
 | `AudioDevice` | `default` | Which system output to capture: `default` (follows the system) or an exact device name/ID from the tray **Audio Device** menu |
-| `RecordMicrophone` | `false` | Linux only: mix the microphone into the recorded sound |
-| `MicrophoneDevice` | `default` | Linux only: which microphone, `default` or a name from the tray **Microphone** menu |
+| `IgnoreDiscord` | `true` | Windows only: leave Discord out of the recorded sound. While Discord runs, the rest is recorded from all outputs at once and `AudioDevice` has no effect |
+| `RecordMicrophone` | `false` | Mix the microphone into the recorded sound |
+| `MicrophoneDevice` | `default` | Which microphone: `default` (follows the system) or one from the tray **Microphone** menu |
 
 ### Disk-space guard
 
@@ -162,7 +163,8 @@ Right-click the tray icon next to the clock for the menu. On Windows a double-cl
 | **Clips Storage Limit** | disk quota: Unlimited / 10 / 20 / 30 / 50 GB |
 | **Notifications** | how a saved clip is announced: Game Overlay, Windows Toast (**System Notification** on Linux) or Sound Only; **Play Sound** turns the sound on or off |
 | **Audio Device** | which system output to capture: Default (System) or any active device — for multi-device setups where the default is not what you hear |
-| **Microphone** | Linux only: **Record Microphone** mixes it into the clip, and the rows below choose which one |
+| **Microphone** | **Record Microphone** mixes your voice into the clip, and the rows below choose which microphone |
+| **Ignore Discord Sound** | Windows only, on by default: the people you talk to in Discord are not in the clip, and while Discord runs the rest is recorded from all outputs at once. Works for the Discord app, not for Discord in a browser. A game started from inside Discord is left out with it |
 | **Start with System** | Linux only: start Clippy when you log in |
 | **Open Logs Folder** | open the `logs` folder next to the program |
 | **Check for Updates** | check GitHub for a new version and install it. Once one is known, the row reads **Update to v1.10.0** |
@@ -179,7 +181,7 @@ Settings apply on the fly, except that a new bitrate, codec or encoder needs **R
 - **Runtime:** none — the binary is pure Native AOT, no .NET install needed.
 - **GPU:** NVIDIA GeForce (GTX 900+ / GTX 10xx / RTX) for hardware Direct NVENC (0-copy VRAM), with driver **551.76** or newer (Linux: **550.54.14** or newer). On a Windows laptop that has integrated graphics as well, Clippy records on the NVIDIA GPU, which then stays switched on while Clippy runs. On AMD/Intel graphics the CPU encodes (x264, on Linux x265 for HEVC), which needs an external ffmpeg.
 - **Bridge library:** `clippy_nvenc.dll` ships in the release and must sit next to `Clippy.exe`.
-- **Audio:** no microphone needed — recording captures the system output device (exactly what you hear in your headphones or speakers). Studio endpoints (24-bit / 48 kHz PCM) are converted to 16-bit before encoding, so high-end sound cards record with sound instead of silence.
+- **Audio:** no microphone needed (you can add yours in the tray) — recording captures the system output device (what you hear in your headphones or speakers), on Windows without Discord unless you turn **Ignore Discord Sound** off. Studio endpoints (24-bit / 48 kHz PCM) are converted to 16-bit before encoding, so high-end sound cards record with sound instead of silence.
 
 ---
 

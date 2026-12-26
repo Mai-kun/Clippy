@@ -182,17 +182,26 @@ public sealed class ClippyConfig
     public string AudioDevice { get; set; } = "default";
 
     /// <summary>
-    /// Mix the microphone over the system sound into the same audio track. Linux only. Off by default: a
+    /// Leave Discord out of the recorded sound. Windows only. While Discord runs, the rest is recorded from
+    /// all output devices, whatever <see cref="AudioDevice"/> says: Windows can leave a process out only of
+    /// everything it plays. On by default: the people in a call did not ask to be in the clip.
+    /// </summary>
+    public bool IgnoreDiscord { get; set; } = true;
+
+    /// <summary>
+    /// Mix the microphone over the system sound into the same audio track. Off by default: a
     /// commentary track is a deliberate choice, not something a screen recorder should assume. A
-    /// microphone that fails to open rolls back to system-sound-only for that run.
+    /// microphone that fails to open leaves the system sound alone: Windows keeps trying, Linux goes without
+    /// for that run.
     /// </summary>
     public bool RecordMicrophone { get; set; } = false;
 
     /// <summary>
-    /// Which microphone records when <see cref="RecordMicrophone"/> is on. Linux only. "default" (the default)
-    /// follows the system's default input; any other value is the source's technical name, as
-    /// offered by the tray's Microphone menu (real inputs only -- *.monitor loopbacks are never
-    /// listed). An unknown value degrades to no-mic rather than killing the audio track.
+    /// Which microphone records when <see cref="RecordMicrophone"/> is on. "default" (the default)
+    /// follows the system's default input. Any other value is what the tray's Microphone menu stores: on
+    /// Windows the endpoint's ID, or its name, and an unknown one means the default; on Linux the source's
+    /// technical name (real inputs only -- *.monitor loopbacks are never listed), and an unknown one
+    /// degrades to no-mic rather than killing the audio track.
     /// </summary>
     public string MicrophoneDevice { get; set; } = "default";
 
