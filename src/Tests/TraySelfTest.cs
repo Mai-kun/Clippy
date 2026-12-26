@@ -360,7 +360,6 @@ internal static class TraySelfTest
 
         public ClippyConfig Config => config;
         public string ClipsFolder => Path.Combine(folder, "clips");
-        public string LogsFolder => Path.Combine(folder, "logs");
         public string ConfigPath => Path.Combine(folder, "config.json");
         public readonly BlockingCollection<double> Saved = [];
         public string SaveClip(bool shortClip) { Saved.Add(shortClip ? config.ShortClipSeconds : config.LongClipSeconds); return ""; }

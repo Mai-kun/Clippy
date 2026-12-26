@@ -167,10 +167,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         {
             Console.WriteLine($"Recording: could not create the clips folder {outputDirectory} ({ex.Message}).");
         }
-        var logsFolder = config.LogsFolder;
-        logsDirectory = System.IO.Path.IsPathRooted(logsFolder)
-            ? logsFolder
-            : Path.Combine(AppContext.BaseDirectory, logsFolder);
+        logsDirectory = LogPaths.ResolveDirectory(config);
     }
 
     public int Run()
@@ -894,8 +891,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     ClippyConfig LinuxTrayIcon.IHost.Config => config;
 
     string LinuxTrayIcon.IHost.ClipsFolder => outputDirectory;
-
-    string LinuxTrayIcon.IHost.LogsFolder => logsDirectory;
 
     string LinuxTrayIcon.IHost.ConfigPath => ClippyConfig.Path;
 

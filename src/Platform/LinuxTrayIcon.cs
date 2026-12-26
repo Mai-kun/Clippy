@@ -21,7 +21,6 @@ internal sealed class LinuxTrayIcon : IDisposable
     {
         ClippyConfig Config { get; }
         string ClipsFolder { get; }
-        string LogsFolder { get; }
         string ConfigPath { get; }
         /// <summary>Saves a clip on the caller's thread; returns the path or an empty string.</summary>
         string SaveClip(bool shortClip);
@@ -847,7 +846,7 @@ internal sealed class LinuxTrayIcon : IDisposable
                 OpenFolder(host.ClipsFolder);
                 break;
             case IdOpenLogs:
-                OpenFolder(host.LogsFolder);
+                OpenFolder(LogPaths.LogsDirectory);
                 break;
             case IdOpenLastClip:
                 OpenLastClip();

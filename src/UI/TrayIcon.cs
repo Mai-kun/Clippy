@@ -744,7 +744,7 @@ public sealed partial class TrayIcon : IDisposable
                 OpenConfig();
                 break;
             case IDC_OPEN_LOGS:
-                OpenFolder(LogPaths.ResolveDirectory(config));
+                OpenFolder(LogPaths.LogsDirectory);
                 break;
             case IDC_CHECK_UPDATES:
                 _ = Task.Run(() => UpdateService.CheckAndReportAsync(userInitiated: true));

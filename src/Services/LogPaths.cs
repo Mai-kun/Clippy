@@ -99,15 +99,14 @@ internal static class LogPaths
     }
 
     /// <summary>
-    /// The absolute log directory for a config: beside the exe, never the working directory.
-    ///
-    /// One definition, used by both the recorder and the tray's "Open Logs Folder": two separate
-    /// computations of "where are the logs" would eventually disagree and open an empty folder.
-    /// Only a test points it elsewhere.
+    /// Where Clippy keeps its own logs, and what "Open Logs Folder" opens: beside the exe, whatever the
+    /// config says. A crash has to be written down before the config is read, too, and with a folder in
+    /// it that cannot be written to. Only a test points it elsewhere.
     /// </summary>
     public static string LogsDirectory { get; set; } =
         Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "logs"));
 
+    /// <summary>Where the session logs of a recorder go, which can be another folder.</summary>
     public static string ResolveDirectory(ClippyConfig config) =>
         Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, config.LogsFolder));
 
