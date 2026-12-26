@@ -35,6 +35,7 @@ internal static class RingBufferSelfTest
         failures += Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
         failures += Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);
         failures += Check("limiter: 60 fps from every faster screen, and no burst after a pause", LimiterReachesTheFullRate);
+        failures += Check("repeater: a still screen fills the bitrate, and never overfills it", StillScreenRepeats);
 
         Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
         return failures;
@@ -94,6 +95,60 @@ internal static class RingBufferSelfTest
         paused.Admit(100);
         var after = Enumerable.Range(0, 1000).Count(ms => paused.Admit(110 + ms / 1000.0));
         return after is >= 60 and <= 62 ? null : $"{after} pictures in the second after a pause";
+    }
+
+    private static string? StillScreenRepeats()
+    {
+        const int Seconds = 20;
+        const double Period = 1.0 / 60;
+
+        // Screens of all speeds, watched every 16 ms or, as Windows also does it, every 31.
+        foreach (var hz in new[] { 0.5, 3, 15, 24, 29, 31, 45, 60 })
+        {
+            foreach (var check in new[] { 0.016, 0.031 })
+            {
+                var repeater = new FrameRepeater(Period);
+                double last = 100;
+                int fresh = 0, total = 1, checks = 1;
+                while (true)
+                {
+                    // A picture is stamped 5 ms before it is delivered.
+                    var stamp = 100 + (fresh + 1) / hz;
+                    var checkAt = 100 + checks * check;
+                    if (Math.Min(stamp + 0.005, checkAt) > 100 + Seconds)
+                        break;
+
+                    if (stamp + 0.005 < checkAt)
+                    {
+                        if (stamp <= last)
+                            return $"a new picture of a {hz} fps screen comes before a repeat";
+                        (last, fresh, total) = (stamp, fresh + 1, total + 1);
+                        continue;
+                    }
+
+                    checks++;
+                    while (repeater.Next(checkAt, last) is { } at)
+                    {
+                        if (at <= last || at > checkAt)
+                            return $"a repeat at {at:F3} after a picture at {last:F3}";
+                        (last, total) = (at, total + 1);
+                    }
+                }
+
+                var fps = total / (double)Seconds;
+                if (fps is < 29 or > 60.5)
+                    return $"NVENC gets {fps:F1} pictures a second from a {hz} fps screen";
+                if (hz <= 3 && fps < 55)
+                    return $"a screen of {hz} fps is filled up to {fps:F1} only";
+            }
+        }
+
+        // A computer that slept for an hour does not encode that hour.
+        var after = 0;
+        double newest = 100;
+        while (new FrameRepeater(Period).Next(3700, newest) is { } at)
+            (newest, after) = (at, after + 1);
+        return after is >= 1 and <= 16 ? null : $"{after} pictures to make up for an hour";
     }
 
     private static string? RecoveryPauses()

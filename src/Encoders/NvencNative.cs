@@ -177,7 +177,7 @@ internal static unsafe class NvencNativeSpike
             Console.WriteLine($"[FAIL] {codec}: Nvenc_Open returned {rc}: {NvencNative.ErrorText}");
             return false;
         }
-        Console.WriteLine($"[ok] NVENC session open ({codec}, preset P1, CBR, 1 IDR per second)");
+        Console.WriteLine($"[ok] NVENC session open ({codec}, preset P1, VBR, 1 IDR per second)");
 
         var outBuf = new byte[8 * 1024 * 1024];
         int totalBytes = 0, framesOut = 0, keyframes = 0, emptyFrames = 0;

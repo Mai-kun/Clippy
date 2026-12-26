@@ -387,6 +387,7 @@ internal sealed partial class ScreenCapture : IDisposable
     // A high-refresh display delivers more than a replay clip needs. What is over MaxFps goes no further
     // than OnFrameArrivedCore: no GPU copy, no encode.
     private readonly FrameLimiter limiter = new(1.0 / MaxFps);
+    private readonly FrameRepeater repeater = new(1.0 / MaxFps);
 
     /// <summary>
     /// The most frames per second the encoder is ever given, and the rate NVENC is told.
@@ -400,7 +401,8 @@ internal sealed partial class ScreenCapture : IDisposable
     /// a frame only when the screen changes, so a start at logon, on a still desktop, measured 1 fps
     /// and kept it for the whole session: a 6 Mbit/s setting then wrote 300 Mbit/s in a 60 fps game.
     /// </para>
-    /// Content slower than this comes out under the requested bitrate, with the same bits per frame.
+    /// A screen slower than this would come out under the requested bitrate, with keyframes too small to be
+    /// sharp. That is what <see cref="RepeatStillPicture"/> is for.
     /// </remarks>
     private const int MaxFps = 60;
 
@@ -630,6 +632,7 @@ internal sealed partial class ScreenCapture : IDisposable
                 Recover();
 
             using var healthTimer = new Timer(_ => CheckCaptureHealth(), null, HealthCheckInterval, HealthCheckInterval);
+            using var repeatTimer = new Timer(_ => RepeatStillPicture(), null, RepeatCheckInterval, RepeatCheckInterval);
             using var audioTimer = withAudio ? new Timer(_ => StartAudio(), null, TimeSpan.Zero, AudioCheckInterval) : null;
             using var timer = duration is { } timeout
                 ? new Timer(_ => Stop($"capture duration {timeout.TotalSeconds:F0}s elapsed"), null, timeout, Timeout.InfiniteTimeSpan)
@@ -849,6 +852,9 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     private const int DirectEncoderPatience = 6;
 
+    /// <summary>About one picture. Windows rounds it, and the repeater makes up for a check that came late.</summary>
+    private static readonly TimeSpan RepeatCheckInterval = TimeSpan.FromMilliseconds(16);
+
     private bool directWorked;
     private int directRefusals;
 
@@ -1049,6 +1055,41 @@ internal sealed partial class ScreenCapture : IDisposable
         var changedBefore = monitorChanged;
         monitorChanged = primary != 0 && primary != capturedMonitor;
         return monitorChanged && changedBefore;
+    }
+
+    /// <summary>
+    /// Fills the pauses of a screen that changes little, so that direct NVENC gets its pictures at the rate
+    /// it was told and with them the whole bitrate.
+    /// </summary>
+    /// <remarks>
+    /// Not for ffmpeg, where every picture is a copy through system memory and maybe work for the CPU.
+    /// There the keep-alive has to do.
+    /// </remarks>
+    private void RepeatStillPicture()
+    {
+        // Whoever has the lock is encoding a new picture or rebuilding the capture. The next check is near.
+        if (!Monitor.TryEnter(sync))
+            return;
+
+        try
+        {
+            if (disposed || stopped.IsSet || captureLost || heldFrame is not { } frame
+                || encoder is not NvencDirectVideoEncoder { Failed: false } target)
+                return;
+
+            var now = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency - masterZeroSeconds;
+            while (!target.Failed && repeater.Next(now, lastCaptureSeconds) is { } at)
+                EncodeFrame(target, frame, at);
+        }
+        catch (Exception ex)
+        {
+            // An exception out of a timer ends the process. A device that is gone is found by the health check.
+            Console.WriteLine($"[wgc] the still picture was not repeated ({ex.GetType().Name}: {ex.Message}).");
+        }
+        finally
+        {
+            Monitor.Exit(sync);
+        }
     }
 
     private void KeepAlive()

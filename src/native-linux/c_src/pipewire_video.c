@@ -26,7 +26,7 @@ typedef struct {
     struct pw_core* core;
     struct pw_stream* stream;
     struct spa_hook stream_listener;
-    struct spa_source* keepalive_timer;
+    struct spa_source* repeat_timer;
 
     void* nvenc;
     int width;
@@ -95,13 +95,19 @@ static void encode_picture(PipeWireVideoStream* s, const uint8_t* pixels, uint32
 //
 // Only a stream that is running may repeat. When the desktop takes the screen away, at a lock screen for
 // one, the stream pauses, and its last picture would go on as if somebody were looking at it.
-static void on_keepalive(void* data, uint64_t expirations) {
+static void on_repeat_timer(void* data, uint64_t expirations) {
     (void)expirations;
     PipeWireVideoStream* s = (PipeWireVideoStream*)data;
     if (!s->active || pw_stream_get_state(s->stream, NULL) != PW_STREAM_STATE_STREAMING) return;
 
-    double cur_time = monotonic_seconds();
-    if (frame_pacing_keepalive_due(&s->pacing, cur_time)) encode_picture(s, NULL, 0, cur_time);
+    // More than one when the timer came late. A picture that failed leaves last_picture where it was, and
+    // the next try is up to the next expiration.
+    double now = monotonic_seconds();
+    double at;
+    while (s->active && (at = frame_pacing_repeat_at(&s->pacing, now, 1.0 / s->fps)) > 0.0) {
+        encode_picture(s, NULL, 0, at);
+        if (s->pacing.last_picture != at) break;
+    }
 }
 
 static void on_video_process(void* data) {
@@ -282,11 +288,11 @@ int clippy_pipewire_video_start(int pw_fd, uint32_t node_id, int width, int heig
         return -9;
     }
 
-    // Four checks a second: a still screen gets its repeat 1.0 to 1.25 s after the last picture.
-    s->keepalive_timer = pw_loop_add_timer(pw_thread_loop_get_loop(s->loop), on_keepalive, s);
-    if (s->keepalive_timer) {
-        struct timespec period = { .tv_sec = 0, .tv_nsec = 250000000 };
-        pw_loop_update_timer(pw_thread_loop_get_loop(s->loop), s->keepalive_timer, &period, &period, false);
+    // About once per picture.
+    s->repeat_timer = pw_loop_add_timer(pw_thread_loop_get_loop(s->loop), on_repeat_timer, s);
+    if (s->repeat_timer) {
+        struct timespec period = { .tv_sec = 0, .tv_nsec = 16000000 };
+        pw_loop_update_timer(pw_thread_loop_get_loop(s->loop), s->repeat_timer, &period, &period, false);
     }
 
     // Connecting only starts the negotiation, and nothing that goes wrong from here on is an error of
@@ -324,9 +330,9 @@ void clippy_pipewire_video_stop(void* stream) {
     if (s->loop) {
         pw_thread_loop_lock(s->loop);
         s->active = 0;
-        if (s->keepalive_timer) {
-            pw_loop_destroy_source(pw_thread_loop_get_loop(s->loop), s->keepalive_timer);
-            s->keepalive_timer = NULL;
+        if (s->repeat_timer) {
+            pw_loop_destroy_source(pw_thread_loop_get_loop(s->loop), s->repeat_timer);
+            s->repeat_timer = NULL;
         }
         if (s->stream) {
             pw_stream_destroy(s->stream);
