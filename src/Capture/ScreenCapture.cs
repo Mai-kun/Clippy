@@ -460,7 +460,7 @@ internal sealed partial class ScreenCapture : IDisposable
             videoPath = options.OutputPath,
             videoEncoder = options.EncoderName,
             withAudio = options.WithAudio,
-            hotkeysEnabled = !ReplayProfile.Enabled && options.Hotkeys,
+            hotkeysEnabled = !ReplayProfile.Isolated && options.Hotkeys,
             exportAtSeconds = options.ExportAt,
             exportDurationSeconds = options.ExportDuration,
             followsConfigFolder = untilExit,
@@ -468,7 +468,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         // The tray owns the process lifetime: "Exit" has to run the same teardown as Ctrl+C, or
         // stopping from the menu would leave the ffmpeg pipes and the ring buffer unwritten.
-        using var trayIcon = options.Tray && !ReplayProfile.Enabled ? new TrayIcon(capture.Config, () => capture.ClipsDirectory, capture.RequestStop) : null;
+        using var trayIcon = options.Tray && !ReplayProfile.Isolated ? new TrayIcon(capture.Config, () => capture.ClipsDirectory, capture.RequestStop) : null;
 
         // The shared notification pipeline takes over the "where does a payload land" question:
         // the presenter owns one overlay card (or falls back to the tray balloon) for everything
@@ -514,7 +514,7 @@ internal sealed partial class ScreenCapture : IDisposable
             if (videoPath is not null)
             {
                 // A bounded profiling run models instant replay, not one clip as long as the test.
-                var historyDuration = ReplayProfile.Enabled ? null : duration;
+                var historyDuration = ReplayProfile.Isolated ? null : duration;
                 (videoRing, audioRing, videoSpool, audioSpool) =
                     RingBuffer.CreateReplay(config, historyDuration, RamHeadSeconds, NotificationCenter.ReplayLimited);
                 var storage = videoSpool is null
@@ -574,18 +574,19 @@ internal sealed partial class ScreenCapture : IDisposable
             // unhandled and ends the process, exactly as it would in the frame callback. Guarded
             // here rather than inside ExportClip, which returns null for its own expected refusals
             // and should not have to know who called it.
-            var exportPeriod = ReplayProfile.Enabled && Environment.GetCommandLineArgs().Contains("--stress-exports")
+            var exportPeriod = ReplayProfile.Isolated && Environment.GetCommandLineArgs().Contains("--stress-exports")
                 ? TimeSpan.FromSeconds(duration?.TotalSeconds >= 1200 ? 300 : 50)
                 : Timeout.InfiniteTimeSpan;
             using var midExport = exportAtSeconds is { } at
                 ? new Timer(_ => TimedExport(), null, TimeSpan.FromSeconds(at), exportPeriod)
                 : null;
-            using var longExport = ReplayProfile.Enabled && exportAtSeconds is { } first
+            using var longExport = ReplayProfile.Isolated && exportAtSeconds is { } first
                 ? new Timer(_ => TimedExport(config.LongClipSeconds), null, TimeSpan.FromSeconds(first + 20), exportPeriod)
                 : null;
             using var memoryTrimTimer = new Timer(_ => BackgroundMemoryTrim(), null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
 
             stopped.Wait();
+            if (ReplayProfile.Isolated && !ReplayProfile.Enabled) AllocationMark();
             var stoppedAt = stopwatch.Elapsed.TotalSeconds;
             Console.WriteLine($"Capture stopped after {frameCount} frames.");
 
@@ -607,7 +608,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // from the first picture on: that one is older than the timer that ends the run, and the next
             // keyframe can be seconds away.
             // Everything else is a hotkey or an --export-at, both of which are deliberate.
-            if (duration is null || ReplayProfile.Enabled)
+            if (duration is null || ReplayProfile.Isolated)
                 Console.WriteLine("Exiting without saving a clip. Press your hotkey to save one.");
             else if (videoPath is not null && GuardedExport(stoppedAt, stoppedAt) is null)
                 exitCode = 1;
@@ -961,6 +962,11 @@ internal sealed partial class ScreenCapture : IDisposable
                 : "Clippy - recording");
             long sample = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
             if (ReplayProfile.Enabled) SampleReplay();
+            else if (ReplayProfile.Isolated && lastProfileSecond == 0 && stopwatch.Elapsed.TotalSeconds >= 200)
+            {
+                lastProfileSecond = 200;
+                AllocationMark();
+            }
             if (sample != 0)
             {
                 CaptureTrace.Write(17, sample, Stopwatch.GetTimestamp());

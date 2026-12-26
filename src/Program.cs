@@ -310,7 +310,7 @@ if (args.FirstOrDefault() == "--record")
     // MP4 file, which a high bitrate reaches first; found out only then, the recording would be lost.
     // The isolated replay profiler never saves the entire run. Its ring
     // depth and individual export sizes remain independent of this timeout.
-    var longest = ReplayProfile.Enabled ? 3600 : Math.Min(30 * 60, 30_000 / config.VideoBitrateMbps);
+    var longest = ReplayProfile.Isolated ? 3600 : Math.Min(30 * 60, 30_000 / config.VideoBitrateMbps);
     if (videoSeconds > longest)
     {
         Console.Error.WriteLine("--record saves one clip at the end. " +

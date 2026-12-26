@@ -5,6 +5,8 @@ namespace Clippy;
 internal static class ReplayProfile
 {
     // Set once before capture. The production paths have no sampler or per-frame clock reads.
+    // Keep isolation, export schedule and history identical in the control run.
+    internal static bool Isolated { get; set; }
     internal static bool Enabled { get; set; }
     internal static long Encoded { get; private set; }
 
@@ -65,6 +67,12 @@ internal sealed partial class ScreenCapture
     private long received, admitted, skipped, repeated, repeatChecks, repeatBusy;
     private long lastProfileSecond;
     private long exportStart;
+
+    private void AllocationMark()
+    {
+        Console.WriteLine(FormattableString.Invariant(
+            $"[allocation] {stopwatch.Elapsed.TotalSeconds:F4},{GC.GetTotalAllocatedBytes()}"));
+    }
 
     // Once a second on the existing health timer. Values are cumulative or instantaneous.
     // Read each ring separately, without taking sync or keeping locks during I/O.

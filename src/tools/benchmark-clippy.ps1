@@ -8,6 +8,7 @@ param(
     [ValidateSet('hevc','h264')][string]$Codec = 'hevc',
     [ValidateRange(1,3600)][int]$Seconds = 390,
     [switch]$Latency,
+    [switch]$WithoutCounters,
     [ValidateRange(0,30)][int]$PauseReaderSeconds = 0,
     [int]$ReferencePid = 0,
     [switch]$NoAudio,
@@ -22,6 +23,7 @@ $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $OutDir) { throw 'Use an unused output directory.' }
 if ($StressExports -and ($Export -or $Mode -eq 'reference' -or $Seconds -notin 350,1800,3600)) { throw 'Use -StressExports with 350, 1800 or 3600 seconds, without -Export.' }
 if ($Latency -and $Mode -eq 'reference') { throw 'Latency tracing requires an isolated recording.' }
+if ($WithoutCounters -and ($Latency -or $Mode -eq 'reference' -or $Seconds -lt 330)) { throw 'Use -WithoutCounters for an isolated control of >=330 s without -Latency.' }
 if ($PauseReaderSeconds -and (!$Latency -or $Seconds -lt ($PauseReaderSeconds + 10))) { throw 'Reader pause requires -Latency and at least 10 extra seconds.' }
 if ($KeepClips -and !$StressExports) { throw 'Use -KeepClips only for export stress validation.' }
 if ($Microphone -and ($NoAudio -or $Export -or $StressExports -or $Mode -eq 'reference')) { throw 'Microphone comparison requires audio and no exports.' }
@@ -33,6 +35,7 @@ $meta = [ordered]@{
     start_utc=[DateTime]::UtcNow.ToString('o'); mode=$Mode; seconds=$Seconds; codec=$Codec
     audio=!$NoAudio; microphone=[bool]$Microphone; exports=($Export -or $StressExports); interval_ms=$IntervalMs; gpu=!$NoGpu
     stress=[bool]$StressExports; latency=[bool]$Latency; pause_reader_s=$PauseReaderSeconds
+    counters_off=[bool]$WithoutCounters
     existing_pids=$before; target_pid=$target
 }
 $run = $null
@@ -61,6 +64,7 @@ try {
         }
         $config | ConvertTo-Json | Set-Content -LiteralPath "$run/config.json"
         $options = @('--record',"$Seconds",'--debug','--profile-replay')
+        if ($WithoutCounters) { $options += '--without-counters' }
         if (!$NoAudio) { $options += '--audio' }
         if ($Export) { $options += @('--export-at=330','--export-dur=30') }
         if ($StressExports) { $options += @('--export-at=210','--export-dur=30','--stress-exports') }
@@ -72,7 +76,7 @@ try {
         $start.CreateNoWindow = $true
         $start.RedirectStandardOutput = $start.RedirectStandardError = $true
         $start.Environment['TEMP'] = $start.Environment['TMP'] = $run
-        $start.Environment['CLIPPY_PROFILE'] = '1'
+        $start.Environment['CLIPPY_PROFILE'] = if ($WithoutCounters) { '0' } else { '1' }
         $start.Environment['CLIPPY_LATENCY'] = if ($Latency) { '1' } else { '0' }
         foreach ($arg in $options) { $start.ArgumentList.Add($arg) }
         $child = [Diagnostics.Process]::Start($start)
@@ -115,7 +119,12 @@ try {
         if ($Latency) { Copy-Item -LiteralPath "$run/capture.bin" -Destination $dir }
         $lines = ($prefix + $stdout.GetAwaiter().GetResult()) -split '\r?\n'
         $samples = @($lines -match '^\[sample\] ' -replace '^\[sample\] ','')
-        if (!$samples.Count -or $child.ExitCode) { throw "Profiler failed, exit $($child.ExitCode)" }
+        if ($child.ExitCode -or (!$WithoutCounters -and !$samples.Count)) { throw "Profiler failed, exit $($child.ExitCode)" }
+        if ($WithoutCounters) {
+            $marks = @($lines -match '^\[allocation\] ' -replace '^\[allocation\] ','')
+            if ($marks.Count -ne 2 -or $samples.Count) { throw 'Missing control interval or counters enabled.' }
+            @('elapsed,alloc_total') + $marks | Set-Content "$dir/allocations.csv"
+        }
         @('utc,elapsed,received,admitted,skipped,encoded,repeated,repeat_checks,repeat_busy,video_packets,audio_packets,callbacks,payload,allocated,pool,pending,video_queue_peak,audio_queue_peak,spool_bytes,spool_writes,alloc_total,heap,gen0,gen1,gen2,pause_ms,contentions,video_depth') + $samples | Set-Content "$dir/replay.csv"
         @('utc,seconds,stage,ms,ws,private,peak_ws,alloc_total,heap,pause_ms') + @($lines -match '^\[export\] ' -replace '^\[export\] ','') | Set-Content "$dir/export.csv"
         @('utc,elapsed,index,generation,concurrent,compacted,pause1_ms,pause2_ms,rents,hits,new_bytes,small,medium,big,large_alloc,very_large_alloc,returns,cached_returns,max_gap_ms,gaps') + @($lines -match '^\[memory\] ' -replace '^\[memory\] ','') | Set-Content "$dir/memory.csv"
@@ -135,7 +144,7 @@ try {
         $meta.log_bytes = (Get-ChildItem "$run/logs" -File | Measure-Object Length -Sum).Sum
         $meta.spool_directory = Test-Path "$run/Clippy/spool"
         $meta.mp4_bytes = @(Get-ChildItem "$run/clips" -Filter '*.mp4' | Sort-Object Name | ForEach-Object Length)
-        if (!$native.Count -or ($Export -and $meta.mp4_bytes.Count -ne 2)) { throw 'Missing NVENC data or exports.' }
+        if ($WithoutCounters -eq [bool]$native.Count -or ($Export -and $meta.mp4_bytes.Count -ne 2)) { throw 'Unexpected NVENC data or export count.' }
         if ($StressExports) {
             $expected = if ($Seconds -eq 350) { 6 } else { $Seconds / 150 }
             if ($meta.mp4_bytes.Count -ne $expected) { throw "Expected $expected exports, got $($meta.mp4_bytes.Count)." }

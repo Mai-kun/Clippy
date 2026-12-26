@@ -13,6 +13,7 @@ param(
     [switch]$StressExports,
     [switch]$KeepClips,
     [switch]$Latency,
+    [switch]$WithoutCounters,
     [ValidateRange(0,30)][int]$PauseReaderSeconds = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -32,7 +33,7 @@ try {
     if ($pattern.HasExited) { throw "Pattern exited early. Check $log" }
     & "$PSScriptRoot/benchmark-clippy.ps1" -Bin $Bin -OutDir $dir -Mode $Mode -Codec $Codec `
         -Seconds $Seconds -Latency:$Latency -StressExports:$StressExports -KeepClips:$KeepClips `
-        -PauseReaderSeconds $PauseReaderSeconds
+        -PauseReaderSeconds $PauseReaderSeconds -WithoutCounters:$WithoutCounters
     $pattern.WaitForExit()
     if ($pattern.ExitCode) { throw "Pattern failed. Check $log" }
     Move-Item -LiteralPath $log -Destination "$dir/source.csv"

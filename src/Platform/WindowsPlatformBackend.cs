@@ -28,7 +28,8 @@ internal sealed class WindowsPlatformBackend : IPlatformBackend
         // The profiler runs with redirected output, without a console window or a keyboard hook.
         if (args.FirstOrDefault() == "--record" && args.Contains("--debug") && args.Contains("--profile-replay"))
         {
-            ReplayProfile.Enabled = true;
+            ReplayProfile.Isolated = true;
+            ReplayProfile.Enabled = !args.Contains("--without-counters");
             return;
         }
 
