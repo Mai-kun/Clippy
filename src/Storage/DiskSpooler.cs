@@ -59,6 +59,11 @@ internal sealed class DiskSpooler : IDisposable
     /// <summary><c>pending</c> = packets accepted but not yet written; <see cref="Flush"/> waits on it.</summary>
     private readonly object pendingGate = new();
     private int pending;
+    private long queuedBytes, peakQueuedBytes, writtenBytes, writes;
+    internal (long Pending, long Peak, long Bytes, long Writes) Profile
+    {
+        get { lock (pendingGate) return (queuedBytes, peakQueuedBytes, writtenBytes, writes); }
+    }
 
     /// <summary>Oldest first; packets are appended to the last one.</summary>
     private readonly List<Segment> segments = [];
@@ -177,6 +182,11 @@ internal sealed class DiskSpooler : IDisposable
         lock (pendingGate)
         {
             pending++;
+            if (ReplayProfile.Enabled)
+            {
+                queuedBytes += packet.Data.LongLength;
+                peakQueuedBytes = Math.Max(peakQueuedBytes, queuedBytes);
+            }
         }
 
         try
@@ -192,6 +202,7 @@ internal sealed class DiskSpooler : IDisposable
             lock (pendingGate)
             {
                 pending--;
+                if (ReplayProfile.Enabled) queuedBytes -= packet.Data.LongLength;
                 Monitor.PulseAll(pendingGate);
             }
         }
@@ -257,6 +268,7 @@ internal sealed class DiskSpooler : IDisposable
                 lock (pendingGate)
                 {
                     pending--;
+                    if (ReplayProfile.Enabled) queuedBytes -= stale.Packet.Data.LongLength;
                     Monitor.PulseAll(pendingGate);
                 }
             }
@@ -326,6 +338,7 @@ internal sealed class DiskSpooler : IDisposable
                 lock (pendingGate)
                 {
                     pending--;
+                    if (ReplayProfile.Enabled) queuedBytes -= packet.Data.LongLength;
                     Monitor.PulseAll(pendingGate);
                 }
             }
@@ -347,6 +360,11 @@ internal sealed class DiskSpooler : IDisposable
             RandomAccess.Write(segment.File, packet.Span, segment.Length);
             segment.Packets.Add((t, packet.Length, packet.IsKeyframe, sequence));
             segment.Length += packet.Length;
+            if (ReplayProfile.Enabled)
+            {
+                Interlocked.Add(ref writtenBytes, packet.Length);
+                Interlocked.Increment(ref writes);
+            }
 
             // Whole segments that fell out of the combined RAM + disk history go, except the one being
             // written. Keeping a little extra only costs temp space; cutting a segment would mean

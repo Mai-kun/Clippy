@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 
@@ -43,6 +43,7 @@ internal sealed class AudioCapture : IDisposable
     // atomic or volatile access. They were plain fields, which is a data race. Note volatile cannot
     // apply to double, so the first-value latch uses Interlocked instead.
     private int bufferCount;
+    internal int BufferCount => Volatile.Read(ref bufferCount);
     private long totalBytes;
     private long firstBufferHundredNanos;
 

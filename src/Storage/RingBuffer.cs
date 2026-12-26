@@ -14,6 +14,11 @@ internal sealed class RingBuffer
     private readonly bool isVideo;
     private readonly MemoryBudget? budget;
     private long retainedBytes;
+    private long payloadBytes, pushed;
+    internal (long Payload, long Allocated, long Packets) Profile
+    {
+        get { lock (gate) return (payloadBytes, retainedBytes, pushed); }
+    }
     private int head;
 
     // Both encoders lock this same object in Only RAM. Either can evict from either
@@ -180,6 +185,11 @@ internal sealed class RingBuffer
         {
             packets.Add(new StoredPacket(rented, length, captureClockSeconds, isKeyframe));
             retainedBytes += rented.LongLength;
+            if (ReplayProfile.Enabled)
+            {
+                payloadBytes += length;
+                pushed++;
+            }
             if (!TrimDisabledForTest)
             {
                 TrimLocked();
@@ -240,6 +250,8 @@ internal sealed class RingBuffer
     {
         var packet = packets[head];
         retainedBytes -= packet.Data.LongLength;
+        if (ReplayProfile.Enabled)
+            payloadBytes -= packet.Length;
         packets[head++] = null!; // Release the reference immediately, even before Compact runs.
         if (OnEvicted is { } sink)
             sink(packet);
@@ -317,7 +329,7 @@ internal sealed class RingBuffer
                 packets[i].Release();
             packets.Clear();
             head = 0;
-            retainedBytes = 0;
+            retainedBytes = payloadBytes = 0;
         }
     }
 

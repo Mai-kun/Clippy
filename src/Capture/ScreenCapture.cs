@@ -147,7 +147,9 @@ internal sealed partial class ScreenCapture : IDisposable
             Console.WriteLine($"Export: free-space check skipped ({ex.GetType().Name}: {ex.Message}).");
         }
 
+        if (ReplayProfile.Enabled) ExportMark("begin", durationSeconds);
         var (videoPackets, audioPackets) = ClipBuilder.SliceReplay(videoRing, audioRing, videoSpool, audioSpool, from, to);
+        if (ReplayProfile.Enabled) ExportMark("snapshot", durationSeconds);
 
         // A replacement that writes the same kind of stream went on in the same history.
         var current = encoder;
@@ -174,7 +176,9 @@ internal sealed partial class ScreenCapture : IDisposable
         // The folder can be deleted, or changed in the tray, while the recorder runs.
         Directory.CreateDirectory(clipsDirectory);
         var path = PlatformClipPath.ClipPath(clipsDirectory, DateTime.Now);
+        if (ReplayProfile.Enabled) ExportMark("mux", durationSeconds);
         clip.Writer.BuildToFile(path);
+        if (ReplayProfile.Enabled) ExportMark("file", durationSeconds);
         Console.WriteLine($"Export: wrote {path} ({clip.Writer.SampleCount} samples)");
 
         // Read before the collection below: a clip that is still used after it stays in memory whole.
@@ -186,6 +190,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // set from climbing one clip's worth at a time. It costs a short pause once per export, which
         // is the right place to pay it.
         ReleaseExportMemory();
+        if (ReplayProfile.Enabled) ExportMark("trim", durationSeconds);
 
         // Only after the bytes are on disk: a beep before this point would tell the player the clip
         // is safe when it is not.
@@ -229,12 +234,12 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     /// <summary>The --export-at timer. The hotkey thread takes the slot for its own exports.</summary>
-    private void TimedExport()
+    private void TimedExport(double? seconds = null)
     {
         UpdateService.ExportSlot.Wait();
         try
         {
-            GuardedExport(exportDurationSeconds ?? 10);
+            GuardedExport(seconds ?? exportDurationSeconds ?? 10);
         }
         finally
         {
@@ -511,7 +516,7 @@ internal sealed partial class ScreenCapture : IDisposable
             videoPath = options.OutputPath,
             videoEncoder = options.EncoderName,
             withAudio = options.WithAudio,
-            hotkeysEnabled = options.Hotkeys,
+            hotkeysEnabled = !ReplayProfile.Enabled && options.Hotkeys,
             exportAtSeconds = options.ExportAt,
             exportDurationSeconds = options.ExportDuration,
             followsConfigFolder = untilExit,
@@ -519,7 +524,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         // The tray owns the process lifetime: "Exit" has to run the same teardown as Ctrl+C, or
         // stopping from the menu would leave the ffmpeg pipes and the ring buffer unwritten.
-        using var trayIcon = options.Tray ? new TrayIcon(capture.Config, () => capture.ClipsDirectory, capture.RequestStop) : null;
+        using var trayIcon = options.Tray && !ReplayProfile.Enabled ? new TrayIcon(capture.Config, () => capture.ClipsDirectory, capture.RequestStop) : null;
 
         // The shared notification pipeline takes over the "where does a payload land" question:
         // the presenter owns one overlay card (or falls back to the tray balloon) for everything
@@ -564,13 +569,15 @@ internal sealed partial class ScreenCapture : IDisposable
             // Choose the mode before the tray can change the setting for the next run.
             if (videoPath is not null)
             {
+                // A bounded profiling run models instant replay, not one clip as long as the test.
+                var historyDuration = ReplayProfile.Enabled ? null : duration;
                 (videoRing, audioRing, videoSpool, audioSpool) =
-                    RingBuffer.CreateReplay(config, duration, RamHeadSeconds, NotificationCenter.ReplayLimited);
+                    RingBuffer.CreateReplay(config, historyDuration, RamHeadSeconds, NotificationCenter.ReplayLimited);
                 var storage = videoSpool is null
                     ? $"Only RAM ({config.MaxBufferMemoryMB} MiB limit)"
                     : $"Hybrid ({RamHeadSeconds:F0}s in RAM plus disk)";
                 Console.WriteLine($"Recording [{videoEncoder}] into {storage}, up to " +
-                                  $"{DiskSpooler.ReplayHistorySeconds(config, duration):F0}s of history.");
+                                  $"{DiskSpooler.ReplayHistorySeconds(config, historyDuration):F0}s of history.");
             }
 
             if (tray is not null)
@@ -626,6 +633,9 @@ internal sealed partial class ScreenCapture : IDisposable
             using var midExport = exportAtSeconds is { } at
                 ? new Timer(_ => TimedExport(), null, TimeSpan.FromSeconds(at), Timeout.InfiniteTimeSpan)
                 : null;
+            using var longExport = ReplayProfile.Enabled && exportAtSeconds is { } first
+                ? new Timer(_ => TimedExport(config.LongClipSeconds), null, TimeSpan.FromSeconds(first + 20), Timeout.InfiniteTimeSpan)
+                : null;
             using var memoryTrimTimer = new Timer(_ => BackgroundMemoryTrim(), null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
 
             stopped.Wait();
@@ -650,7 +660,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // from the first picture on: that one is older than the timer that ends the run, and the next
             // keyframe can be seconds away.
             // Everything else is a hotkey or an --export-at, both of which are deliberate.
-            if (duration is null)
+            if (duration is null || ReplayProfile.Enabled)
                 Console.WriteLine("Exiting without saving a clip. Press your hotkey to save one.");
             else if (videoPath is not null && GuardedExport(stoppedAt, stoppedAt) is null)
                 exitCode = 1;
@@ -740,6 +750,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // From here on the frame belongs to heldFrame, on every way out of this method. That covers
             // the ones the limiter skips: the last of a burst is what stays on the screen.
             HoldFrame(frame);
+            if (ReplayProfile.Enabled) received++;
 
             // An encoder that ended is replaced by CheckCaptureHealth.
             if (videoPath is not null && encoder is not { Failed: false })
@@ -775,7 +786,11 @@ internal sealed partial class ScreenCapture : IDisposable
                 // the stopwatch origin is subtracted once and both tracks share one hardware clock.
                 var captureSeconds = frame.SystemRelativeTime.TotalSeconds - masterZeroSeconds;
                 if (!limiter.Admit(captureSeconds))
+                {
+                    if (ReplayProfile.Enabled) skipped++;
                     return;
+                }
+                if (ReplayProfile.Enabled) admitted++;
 
                 // Startup cross-check: the compositor's own QPC for the first video frame, against
                 // the first audio packet's QPC. Their difference is the whole A/V offset, measured
@@ -985,6 +1000,7 @@ internal sealed partial class ScreenCapture : IDisposable
             tray?.SetTip(stopped.IsSet ? "Clippy - closing"
                 : problem is { } reason ? $"Clippy - not recording: {reason}"
                 : "Clippy - recording");
+            if (ReplayProfile.Enabled) SampleReplay();
             Volatile.Write(ref healthCheckRunning, 0);
         }
     }
@@ -1050,8 +1066,12 @@ internal sealed partial class ScreenCapture : IDisposable
     private void RepeatStillPicture()
     {
         // Whoever has the lock is encoding a new picture or rebuilding the capture. The next check is near.
+        if (ReplayProfile.Enabled) Interlocked.Increment(ref repeatChecks);
         if (!Monitor.TryEnter(sync))
+        {
+            if (ReplayProfile.Enabled) Interlocked.Increment(ref repeatBusy);
             return;
+        }
 
         try
         {
@@ -1061,7 +1081,10 @@ internal sealed partial class ScreenCapture : IDisposable
 
             var now = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency - masterZeroSeconds;
             while (!target.Failed && repeater.Next(now, lastCaptureSeconds) is { } at)
+            {
                 EncodeFrame(target, frame, at);
+                if (ReplayProfile.Enabled) repeated++;
+            }
         }
         catch (Exception ex)
         {
@@ -1083,6 +1106,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         var now = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         EncodeFrame(target, frame, now - masterZeroSeconds);
+        if (ReplayProfile.Enabled) repeated++;
     }
 
     /// <summary>

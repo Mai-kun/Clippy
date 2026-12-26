@@ -214,6 +214,7 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
             return;
         }
 
+        if (ReplayProfile.Enabled) ReplayProfile.Encoded++;
         failedPictures = 0;
         if (isKey != 0)
             lastIdrSeconds = captureSeconds;

@@ -31,6 +31,58 @@
 #endif
 #define MIN_DRIVER "551.76" // the first one that speaks 12.2
 
+// Per-session wall time of driver calls, including any waits. Only the single
+// encode path updates these counters. No lock or per-frame logging is needed.
+#define OVERFLOW_US 16384
+typedef struct CallTimes
+{
+    uint32_t bins[OVERFLOW_US + 1];  // nearest microsecond, final bin is >= 16384
+    uint64_t count;
+    int64_t totalTicks;
+    int64_t maxTicks;
+} CallTimes;
+
+typedef struct NvencProfile
+{
+    LARGE_INTEGER frequency;
+    CallTimes registration, map, encode, lock;
+} NvencProfile;
+
+static void RecordCall(NvencProfile* profile, CallTimes* times, LARGE_INTEGER start)
+{
+    LARGE_INTEGER end;
+    QueryPerformanceCounter(&end);
+    int64_t elapsed = end.QuadPart - start.QuadPart;
+    int64_t hz = profile->frequency.QuadPart;
+    int64_t us = (elapsed * 1000000 + hz / 2) / hz;
+    times->bins[us < OVERFLOW_US ? us : OVERFLOW_US]++;
+    times->count++;
+    times->totalTicks += elapsed;
+    if (elapsed > times->maxTicks) times->maxTicks = elapsed;
+}
+
+static int Percentile(const CallTimes* times, int percentile)
+{
+    uint64_t rank = (times->count * percentile + 99) / 100;
+    uint64_t seen = 0;
+    for (int i = 0; i < OVERFLOW_US; i++)
+    {
+        seen += times->bins[i];
+        if (seen >= rank) return i;
+    }
+    return OVERFLOW_US;
+}
+
+static void ReportCalls(const NvencProfile* profile, const char* stage, const CallTimes* times)
+{
+    if (!times->count) return;
+    double usPerTick = 1000000.0 / profile->frequency.QuadPart;
+    fprintf(stderr, "[nvenc-profile] stage=%s calls=%llu mean_us=%.2f p50_us=%d p95_us=%d p99_us=%d max_us=%.2f overflow=%u\n",
+        stage, (unsigned long long)times->count, times->totalTicks * usPerTick / times->count,
+        Percentile(times, 50), Percentile(times, 95), Percentile(times, 99),
+        times->maxTicks * usPerTick, times->bins[OVERFLOW_US]);
+}
+
 typedef struct NvencContext
 {
     HMODULE dll;
@@ -41,6 +93,7 @@ typedef struct NvencContext
     ID3D11Texture2D* texture;   // the registered one, held by a reference of ours for as long as it is
     int width;
     int height;
+    NvencProfile* profile;
 } NvencContext;
 
 // Nvenc_Close is called from Nvenc_Open's failure paths before it is defined, so the entry points are
@@ -350,6 +403,13 @@ int Nvenc_Open(void* pD3DDevice, int width, int height, int fps, int bitrateBps,
     if (st != NV_ENC_SUCCESS) { SetApiError(c, "nvEncCreateBitstreamBuffer", st); Nvenc_Close(c); return -8; }
     c->bitstream = buffer.bitstreamBuffer;
 
+    char option[2];
+    if (GetEnvironmentVariableA("CLIPPY_PROFILE", option, sizeof(option)) == 1 && option[0] == '1')
+    {
+        c->profile = (NvencProfile*)calloc(1, sizeof(NvencProfile));
+        if (c->profile) QueryPerformanceFrequency(&c->profile->frequency);
+    }
+
     *ppOut = c;
     return 0;
 }
@@ -402,7 +462,10 @@ static int EnsureRegistered(NvencContext* c, void* pD3DTexture)
     rp.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
     rp.resourceToRegister = tex;
 
+    LARGE_INTEGER start;
+    if (c->profile) QueryPerformanceCounter(&start);
     NVENCSTATUS st = c->api.nvEncRegisterResource(c->encoder, &rp);
+    if (c->profile) RecordCall(c->profile, &c->profile->registration, start);
     if (st != NV_ENC_SUCCESS) { SetApiError(c, "nvEncRegisterResource", st); return -20; }
 
     c->registered = rp.registeredResource;
@@ -427,7 +490,10 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t ts,
     memset(&map, 0, sizeof(map));
     map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
     map.registeredResource = c->registered;
+    LARGE_INTEGER start;
+    if (c->profile) QueryPerformanceCounter(&start);
     NVENCSTATUS st = c->api.nvEncMapInputResource(c->encoder, &map);
+    if (c->profile) RecordCall(c->profile, &c->profile->map, start);
     if (st != NV_ENC_SUCCESS) { SetApiError(c, "nvEncMapInputResource", st); return -21; }
 
     NV_ENC_PIC_PARAMS pic;
@@ -446,7 +512,9 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t ts,
     // counts pictures, and on a still screen sixty pictures can take minutes to arrive.
     if (forceIdr) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
 
+    if (c->profile) QueryPerformanceCounter(&start);
     st = c->api.nvEncEncodePicture(c->encoder, &pic);
+    if (c->profile) RecordCall(c->profile, &c->profile->encode, start);
     if (st != NV_ENC_SUCCESS)
     {
         c->api.nvEncUnmapInputResource(c->encoder, map.mappedResource);
@@ -469,7 +537,9 @@ int Nvenc_EncodeTexture(NvencContext* c, void* pD3DTexture, int64_t ts,
         lock.outputBitstream = out;   // [in]: the buffer belonging to the frame just submitted
         lock.doNotWait = 0;
 
+        if (c->profile) QueryPerformanceCounter(&start);
         st = c->api.nvEncLockBitstream(c->encoder, &lock);
+        if (c->profile) RecordCall(c->profile, &c->profile->lock, start);
         if (st == NV_ENC_SUCCESS)
         {
             if (lock.bitstreamSizeInBytes > 0 && (int)lock.bitstreamSizeInBytes <= maxOutSize)
@@ -513,5 +583,13 @@ void Nvenc_Close(NvencContext* c)
     if (c->bitstream) c->api.nvEncDestroyBitstreamBuffer(c->encoder, c->bitstream);
     if (c->encoder) c->api.nvEncDestroyEncoder(c->encoder);
     if (c->dll) FreeLibrary(c->dll);
+    if (c->profile)
+    {
+        ReportCalls(c->profile, "register", &c->profile->registration);
+        ReportCalls(c->profile, "map", &c->profile->map);
+        ReportCalls(c->profile, "encode", &c->profile->encode);
+        ReportCalls(c->profile, "lock", &c->profile->lock);
+        free(c->profile);
+    }
     free(c);
 }
