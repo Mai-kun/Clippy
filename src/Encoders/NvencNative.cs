@@ -46,6 +46,26 @@ internal static unsafe partial class NvencNative
     [LibraryImport(Library)]
     private static partial int Nvenc_BridgeVersion();
 
+    // Keep in sync with FrameProfile in clippy_nvenc.c. Durations and the
+    // absolute submission/availability timestamps use Stopwatch's QPC units.
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FrameProfile
+    {
+        internal long Unregister, Register, Map, Encode, Lock, Unlock, Unmap;
+        internal long SubmitAt, ReadyAt, LockCycles, Attempts;
+    }
+
+    [LibraryImport(Library)]
+    private static partial int Nvenc_GetFrameProfile(void* context, FrameProfile* frame, int size);
+
+    // Only call on bridge v2 or later, from the thread that owns the session.
+    internal static bool TryGetFrameProfile(void* context, out FrameProfile frame)
+    {
+        frame = default;
+        fixed (FrameProfile* p = &frame)
+            return Nvenc_GetFrameProfile(context, p, sizeof(FrameProfile)) != 0;
+    }
+
     private static string LastError()
     {
         var p = Nvenc_LastError();
@@ -182,6 +202,10 @@ internal static unsafe class NvencNativeSpike
         var outBuf = new byte[8 * 1024 * 1024];
         int totalBytes = 0, framesOut = 0, keyframes = 0, emptyFrames = 0;
         bool forcedIdrHonoured = false;
+        bool checkTiming = NvencNative.BridgeVersion() >= 2 &&
+            Environment.GetEnvironmentVariable("CLIPPY_PROFILE") == "1" &&
+            Environment.GetEnvironmentVariable("CLIPPY_LATENCY") == "1";
+        long previousReady = 0;
 
         // Reused across frames: a per-frame allocation here would put GC pauses in the middle of the
         // timing the encoder is being measured on.
@@ -213,6 +237,20 @@ internal static unsafe class NvencNativeSpike
                 return false;
             }
             if (written == 0) { emptyFrames++; continue; }
+
+            if (checkTiming)
+            {
+                if (!NvencNative.TryGetFrameProfile(ctx, out var frame) ||
+                    frame.SubmitAt < previousReady || frame.ReadyAt < frame.SubmitAt || frame.Attempts < 1 ||
+                    frame.Encode + frame.Lock > frame.ReadyAt - frame.SubmitAt ||
+                    (i > 0 && (frame.Register != 0 || frame.Unregister != 0)))
+                {
+                    Console.WriteLine($"[FAIL] frame {i}: invalid native timing or repeated texture registration");
+                    NvencNative.Close(ctx);
+                    return false;
+                }
+                previousReady = frame.ReadyAt;
+            }
 
             framesOut++;
             totalBytes += written;

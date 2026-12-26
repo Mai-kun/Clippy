@@ -30,6 +30,11 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
     private int failedPictures;
     private static bool oldBridgeReported;
 
+    // Set before the profiling run. Read the session's last measurement under
+    // the same capture lock as Encode, before another picture can replace it.
+    internal static Action<NvencNative.FrameProfile>? FrameMeasured { get; set; }
+    private readonly bool measureFrames = FrameMeasured != null && NvencNative.BridgeVersion() >= 2;
+
     /// <summary>One bad picture is noise; a second of them in a row is a dead encoder session.</summary>
     private const int MaxFailedPictures = 60;
 
@@ -190,6 +195,8 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
                 written = NvencNative.Encode(context, (void*)texture.NativePointer, ts,
                                              dst, frameBytes.Length, &isKey, forceIdr);
             }
+            if (measureFrames && NvencNative.TryGetFrameProfile(context, out var frame))
+                FrameMeasured?.Invoke(frame);
 
             if (written == 0 && NvencNative.ErrorText.Contains("does not fit") && frameBytes.Length < 16 * 1024 * 1024)
             {
