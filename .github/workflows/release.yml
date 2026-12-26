@@ -301,7 +301,7 @@ jobs:
           mkdir -p pkg
           cp publish-linux/Clippy pkg/Clippy
           cp src/native-linux/target/release/libclippy_linux.so pkg/libclippy_linux.so
-          cp config.example.json LICENSE THIRD-PARTY-NOTICES.md pkg/
+          cp config.example.json LICENSE THIRD-PARTY-NOTICES.md publish-linux/THIRD-PARTY-NOTICES-DOTNET.txt pkg/
           cp installer/linux/install.sh pkg/install.sh
           cp installer/linux/uninstall.sh pkg/uninstall.sh
           chmod +x pkg/Clippy pkg/install.sh pkg/uninstall.sh pkg/libclippy_linux.so
