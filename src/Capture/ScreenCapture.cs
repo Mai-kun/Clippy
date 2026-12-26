@@ -648,7 +648,7 @@ internal sealed partial class ScreenCapture : IDisposable
     private void StopEncoders()
     {
         // Under the lock that every picture is encoded under, so that none is on its way into the encoder.
-        lock (sync)
+        using (new CaptureSync(sync, SyncOperation.Shutdown))
         {
             disposed = true;
             encoder?.Dispose();
@@ -684,7 +684,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
     private void OnFrameArrivedCore()
     {
-        lock (sync)
+        using (new CaptureSync(sync, SyncOperation.Wgc))
         {
             // Not the sender: that one can have been closed while this waited for the lock.
             if (disposed || framePool is not { } pool)
@@ -878,7 +878,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         try
         {
-            lock (sync)
+            using (new CaptureSync(sync, SyncOperation.Health))
             {
                 if (disposed || stopped.IsSet)
                     return;
@@ -948,6 +948,7 @@ internal sealed partial class ScreenCapture : IDisposable
                 : problem is { } reason ? $"Clippy - not recording: {reason}"
                 : "Clippy - recording");
             if (ReplayProfile.Enabled) SampleReplay();
+            if (CaptureTrace.Enabled) CaptureTrace.Drain();
             Volatile.Write(ref healthCheckRunning, 0);
         }
     }
@@ -958,7 +959,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     private void Recover()
     {
-        lock (sync)
+        using (new CaptureSync(sync, SyncOperation.RecoverClose))
         {
             // The teardown closes the capture as well, and it does not take the lock for that.
             if (disposed)
@@ -976,7 +977,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         // Outside the lock: this sleeps between its own tries while the display settles.
         var target = CaptureInterop.CreateItemForPrimaryMonitor(out var monitor);
-        lock (sync)
+        using (new CaptureSync(sync, SyncOperation.RecoverOpen))
         {
             if (disposed || stopped.IsSet)
                 return;
@@ -1014,7 +1015,8 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         // Whoever has the lock is encoding a new picture or rebuilding the capture. The next check is near.
         if (ReplayProfile.Enabled) Interlocked.Increment(ref repeatChecks);
-        if (!Monitor.TryEnter(sync))
+        using var scope = new CaptureSync(sync, SyncOperation.Repeat);
+        if (!scope.Entered)
         {
             if (ReplayProfile.Enabled) Interlocked.Increment(ref repeatBusy);
             return;
@@ -1037,10 +1039,6 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             // An exception out of a timer ends the process. A device that is gone is found by the health check.
             Console.WriteLine($"[wgc] the still picture was not repeated ({ex.GetType().Name}: {ex.Message}).");
-        }
-        finally
-        {
-            Monitor.Exit(sync);
         }
     }
 
@@ -1502,7 +1500,7 @@ internal sealed partial class ScreenCapture : IDisposable
             }
 
             capture.Sink = opened.Write;
-            lock (sync)
+            using (new CaptureSync(sync, SyncOperation.Audio))
             {
                 if (disposed)
                     return;
