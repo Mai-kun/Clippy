@@ -374,13 +374,13 @@ internal sealed class LinuxAudioPipeline : IDisposable
         };
         // Input options precede the -i they apply to; with two inputs each carries its own
         // queue size.
-        foreach (var argument in new[]
-        {
-            "-hide_banner", "-loglevel", "debug", "-y",
+        foreach (var argument in (string[])
+        [
+            .. FfmpegArguments.Logging, "-y",
             "-f", "pulse",
             "-thread_queue_size", "1024",
             "-i", input,
-        })
+        ])
         {
             startInfo.ArgumentList.Add(argument);
         }

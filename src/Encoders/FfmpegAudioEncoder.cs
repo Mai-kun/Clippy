@@ -63,7 +63,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         bytesPerSampleFrame = format.BlockAlign;
         ffmpeg = new FfmpegProcess("Audio",
         [
-            "-hide_banner", "-loglevel", "info", "-nostats",
+            .. FfmpegArguments.Logging,
             "-thread_queue_size", "1024",
             .. format.FormatArguments,
             "-i", "-",

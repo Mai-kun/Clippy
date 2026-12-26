@@ -28,6 +28,7 @@ internal static partial class LinuxSelfTest
         failures += Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
         failures += Check("overlay: a card is shown, also after the X server was started again", OverlayCard);
         failures += Check("sound: only the copy of the built-in one is deleted after playing", SoundFiles);
+        failures += Check("video: the encoders on the CPU give a picture back at once", SoftwareEncodersKeepUp);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
@@ -99,6 +100,85 @@ internal static partial class LinuxSelfTest
         {
             Directory.Delete(folder, recursive: true);
         }
+    }
+
+    /// <summary>
+    /// A clip is cut from the pictures that have left the encoder, and a still screen has one picture a
+    /// second: an encoder that keeps ten in hand is ten seconds behind.
+    /// </summary>
+    private static string? SoftwareEncodersKeepUp()
+    {
+        const int width = 640, height = 360, pictures = 30;
+        // Two in the encoder, and the newest one in the parser, which cannot tell yet that it is whole.
+        const int expected = pictures - 3;
+        foreach (var (encoder, hevc) in new[] { ("libx264", false), ("libx265", true) })
+        {
+            Process ffmpeg;
+            try
+            {
+                ffmpeg = Process.Start(new ProcessStartInfo(FfmpegLocator.Executable,
+                [
+                    "-hide_banner", "-loglevel", "error",
+                    "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{width}x{height}", "-framerate", "60", "-i", "pipe:0",
+                    .. FfmpegArguments.Codec(encoder, 6), .. FfmpegArguments.KeyframeEverySecond, "-vf", FfmpegArguments.ToYuv,
+                    "-f", hevc ? "hevc" : "h264", "pipe:1",
+                ])
+                {
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                })!;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine("[SKIP] there is no ffmpeg here");
+                return null;
+            }
+
+            using (ffmpeg)
+            {
+                var errors = ffmpeg.StandardError.ReadToEndAsync();
+                var got = 0;
+                var reader = Task.Run(() =>
+                {
+                    var parser = new AnnexBParser(hevc);
+                    var buffer = new byte[8 * 1024];
+                    while (ffmpeg.StandardOutput.BaseStream.Read(buffer) is > 0 and var read)
+                    {
+                        parser.Append(buffer.AsSpan(0, read), 0, (nal, _, _) =>
+                        {
+                            if (AnnexBParser.IsPicture(nal, hevc))
+                                Interlocked.Increment(ref got);
+                        });
+                    }
+                });
+                try
+                {
+                    var picture = new byte[width * height * 4];
+                    for (var i = 0; i < pictures; i++)
+                    {
+                        Array.Fill(picture, (byte)(i * 8));
+                        ffmpeg.StandardInput.BaseStream.Write(picture);
+                    }
+                    ffmpeg.StandardInput.BaseStream.Flush();
+                }
+                catch (IOException)
+                {
+                    // It has ended, and its own words say more than this exception.
+                }
+                SpinWait.SpinUntil(() => Volatile.Read(ref got) >= expected || ffmpeg.HasExited, 10_000);
+                var ended = ffmpeg.HasExited;
+                ffmpeg.Kill();
+                reader.Wait();
+                if (ended && errors.Result.Contains("Unknown encoder"))
+                    Console.WriteLine($"[SKIP] this ffmpeg has no {encoder}");
+                else if (ended)
+                    return $"{encoder} ended: {errors.Result.Trim()}";
+                else if (got < expected)
+                    return $"{encoder} gave back {got} of {pictures} pictures";
+            }
+        }
+        return null;
     }
 
     /// <summary>

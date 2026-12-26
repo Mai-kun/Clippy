@@ -311,7 +311,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         sourceWidth &= ~1;
         sourceHeight &= ~1;
         var encoderName = DesiredFfmpegEncoder(config);
-        if (!IsSoftware(encoderName) && !FfmpegCanEncode(encoderName, config.VideoBitrateMbps))
+        if (!FfmpegArguments.IsSoftware(encoderName) && !FfmpegCanEncode(encoderName, config.VideoBitrateMbps))
         {
             var failed = encoderName;
             encoderName = SoftwareEncoder(IsHevc);
@@ -358,9 +358,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         return true;
     }
 
-    private static bool IsSoftware(string encoderName) =>
-        encoderName.StartsWith("libx", StringComparison.OrdinalIgnoreCase);
-
     /// <summary>
     /// Encodes one black picture of the real size with the real arguments and throws it away. That
     /// ffmpeg was built with NVENC says nothing about this machine having an NVIDIA GPU. Asked on
@@ -381,8 +378,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{sourceWidth}x{sourceHeight}", "-i", "/dev/zero",
             "-frames:v", "1",
         }
-        .Concat(CodecArguments(encoderName, bitrateMbps))
-        .Concat(["-vf", ToYuv, "-f", "null", "-"]))
+        .Concat(FfmpegArguments.Codec(encoderName, bitrateMbps))
+        .Concat(["-vf", FfmpegArguments.ToYuv, "-f", "null", "-"]))
         {
             startInfo.ArgumentList.Add(argument);
         }
@@ -739,22 +736,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             RedirectStandardError = true,
             RedirectStandardOutput = true,
         };
-        foreach (var argument in new[]
-        {
-            "-hide_banner", "-loglevel", "debug", "-y",
-            "-f", "x11grab", "-framerate", "60", "-i", DirectDisplay,
-            "-an", "-fps_mode", "passthrough",
-        }
-        .Concat(CodecArguments(encoderName, config.VideoBitrateMbps))
-        .Concat(new[]
-        {
-            "-force_key_frames", "expr:gte(t,n_forced*1)",
-            "-vf", ToYuv,
-            "-f", IsHevc ? "hevc" : "h264", "pipe:1",
-        }))
-        {
+        string[] input = ["-f", "x11grab", "-framerate", "60", "-i", DirectDisplay];
+        foreach (var argument in FfmpegArgumentsFor(input, encoderName, config.VideoBitrateMbps))
             startInfo.ArgumentList.Add(argument);
-        }
 
         try
         {
@@ -822,9 +806,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             RedirectStandardError = true,
             RedirectStandardOutput = true,
         };
-        foreach (var argument in new[]
-        {
-            "-hide_banner", "-loglevel", "debug", "-y",
+        string[] input =
+        [
             "-f", "rawvideo", "-pix_fmt", "bgra",
             "-s", $"{sourceWidth}x{sourceHeight}",
             // All input options precede the -i they apply to. Same wallclock-PTS policy as the
@@ -834,21 +817,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             "-thread_queue_size", "1024",
             "-framerate", Framerate.ToString("F3", CultureInfo.InvariantCulture),
             "-i", fifo,
-            "-an", "-fps_mode", "passthrough",
-        }
-        .Concat(CodecArguments(encoderName, bitrateMbps))
-        .Concat(new[]
-        {
-            // Keyframe every second, forced by wallclock time so the GOP lands at a predictable
-            // interval regardless of the delivered frame rate. -forced-idr is REQUIRED for nvenc
-            // and unknown to libx*, mirroring the Windows argument list exactly.
-            "-force_key_frames", "expr:gte(t,n_forced*1)",
-            "-vf", ToYuv,
-            "-f", IsHevc ? "hevc" : "h264", "pipe:1",
-        }))
-        {
+        ];
+        foreach (var argument in FfmpegArgumentsFor(input, encoderName, bitrateMbps))
             startInfo.ArgumentList.Add(argument);
-        }
 
         try
         {
@@ -867,35 +838,17 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         }
     }
 
-    /// <summary>
-    /// 4:2:0 with the colours of HD video, and a label that says so. Left to itself ffmpeg uses the older
-    /// matrix of SD video without a word about it, and players that take HD for granted show other colours.
-    /// </summary>
-    private const string ToYuv = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p," +
-        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
-
-    /// <summary>The Windows encoder's rate-control arguments, verbatim in structure.</summary>
-    private static IEnumerable<string> CodecArguments(string encoderName, int bitrateMbps)
-    {
-        var isSoftware = encoderName.StartsWith("libx", StringComparison.OrdinalIgnoreCase);
-        if (isSoftware)
-        {
-            // ultrafast and CRF-only, for the same reason as on Windows: a real-time recorder cannot
-            // afford a slow preset, and a CRF target IS the quality setting -- adding -b:v on top
-            // of it would only fight it.
-            //
-            // -bf 0 is for libx265, whose ultrafast still uses B-frames: they come out in decoding
-            // order, and stamped with their arrival they would be shown in that order too.
-            return ["-c:v", encoderName, "-preset", "ultrafast", "-crf", "20", "-bf", "0"];
-        }
-
-        return
-        [
-            "-c:v", encoderName, "-preset", "p1", "-b:v", $"{bitrateMbps}M",
-            "-maxrate", $"{bitrateMbps * 1.5:F0}M", "-bufsize", $"{bitrateMbps * 2}M",
-            "-forced-idr", "1",
-        ];
-    }
+    /// <summary>What ffmpeg makes of its input is the same wherever that comes from.</summary>
+    private string[] FfmpegArgumentsFor(string[] input, string encoderName, int bitrateMbps) =>
+    [
+        .. FfmpegArguments.Logging, "-y",
+        .. input,
+        "-an", "-fps_mode", "passthrough",
+        .. FfmpegArguments.Codec(encoderName, bitrateMbps),
+        .. FfmpegArguments.KeyframeEverySecond,
+        "-vf", FfmpegArguments.ToYuv,
+        "-f", IsHevc ? "hevc" : "h264", "pipe:1",
+    ];
 
     /// <summary>
     /// Reads the stdout of ffmpeg or gst on a background thread, splits it into NAL units and pushes each
