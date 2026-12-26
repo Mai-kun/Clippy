@@ -7,6 +7,7 @@ namespace Clippy;
 // little-endian <ii6q, timestamps in QPC ticks. See tools/capture-latency.py.
 internal static partial class CaptureTrace
 {
+#if WINDOWS
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct Entry(int Kind, int Tid, long Start, long End, long A, long B, long C, long D);
 
@@ -38,7 +39,6 @@ internal static partial class CaptureTrace
         }
     }
 
-#if WINDOWS
     internal static void Start()
     {
         buffer = new Buffer();
@@ -91,5 +91,8 @@ internal static partial class CaptureTrace
             }
         }
     }
+#else
+    internal static bool Enabled => false;
+    internal static void Write(int kind, long start, long end, long a = 0, long b = 0, long c = 0, long d = 0) { }
 #endif
 }
