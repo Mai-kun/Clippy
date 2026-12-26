@@ -22,6 +22,39 @@ internal static class PacketBufferPool
     internal const int MaxCachedBytes = 16 * 1024 * 1024;
     private static readonly Stack<byte[]>[] Buckets = new Stack<byte[]>[BucketCount];
     private static int cachedBytes;
+    private static PoolCounters counters;
+
+    // Lifetime counters, including across trims. Bucket ranges use array length, not payload.
+    internal struct PoolCounters
+    {
+        internal long Rents, Hits, AllocatedBytes;
+        internal long Small, Medium, BigRents;
+        internal long Large, VeryLarge;
+        internal long Returns, CachedReturns;
+
+        internal void Rent(int size, bool hit)
+        {
+            Rents++;
+            if (size <= 4096) Small++;
+            else if (size <= 65536) Medium++;
+            else if (size > 524288) BigRents++;
+
+            if (hit)
+            {
+                Hits++;
+                return;
+            }
+            AllocatedBytes += size;
+            // Count requests above these thresholds, without assuming GC heap placement.
+            if (size >= 85000) Large++;
+            if (size > 524288) VeryLarge++;
+        }
+    }
+
+    internal static PoolCounters Profile
+    {
+        get { lock (Buckets) return counters; }
+    }
 
     internal static int CachedBytes
     {
@@ -50,8 +83,10 @@ internal static class PacketBufferPool
             if (bucketIndex >= 0 && Buckets[bucketIndex].TryPop(out var rented))
             {
                 cachedBytes -= rented.Length;
+                if (ReplayProfile.Enabled) counters.Rent(bucketSize, hit: true);
                 return rented;
             }
+            if (ReplayProfile.Enabled) counters.Rent(bucketSize, hit: false);
         }
 
         return new byte[bucketSize];
@@ -79,10 +114,13 @@ internal static class PacketBufferPool
 
         lock (Buckets)
         {
+            // Only arrays eligible for caching reach this point.
+            if (ReplayProfile.Enabled) counters.Returns++;
             if (cachedBytes + buffer.Length > MaxCachedBytes || Buckets[bucketIndex].Count >= maxCount)
                 return;
             Buckets[bucketIndex].Push(buffer);
             cachedBytes += buffer.Length;
+            if (ReplayProfile.Enabled) counters.CachedReturns++;
         }
     }
 

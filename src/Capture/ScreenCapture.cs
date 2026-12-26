@@ -630,11 +630,14 @@ internal sealed partial class ScreenCapture : IDisposable
             // unhandled and ends the process, exactly as it would in the frame callback. Guarded
             // here rather than inside ExportClip, which returns null for its own expected refusals
             // and should not have to know who called it.
+            var exportPeriod = ReplayProfile.Enabled && Environment.GetCommandLineArgs().Contains("--stress-exports")
+                ? TimeSpan.FromSeconds(duration?.TotalSeconds >= 1200 ? 300 : 50)
+                : Timeout.InfiniteTimeSpan;
             using var midExport = exportAtSeconds is { } at
-                ? new Timer(_ => TimedExport(), null, TimeSpan.FromSeconds(at), Timeout.InfiniteTimeSpan)
+                ? new Timer(_ => TimedExport(), null, TimeSpan.FromSeconds(at), exportPeriod)
                 : null;
             using var longExport = ReplayProfile.Enabled && exportAtSeconds is { } first
-                ? new Timer(_ => TimedExport(config.LongClipSeconds), null, TimeSpan.FromSeconds(first + 20), Timeout.InfiniteTimeSpan)
+                ? new Timer(_ => TimedExport(config.LongClipSeconds), null, TimeSpan.FromSeconds(first + 20), exportPeriod)
                 : null;
             using var memoryTrimTimer = new Timer(_ => BackgroundMemoryTrim(), null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
 

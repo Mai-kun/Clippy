@@ -11,19 +11,24 @@ param(
     [switch]$NoAudio,
     [switch]$Microphone,
     [switch]$Export,
+    [switch]$StressExports,
+    [switch]$KeepClips,
     [switch]$NoGpu,
     [ValidateRange(500,5000)][int]$IntervalMs = 1000
 )
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $OutDir) { throw 'Use an unused output directory.' }
-if ($Microphone -and ($NoAudio -or $Export -or $Mode -eq 'reference')) { throw 'Microphone comparison requires audio and no exports.' }
+if ($StressExports -and ($Export -or $Mode -eq 'reference' -or $Seconds -notin 350,1800)) { throw 'Use -StressExports with 350 or 1800 seconds, without -Export.' }
+if ($KeepClips -and !$StressExports) { throw 'Use -KeepClips only for export stress validation.' }
+if ($Microphone -and ($NoAudio -or $Export -or $StressExports -or $Mode -eq 'reference')) { throw 'Microphone comparison requires audio and no exports.' }
 if ($Export -and ($Seconds -lt 380 -or $Mode -eq 'reference')) { throw 'Exports require at least 380 seconds of capture.' }
 $dir = (New-Item -ItemType Directory -Path $OutDir).FullName
 $before = @(Get-Process Clippy -ErrorAction SilentlyContinue | ForEach-Object Id)
 $target = $ReferencePid
 $meta = [ordered]@{
     start_utc=[DateTime]::UtcNow.ToString('o'); mode=$Mode; seconds=$Seconds; codec=$Codec
-    audio=!$NoAudio; microphone=[bool]$Microphone; exports=[bool]$Export; interval_ms=$IntervalMs; gpu=!$NoGpu
+    audio=!$NoAudio; microphone=[bool]$Microphone; exports=($Export -or $StressExports); interval_ms=$IntervalMs; gpu=!$NoGpu
+    stress=[bool]$StressExports
     existing_pids=$before; target_pid=$target
 }
 $run = $null
@@ -54,6 +59,7 @@ try {
         $options = @('--record',"$Seconds",'--debug','--profile-replay')
         if (!$NoAudio) { $options += '--audio' }
         if ($Export) { $options += @('--export-at=330','--export-dur=30') }
+        if ($StressExports) { $options += @('--export-at=210','--export-dur=30','--stress-exports') }
         $child = Start-Process -FilePath "$run/Clippy.exe" -WorkingDirectory $run -WindowStyle Hidden -PassThru `
             -ArgumentList $options -RedirectStandardOutput "$run/stdout" -RedirectStandardError "$run/stderr" `
             -Environment @{ TEMP=$run; TMP=$run; CLIPPY_PROFILE='1' }
@@ -68,7 +74,7 @@ try {
         & "$PSScriptRoot/trace-clippy.ps1" -ProcId $target -Out "$dir/start-threads.csv"
         & "$PSScriptRoot/memory-clippy.ps1" -ProcId $target -Out "$dir/start-va.csv"
     }
-    $sampleFor = if ($child) { [Math]::Max(1,$Seconds - 16) } else { $Seconds }
+    $sampleFor = if ($StressExports) { $Seconds - 12 } elseif ($child) { [Math]::Max(1,$Seconds - 16) } else { $Seconds }
     & "$PSScriptRoot/watch-clippy.ps1" -ProcId $target -Seconds $sampleFor -Out "$dir/monitor.csv" `
         -IntervalMs $IntervalMs -ThreadCsv "$dir/threads.csv" -NoGpu:$NoGpu
     if ($target -and $Seconds -gt 30 -and (!$child -or !$child.HasExited)) {
@@ -82,6 +88,7 @@ try {
         if (!$samples.Count -or $child.ExitCode) { throw "Profiler failed, exit $($child.ExitCode)" }
         @('utc,elapsed,received,admitted,skipped,encoded,repeated,repeat_checks,repeat_busy,video_packets,audio_packets,callbacks,payload,allocated,pool,pending,video_queue_peak,audio_queue_peak,spool_bytes,spool_writes,alloc_total,heap,gen0,gen1,gen2,pause_ms,contentions,video_depth') + $samples | Set-Content "$dir/replay.csv"
         @('utc,seconds,stage,ms,ws,private,peak_ws,alloc_total,heap,pause_ms') + @($lines -match '^\[export\] ' -replace '^\[export\] ','') | Set-Content "$dir/export.csv"
+        @('utc,elapsed,index,generation,concurrent,compacted,pause1_ms,pause2_ms,rents,hits,new_bytes,small,medium,big,large_alloc,very_large_alloc,returns,cached_returns,max_gap_ms,gaps') + @($lines -match '^\[memory\] ' -replace '^\[memory\] ','') | Set-Content "$dir/memory.csv"
         $native = @(Get-Content "$run/stderr" | Where-Object { $_ -match '^\[nvenc-profile\]' })
         @('stage,calls,mean_us,p50_us,p95_us,p99_us,max_us,overflow') + @($native | ForEach-Object {
             (($_ -split ' ' | Select-Object -Skip 1) -replace '^[^=]+=','') -join ','
@@ -99,6 +106,11 @@ try {
         $meta.spool_directory = Test-Path "$run/Clippy/spool"
         $meta.mp4_bytes = @(Get-ChildItem "$run/clips" -Filter '*.mp4' | Sort-Object Name | ForEach-Object Length)
         if (!$native.Count -or ($Export -and $meta.mp4_bytes.Count -ne 2)) { throw 'Missing NVENC data or exports.' }
+        if ($StressExports) {
+            $expected = if ($Seconds -eq 350) { 6 } else { 12 }
+            if ($meta.mp4_bytes.Count -ne $expected) { throw "Expected $expected exports, got $($meta.mp4_bytes.Count)." }
+            if ($KeepClips) { Copy-Item -LiteralPath "$run/clips" -Destination "$dir/clips" -Recurse }
+        }
     }
 } finally {
     $meta.end_utc = [DateTime]::UtcNow.ToString('o')
