@@ -243,14 +243,22 @@ int Nvenc_Open(void* pD3DDevice, int width, int height, int fps, int bitrateBps,
     // asked for 6000 bits/sec, which the driver refused as impossible for 1080p -- and that
     // refusal, not something about the presets, is what the long run of UNSUPPORTED_PARAM was.
     //
-    // maxBitRate is pinned to the same value as averageBitRate. Under CBR that is the honest
-    // reading of "4 Mbit/s": the ceiling and the target are the same number, so there is no
-    // headroom for the rate controller to spend. It used to be bitrateBps * 3 / 2, and a live
-    // run on 2026-10-01 measured what that actually costs: 4 Mbit/s produced 6.39 and
-    // 10 Mbit/s produced 16.01 -- a flat x1.60 overshoot, reproduced at both settings.
-    config->rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+    // VBR with room for half as much again, and a floor under the QP. Under plain CBR a picture that
+    // hardly changes was refined far beyond what anybody can see, and the next keyframe found the budget
+    // spent: on a page that is scrolled and stops, keyframes came out 3.5 dB worse than the picture before
+    // them on average and 6.7 dB at worst, a visible blink once a second. With the floor the bits wait for
+    // the keyframe, and with the headroom it can use them; the drop is gone.
+    //
+    // The average holds: 6 Mbit/s gave 6.2 on pure noise and 6.5 in a game. It was the same headroom under
+    // CBR that wrote 1.6 times the bitrate. A high bitrate on easy content now stays below its setting,
+    // because nothing is left to improve. The Linux encoder in nvenc_cuda.c uses the same numbers.
+    config->rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
     config->rcParams.averageBitRate = (uint32_t)bitrateBps;
-    config->rcParams.maxBitRate = (uint32_t)bitrateBps;
+    config->rcParams.maxBitRate = (uint32_t)(bitrateBps * 1.5);
+    config->rcParams.enableMinQP = 1;
+    config->rcParams.minQP.qpIntra = 18;
+    config->rcParams.minQP.qpInterP = 20;
+    config->rcParams.minQP.qpInterB = 20;
     // One second of buffer, which is what the encoder expects for this mode, and matching
     // vbvInitialDelay so the first second is not spent filling an empty buffer. The old value
     // was bitrateBps / 2 -- half a second -- which is too tight to smooth a scene change and
