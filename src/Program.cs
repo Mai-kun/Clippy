@@ -308,7 +308,9 @@ if (args.FirstOrDefault() == "--record")
         : 60;
     // The clip is cut when the recording is over. It has to fit into memory for that and into the 4 GB of an
     // MP4 file, which a high bitrate reaches first; found out only then, the recording would be lost.
-    var longest = Math.Min(30 * 60, 30_000 / config.VideoBitrateMbps);
+    // The isolated replay profiler never saves the entire run. Its ring
+    // depth and individual export sizes remain independent of this timeout.
+    var longest = ReplayProfile.Enabled ? 3600 : Math.Min(30 * 60, 30_000 / config.VideoBitrateMbps);
     if (videoSeconds > longest)
     {
         Console.Error.WriteLine("--record saves one clip at the end. " +
