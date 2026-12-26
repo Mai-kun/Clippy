@@ -23,12 +23,18 @@ internal static class RingBufferSelfTest
         failures += Check("slice: honours the requested range", SliceRespectsRange);
         failures += Check("buffer: padding past Length never leaks", PaddingDoesNotLeak);
         failures += Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
+        failures += Check("buffer: oldest and newest time read during pushes", ConcurrentPushAndTimes);
         failures += Check("pool: fine-grained buckets minimize slack and reuse buffers", PacketBufferPoolReuseAndSlack);
         failures += Check("pool: trim drops cached buffers", PacketBufferPoolTrim);
         failures += Check("spool: evicted packets survive on disk and rejoin the head", SpoolRoundTripsEvictedPackets);
-    failures += Check("spool: segments older than the history limit are deleted", SpoolPrunesOldSegments);
-    failures += Check("spool: a longer clip setting deepens the history of a running recorder", SpoolHistoryFollowsSettings);
-    failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
+        failures += Check("spool: segments older than the history limit are deleted", SpoolPrunesOldSegments);
+        failures += Check("spool: a longer clip setting deepens the history of a running recorder", SpoolHistoryFollowsSettings);
+        failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
+        failures += Check("spool: the files are out of reach and go away by themselves", SpoolLeavesNothingBehind);
+        failures += Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
+        failures += Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
+        failures += Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);
+        failures += Check("limiter: 60 fps from every faster screen, and no burst after a pause", LimiterReachesTheFullRate);
 
         Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
         return failures;
@@ -57,6 +63,130 @@ internal static class RingBufferSelfTest
 
     private static byte[] Rented(int size = 64) => PacketBufferPool.Rent(size);
 
+    private static string? LimiterReachesTheFullRate()
+    {
+        const int Seconds = 60;
+        foreach (var hz in new[] { 30.0, 59.94, 60, 75, 100, 120, 144, 165, 240 })
+        foreach (var jitterMs in new[] { 0.0, 0.5, 1.5 })
+        {
+            var random = new Random(7);
+            var limiter = new FrameLimiter(1.0 / 60);
+            var admitted = new List<double>();
+            for (var i = 0; i < hz * Seconds; i++)
+            {
+                var at = 100 + i / hz + random.NextDouble() * jitterMs / 1000;
+                if (limiter.Admit(at))
+                    admitted.Add(at);
+            }
+
+            var fps = admitted.Count / (double)Seconds;
+            if (Math.Abs(fps - Math.Min(hz, 60)) > 0.5)
+                return $"{fps:F1} fps from a {hz} Hz screen with {jitterMs} ms of jitter";
+
+            // These two divide evenly, so the pictures have to be evenly spaced as well.
+            var longest = admitted.Zip(admitted.Skip(1), (a, b) => b - a).Max() * 1000;
+            if (hz is 120 or 240 && longest > 1000.0 / 60 + 2)
+                return $"{longest:F1} ms between two pictures from a {hz} Hz screen with {jitterMs} ms of jitter";
+        }
+
+        // Ten still seconds, then 1000 pictures a second: one early picture, and the usual distance again.
+        var paused = new FrameLimiter(1.0 / 60);
+        paused.Admit(100);
+        var after = Enumerable.Range(0, 1000).Count(ms => paused.Admit(110 + ms / 1000.0));
+        return after is >= 60 and <= 62 ? null : $"{after} pictures in the second after a pause";
+    }
+
+    private static string? RecoveryPauses()
+    {
+        // Attempts as soon as they are allowed, looked at ten times a second as the health check would.
+        static string Pauses(RecoveryBackoff backoff, ref double now, int attempts, bool withEncoder)
+        {
+            var pauses = new List<double>();
+            for (var i = 0; i < attempts; i++)
+            {
+                backoff.Begin(now);
+                if (!withEncoder)
+                    backoff.NoEncoder(now);
+                var started = now;
+                while (!backoff.Due(now))
+                    now += 0.1;
+                pauses.Add(Math.Round(now - started));
+            }
+
+            return string.Join(' ', pauses);
+        }
+
+        var backoff = new RecoveryBackoff();
+        var now = 100.0;
+        if (!backoff.Due(now) || backoff.Observe(now))
+            return "a healthy recorder has to wait, or hears that it is healthy again";
+
+        if (Pauses(backoff, ref now, 6, withEncoder: true) is var first && first != "1 2 4 8 10 10")
+            return $"pauses are {first}";
+
+        // Six attempts so far. An encoder that dies early, or pictures from before the attempt, change nothing.
+        backoff.Begin(now);
+        if (backoff.Observe(now - 1) || backoff.Observe(now + 9.9) || backoff.Attempts != 7 || backoff.Due(now + 9.9))
+            return "10 s without a dead encoder were not waited for";
+        if (!backoff.Observe(now + 10.1) || backoff.Attempts != 0 || !backoff.Due(now + 10.1))
+            return "the attempts still count after 10 s of pictures";
+        if (backoff.Observe(now + 11))
+            return "the end of the outage is reported twice";
+
+        now += 20;
+        var second = Pauses(backoff, ref now, 8, withEncoder: false);
+        return second == "1 2 4 8 16 32 60 60" ? null : $"pauses without any encoder are {second}";
+    }
+
+    /// <summary>
+    /// Called by a pushing thread: holds it until the slicing one has finished one more slice, so that
+    /// the two overlap however they are scheduled. The slicing thread has to be started first.
+    /// </summary>
+    private static void AwaitNextSlice(ref int slices, Thread slicer)
+    {
+        var before = Volatile.Read(ref slices);
+        while (Volatile.Read(ref slices) == before && slicer.IsAlive)
+            Thread.Yield();
+    }
+
+    /// <summary>
+    /// The export log and the memory trim read these while the drain thread pushes. The trim keeps
+    /// moving the list, and a read that lands in the middle of it is past the end of the list, or
+    /// returns a time the ring never held.
+    /// </summary>
+    private static string? ConcurrentPushAndTimes()
+    {
+        const int Packets = 400_000;
+        var ring = new RingBuffer(1.0, isVideo: true);
+        ring.Push(Rented(), 64, 1, true);
+        var pusher = new Thread(() =>
+        {
+            for (var i = 1; i < Packets; i++)
+                ring.Push(Rented(), 64, 1 + (i / Fps), i % 5 == 0);
+        });
+        pusher.Start();
+
+        string? error = null;
+        var reads = 0;
+        try
+        {
+            for (; pusher.IsAlive && error is null; reads++)
+            {
+                var oldest = ring.OldestSeconds;
+                var newest = ring.NewestSeconds;
+                var count = ring.Count;
+                if (oldest < 1 || newest < oldest || count is < 1 or > 32)
+                    error = $"{count} packets from {oldest} to {newest}";
+            }
+        }
+        catch (Exception ex)
+        {
+            error = $"a read failed with {ex.GetType().Name}";
+        }
+        pusher.Join();
+        return error ?? (reads < 1000 ? $"only {reads} reads overlapped, the test proves nothing" : null);
+    }
+
     /// <summary>
     /// One thread pushes continuously while another slices, which is what the live recorder does.
     /// Slice returns the ring's own StoredPacket objects, so a torn read here would show up as an
@@ -68,44 +198,18 @@ internal static class RingBufferSelfTest
         var ring = new RingBuffer(MaxSeconds, isVideo: true);
         var error = (string?)null;
         Exception? thrown = null;
-        using var cts = new CancellationTokenSource();
-
-        var pusher = new Thread(() =>
-        {
-            try
-            {
-                for (var i = 0; i < 20000; i++)
-                {
-                    ring.Push(Rented(), 64, i / Fps, i % 30 == 0);
-
-                    // Without a yield the pusher finishes before the slicer really gets going, and
-                    // the test passes while proving nothing. Yielding widens the overlap window.
-                    if (i % 8 == 0)
-                    {
-                        Thread.Yield();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                thrown = ex;
-            }
-        });
+        var slices = 0;
+        var pushed = false;
 
         var slicer = new Thread(() =>
         {
             try
             {
-                while (!pusher.IsAlive && !cts.IsCancellationRequested)
-                {
-                }
-
-                var slices = 0;
                 var seen = 0;
-                while (pusher.IsAlive)
+                while (!Volatile.Read(ref pushed))
                 {
                     var slice = ring.Slice(0, double.MaxValue);
-                    slices++;
+                    Interlocked.Increment(ref slices);
                     seen += slice.Count;
 
                     // Every returned packet must be readable and self-consistent. The ring owns these
@@ -126,10 +230,7 @@ internal static class RingBufferSelfTest
                     }
                 }
 
-                // A green result is worthless if the two threads never actually overlapped. Slice
-                // copies every packet, so it is far more expensive than it was and completes fewer
-                // times per push batch; a handful of full slices taken while the pusher is still
-                // running is already substantial overlap.
+                // A green result is worthless if the two threads never actually overlapped.
                 if (slices < 3 || seen < 1000)
                 {
                     error = $"slicer got {slices} slices / {seen} packets: no real overlap, test proves nothing";
@@ -141,11 +242,34 @@ internal static class RingBufferSelfTest
             }
         });
 
-        pusher.Start();
+        var pusher = new Thread(() =>
+        {
+            try
+            {
+                for (var i = 0; i < 20000; i++)
+                {
+                    ring.Push(Rented(), 64, i / Fps, i % 30 == 0);
+
+                    if (i % 8 == 0)
+                        Thread.Yield();
+                    if (i % 2000 == 1999)
+                        AwaitNextSlice(ref slices, slicer);
+                }
+            }
+            catch (Exception ex)
+            {
+                thrown = ex;
+            }
+            finally
+            {
+                Volatile.Write(ref pushed, true);
+            }
+        });
+
         slicer.Start();
+        pusher.Start();
         pusher.Join();
         slicer.Join();
-        cts.Cancel();
 
         if (thrown is not null)
         {
@@ -413,20 +537,14 @@ internal static class RingBufferSelfTest
     }
 
     /// <summary>
-    /// With 1 s segments and a 3 s history, 20 s of pushes must leave only the last few seconds on
-    /// disk: too wide a window means the spool grows without bound, too narrow a window means an
-    /// F9 export would silently lose its oldest seconds.
-    /// </summary>
-
-    /// <summary>
     /// A hybrid slice taken WHILE packets are being evicted is the only case where the same packet can
     /// appear in both tiers: Slice reads the RAM head, the ring trims in between, and the flush that
     /// follows puts the trimmed packet on disk. The merge has to drop one of the two, and the symptom
     /// of getting that wrong is a duplicated access unit in the clip -- which decodes as a stutter
     /// rather than as an error, so nothing else would ever notice.
     ///
-    /// The check is strict monotonicity of capture time: a duplicated packet repeats a timestamp and
-    /// fails it, and so does a merge that emits the RAM copy before an older disk copy.
+    /// The check is the distance between neighbours, exactly one frame: a duplicated packet, a lost one
+    /// and a merge that emits the RAM copy before an older disk copy all fail it.
     /// </summary>
     private static string? SpoolHybridSliceUnderEviction()
     {
@@ -436,41 +554,72 @@ internal static class RingBufferSelfTest
             using var spool = new DiskSpooler("concurrent", maxHistorySeconds: 190, directory: dir);
             var ring = new RingBuffer(maxSeconds: 2, isVideo: true) { OnEvicted = spool.Evict };
 
+            // Most of this window lives on disk while the head is still moving.
+            const double from = 10.0;
+            const double to = 90.0;
+            const int whole = (int)((to - from) * 60) + 1;
+
             string? error = null;
-            var pusher = new Thread(() =>
+            var rounds = 0;
+            var partial = 0;
+            var pushed = false;
+
+            string? Verify(List<StoredPacket> merged)
             {
-                for (var i = 0; i < 6000; i++)
-                    ring.Push(Rented(64), 64, i / 60.0, isKeyframe: i % 60 == 0);
-            });
+                for (var i = 1; i < merged.Count; i++)
+                {
+                    var previous = merged[i - 1].CaptureClockSeconds;
+                    var current = merged[i].CaptureClockSeconds;
+                    if (Math.Abs(current - previous - (1 / 60.0)) > 1e-9)
+                        return $"round {rounds}: packet {i} at {current:F4} s does not follow " +
+                               $"{previous:F4} s (duplicate, gap or out-of-order merge)";
+                }
+
+                return merged.Count > 0 && merged[0].CaptureClockSeconds != from
+                    ? $"round {rounds}: the slice starts at {merged[0].CaptureClockSeconds:F4} s instead of {from:F0} s"
+                    : null;
+            }
 
             var slicer = new Thread(() =>
             {
-                for (var round = 0; round < 40 && error is null; round++)
+                while (!Volatile.Read(ref pushed) && error is null)
                 {
-                    // A window wide enough that most of it lives on disk while the head is still moving.
-                    var merged = DiskSpooler.SliceHybrid(ring, spool, from: 10.0, to: 90.0);
-                    for (var i = 1; i < merged.Count; i++)
-                    {
-                        var previous = merged[i - 1].CaptureClockSeconds;
-                        var current = merged[i].CaptureClockSeconds;
-                        if (current <= previous)
-                        {
-                            error = $"round {round}: packet {i} at {current:F4} s does not follow " +
-                                    $"{previous:F4} s (duplicate or out-of-order merge)";
-                            break;
-                        }
-                    }
-
-                    Thread.Sleep(5);
+                    var merged = DiskSpooler.SliceHybrid(ring, spool, from, to);
+                    if (merged.Count is > 0 and < whole)
+                        partial++;
+                    error = Verify(merged);
+                    Interlocked.Increment(ref rounds);
                 }
             });
 
-            pusher.Start();
+            var pusher = new Thread(() =>
+            {
+                for (var i = 0; i < 6000; i++)
+                {
+                    ring.Push(Rented(64), 64, i / 60.0, isKeyframe: i % 60 == 0);
+                    if (i % 8 == 0)
+                        Thread.Yield();
+                    if (i % 500 == 499)
+                        AwaitNextSlice(ref rounds, slicer);
+                }
+
+                Volatile.Write(ref pushed, true);
+            });
+
             slicer.Start();
+            pusher.Start();
             pusher.Join();
             slicer.Join();
+            if (error is not null)
+                return error;
+            if (partial == 0)
+                return $"none of {rounds} slices was taken while the window filled up: test proves nothing";
+
+            var complete = DiskSpooler.SliceHybrid(ring, spool, from, to);
             ring.Clear();
-            return error;
+            return complete.Count != whole
+                ? $"{complete.Count} packets between {from:F0} and {to:F0} s, expected {whole}"
+                : Verify(complete);
         }
         finally
         {
@@ -483,6 +632,8 @@ internal static class RingBufferSelfTest
         var config = new ClippyConfig { ShortClipSeconds = 30, LongClipSeconds = 180 };
         if (DiskSpooler.ReplayHistorySeconds(config) != 190)
             return $"the default history is {DiskSpooler.ReplayHistorySeconds(config)} s, expected 190";
+        if (DiskSpooler.ReplayHistorySeconds(config, TimeSpan.FromMinutes(10)) != 610)
+            return "a recording of ten minutes does not keep ten minutes";
 
         var dir = TestSpoolDirectory();
         try
@@ -509,6 +660,169 @@ internal static class RingBufferSelfTest
         }
     }
 
+    /// <summary>
+    /// The disk is full for 20 s in the middle. Every clip before, during and after must run without a
+    /// hole up to the newest packet, and the history must grow again once there is space.
+    /// </summary>
+    private static string? SpoolSurvivesDiskFailure()
+    {
+        var dir = TestSpoolDirectory();
+        var logs = LogPaths.LogsDirectory;
+        LogPaths.LogsDirectory = Path.Combine(dir, "logs");
+        try
+        {
+            // The history limit is asked for in the middle of every write, which makes it the place to
+            // fail from.
+            var full = false;
+            using var spool = new DiskSpooler(
+                "failing", () => Volatile.Read(ref full) ? throw new IOException("disk full") : 190, dir, segmentSeconds: 10);
+            var ring = new RingBuffer(maxSeconds: 3, isVideo: true) { OnEvicted = spool.Evict };
+
+            for (var i = 0; i <= 120 * (int)Fps; i++)
+            {
+                var second = i / Fps;
+                if (second is 40 or 60)
+                {
+                    spool.Flush();
+                    Volatile.Write(ref full, second == 40);
+                }
+
+                var data = Rented(32);
+                data[0] = (byte)(i % 251);
+                ring.Push(data, 32, second, i % 30 == 0);
+                if (second is not (39 or 50 or 61 or 120))
+                    continue;
+
+                var clip = DiskSpooler.SliceHybrid(ring, spool, 0, 1000);
+                for (var k = 0; k < clip.Count; k++)
+                {
+                    var expected = i - (clip.Count - 1 - k);
+                    if (Math.Abs(clip[k].CaptureClockSeconds - (expected / Fps)) > 1e-9 || clip[k].Span[0] != (byte)(expected % 251))
+                        return $"the clip saved at {second} s is not whole: packet {k} of {clip.Count} is from {clip[k].CaptureClockSeconds:F3} s";
+                }
+
+                var length = clip[^1].CaptureClockSeconds - clip[0].CaptureClockSeconds;
+                var (least, most) = second switch { 39 => (39, 39), 120 => (45, 60), _ => (2, 3) };
+                if (length < least || length > most)
+                    return $"the clip saved at {second} s is {length:F1} s long, expected {least} to {most}";
+            }
+
+            ring.Clear();
+            var lines = File.ReadAllLines(Path.Combine(LogPaths.LogsDirectory, "update.log"));
+            return lines.Length == 1 ? null : $"{lines.Length} lines in the log for one full disk";
+        }
+        finally
+        {
+            LogPaths.LogsDirectory = logs;
+            TryDelete(dir);
+        }
+    }
+
+    /// <summary>
+    /// A still screen at its worst: a picture every 0.9 s and a keyframe only every 4.5 s, so the head
+    /// often holds less than the clip is long. The disk is stuck in its first write for the first half,
+    /// where a slice that asked for it would never return. Whatever the head lacks has to come from the
+    /// disk, so a slice always holds every picture of its window.
+    /// </summary>
+    private static string? ShortClipNeedsNoDisk()
+    {
+        var dir = TestSpoolDirectory();
+        using var stuck = new ManualResetEventSlim();
+        try
+        {
+            using var spool = new DiskSpooler("stuck", () => { stuck.Wait(); return 190; }, dir);
+            var ring = new RingBuffer(maxSeconds: 32, isVideo: true) { OnEvicted = spool.Evict };
+            string? error = null;
+            var covered = 0;
+            var shorter = 0;
+            var export = new Thread(() =>
+            {
+                for (var i = 0; i < 600 && error is null; i++)
+                {
+                    if (i == 300)
+                        stuck.Set();
+                    ring.Push(Rented(16), 16, i * 0.9, isKeyframe: i % 5 == 0);
+                    var from = (i * 0.9) - 30;
+                    if (from < 0 || (i < 300 && ring.OldestSeconds > from))
+                        continue;
+
+                    // 30 s hold 34 pictures, 0.9 s apart.
+                    var expected = Enumerable.Range(i - 33, 34).Select(n => n * 0.9).ToList();
+                    if (i < 300)
+                        covered++;
+                    else if (ring.OldestSeconds > expected[0])
+                        shorter++;
+                    var slice = DiskSpooler.SliceHybrid(ring, spool, from, i * 0.9);
+                    if (!slice.Select(p => p.CaptureClockSeconds).SequenceEqual(expected))
+                        error = $"at {i * 0.9:F1} s the slice has {slice.Count} pictures from " +
+                                $"{slice.FirstOrDefault()?.CaptureClockSeconds:F1} s, expected 34 from {expected[0]:F1} s";
+                }
+            })
+            { IsBackground = true };
+            export.Start();
+            var finished = export.Join(TimeSpan.FromSeconds(20));
+            stuck.Set();
+            ring.Clear();
+            if (!finished)
+                return "the clip waited for the disk";
+            return error ?? (covered > 0 && shorter > 0 ? null
+                : $"the head covered {covered} clips and was too short for {shorter}: test proves nothing");
+        }
+        finally
+        {
+            stuck.Set();
+            TryDelete(dir);
+        }
+    }
+
+    /// <summary>
+    /// The disk tail is a recording of the screen, so it must not outlive the recorder, however that
+    /// ends. The system deletes the files with their handles; closing them here is what it also does to
+    /// a process that is killed.
+    /// </summary>
+    private static string? SpoolLeavesNothingBehind()
+    {
+        var dir = TestSpoolDirectory();
+        try
+        {
+            using (var spool = new DiskSpooler("leftovers", maxHistorySeconds: 190, directory: dir, segmentSeconds: 1))
+            {
+                for (var i = 0; i < 5; i++)
+                    spool.Evict(new StoredPacket(Rented(16), 16, i, isKeyframe: true));
+                spool.Flush();
+                if (spool.ReadRange(0, 1000).Count != 5)
+                    return "the segments cannot be read back";
+
+                var files = Directory.GetFiles(dir);
+                if (files.Length != (OperatingSystem.IsWindows() ? 5 : 0))
+                    return $"{files.Length} files are visible while recording";
+                foreach (var file in files)
+                {
+                    try
+                    {
+                        File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete).Dispose();
+                        return "another program can open a segment";
+                    }
+                    catch (IOException)
+                    {
+                    }
+                }
+            }
+
+            var left = Directory.GetFiles(dir).Length;
+            return left == 0 ? null : $"{left} files are left behind";
+        }
+        finally
+        {
+            TryDelete(dir);
+        }
+    }
+
+    /// <summary>
+    /// With 1 s segments and a 3 s history, 20 s of pushes must leave only the last few seconds on
+    /// disk: too wide a window means the spool grows without bound, too narrow a window means an
+    /// F9 export would silently lose its oldest seconds.
+    /// </summary>
     private static string? SpoolPrunesOldSegments()
     {
         var dir = TestSpoolDirectory();

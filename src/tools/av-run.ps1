@@ -20,7 +20,6 @@ $clips = Join-Path (Split-Path $Exe) 'clips'
 $log = "$env:TEMP\avtest.log"
 
 "=== A/V test $(Get-Date -Format o) ===" | Set-Content $log
-Get-Process ffmpeg -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
 Start-Sleep 1
 
@@ -60,12 +59,11 @@ while ((Get-Date) -lt $deadline) {
 }
 "markers played: $markers" | Add-Content $log
 
-$rec.WaitForExit(30000) | Out-Null
+if (-not $rec.WaitForExit(30000)) { Stop-Process -Id $rec.Id -Force }
 "recording finished, exit=$($rec.ExitCode)" | Add-Content $log
 Get-Content $recLog -ErrorAction SilentlyContinue | Add-Content $log
 
 $form.Dispose()
-Get-Process ffmpeg -ErrorAction SilentlyContinue | Stop-Process -Force
 
 Get-ChildItem $clips -Filter '*.mp4' -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime | Select-Object -Last 3 Name, Length, LastWriteTime | Out-String | Add-Content $log

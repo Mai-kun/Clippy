@@ -1,11 +1,10 @@
 namespace Clippy;
 
 /// <summary>
-/// Everything Program.cs needs from the operating system in order to run. The Windows side
-/// (Graphics Capture, Media Foundation, WASAPI) keeps working exactly as before behind
-/// WindowsPlatformBackend; Linux starts as a placeholder shell behind LinuxPlatformBackend and
-/// gains PipeWire/Wayland capture later. Program.cs only ever sees this interface and the factory,
-/// so a platform must never leak a capture, encoder or UI type into the shared startup path.
+/// What Program.cs asks of the operating system in order to run: console and DPI setup, recording and
+/// the platform's own flags. Not everything goes through here: the instance lock, the presenter of
+/// --test-update-apply and the overlay probe differ too much between the two systems, and Program.cs
+/// picks them with #if.
 /// </summary>
 internal interface IPlatformBackend
 {
@@ -26,8 +25,7 @@ internal interface IPlatformBackend
 
     /// <summary>
     /// The recording path behind both the no-arguments launch (instant replay, runs until quit)
-    /// and --record. The options record carries exactly what ScreenCapture.RunVideo takes today,
-    /// decided in Program.cs from config.json plus the command line.
+    /// and --record.
     /// </summary>
     int RunVideo(PlatformRecordingOptions options);
 
@@ -38,7 +36,7 @@ internal interface IPlatformBackend
     int RunCaptureOnly(TimeSpan? duration);
 
     /// <summary>
-    /// Runs a platform-specific diagnostic flag (--smoke, --test-nvenc-native, --test-mft-*, --audio-probe).
+    /// Runs a platform-specific diagnostic flag (--smoke, --test-nvenc-native, --audio-probe).
     /// Returns its exit code with handled = true. When none of the platform flags is present, sets
     /// handled = false so Program.cs can keep parsing the cross-platform flags; a backend that
     /// cannot run a given flag reports that instead of pretending the flag does not exist.
@@ -47,18 +45,14 @@ internal interface IPlatformBackend
 }
 
 /// <summary>
-/// The command-line decision, made once in Program.cs and passed down. The field order mirrors
-/// the ScreenCapture.RunVideo parameter list it replaces, and OutputPath is already resolved by
-/// the caller (via <see cref="PlatformClipPath.ClipPath(string, System.DateTime)"/>), so the
-/// backends never invent file names themselves -- one naming scheme for the whole app.
+/// How to record, decided once in Program.cs from config.json plus the command line. OutputPath is
+/// already resolved by the caller (via <see cref="PlatformClipPath.ClipPath(string, System.DateTime)"/>).
 /// </summary>
 internal sealed record PlatformRecordingOptions(
     TimeSpan? Duration,
     string OutputPath,
     string EncoderName,
-    string FpsMode,
     bool WithAudio,
-    bool AudioCaptureOnly,
     bool Hotkeys,
     double? ExportAt,
     double? ExportDuration,

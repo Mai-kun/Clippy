@@ -4,7 +4,7 @@ namespace Clippy;
 
 /// <summary>
 /// The Windows implementation. It is a shell over the existing code paths, not a replacement: every
-/// method forwards to the same ScreenCapture / spike / probe entry points Program.cs used to call
+/// method forwards to the same ScreenCapture / self-test / probe entry points Program.cs used to call
 /// inline, so the capture and encoder stack behaves exactly as before this indirection existed.
 /// </summary>
 internal sealed class WindowsPlatformBackend : IPlatformBackend
@@ -57,32 +57,7 @@ internal sealed class WindowsPlatformBackend : IPlatformBackend
             : $"DPI: awareness not set (error {Marshal.GetLastWin32Error()}); layout assumes 96 DPI.");
     }
 
-    /// <summary>
-    /// Forwards to the unchanged ScreenCapture.RunVideo. When the caller supplies no output path the
-    /// default name is built through ScreenCapture.ClipPath, which owns the clip-name format -- no
-    /// second implementation of the naming scheme may appear on this platform.
-    /// </summary>
-    public int RunVideo(PlatformRecordingOptions options)
-    {
-        var outputPath = options.OutputPath;
-        if (string.IsNullOrEmpty(outputPath))
-            outputPath = ScreenCapture.ClipPath(
-                Path.Combine(AppContext.BaseDirectory, options.Config.OutputFolder), DateTime.Now);
-
-        return ScreenCapture.RunVideo(
-            options.Duration,
-            outputPath,
-            options.EncoderName,
-            options.FpsMode,
-            options.WithAudio,
-            options.AudioCaptureOnly,
-            options.Hotkeys,
-            options.ExportAt,
-            options.ExportDuration,
-            options.Config,
-            options.Tray,
-            options.Updated);
-    }
+    public int RunVideo(PlatformRecordingOptions options) => ScreenCapture.RunVideo(options);
 
     /// <summary>Forwards to the unchanged ScreenCapture.Run capture-only diagnostic.</summary>
     public int RunCaptureOnly(TimeSpan? duration) => ScreenCapture.Run(duration);
@@ -99,33 +74,14 @@ internal sealed class WindowsPlatformBackend : IPlatformBackend
         if (saveFlag is not null)
         {
             handled = true;
-            Console.WriteLine($"{saveFlag} needs a running Linux recorder listening on /tmp/clippy-ipc.sock; " +
-                "on Windows use the hotkeys instead.");
+            Console.WriteLine($"{saveFlag} is for a recorder that runs on Linux; on Windows use the hotkeys instead.");
             return 1;
-        }
-
-        if (args.Contains("--test-mft-video-wgc"))
-        {
-            handled = true;
-            return MfVideoPrototype.RunWithLiveCapture();
         }
 
         if (args.Contains("--test-nvenc-native"))
         {
             handled = true;
             return NvencNativeSpike.Run();
-        }
-
-        if (args.Contains("--test-mft-video"))
-        {
-            handled = true;
-            return MfVideoPrototype.Run();
-        }
-
-        if (args.Contains("--test-mft-audio"))
-        {
-            handled = true;
-            return MfAudioPrototype.Run();
         }
 
         if (args.Contains("--smoke"))

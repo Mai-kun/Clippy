@@ -21,9 +21,10 @@ internal static unsafe partial class NvencNative
 {
     private const string Library = "clippy_nvenc.dll";
 
+    // hevc is an int in the DLL. As nint it fills its whole stack slot, see Open.
     [LibraryImport(Library)]
     private static partial int Nvenc_Open(void* device, int width, int height, int fps, int bitrate,
-                                         int hevc, void** context);
+                                         nint hevc, void** context);
 
     [LibraryImport(Library)]
     private static partial int Nvenc_EncodeTexture(void* context, void* texture, long timestamp100ns,
@@ -42,6 +43,9 @@ internal static unsafe partial class NvencNative
     [LibraryImport(Library)]
     private static partial uint Nvenc_MaxVersion();
 
+    [LibraryImport(Library)]
+    private static partial int Nvenc_BridgeVersion();
+
     private static string LastError()
     {
         var p = Nvenc_LastError();
@@ -49,10 +53,39 @@ internal static unsafe partial class NvencNative
     }
     internal static uint MaxVersion() => Nvenc_MaxVersion();
 
+    /// <summary>
+    /// 0 for a DLL that cannot tell. A portable copy that was updated by v1.7.0 or older got a new
+    /// Clippy.exe and kept the DLL it was first unpacked with, which can be as old as v1.1.0.
+    /// </summary>
+    internal static int BridgeVersion()
+    {
+        try
+        {
+            return Nvenc_BridgeVersion();
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return 0;
+        }
+    }
+
     internal static string ErrorText => LastError();
 
     internal static int Open(void* device, int width, int height, int fps, int bitrate, bool hevc, void** context)
-        => Nvenc_Open(device, width, height, fps, bitrate, hevc ? 1 : 0, context);
+    {
+        // Up to v1.2.0 there was no hevc parameter: the DLL takes a 1 there for the address of the result
+        // and the process is gone. A 0 is a null pointer to it, which it refuses. So an old DLL is asked
+        // for H.264 first, and only one that knows the parameter gets any further.
+        if (hevc && BridgeVersion() == 0)
+        {
+            var refused = Nvenc_Open(device, 1280, 720, fps, bitrate, 0, context);
+            if (refused != 0)
+                return refused;
+            Nvenc_Close(*context);
+        }
+
+        return Nvenc_Open(device, width, height, fps, bitrate, hevc ? 1 : 0, context);
+    }
 
     internal static int Encode(void* context, void* texture, long timestamp100ns,
                                byte* output, int maxOutSize, int* isKeyframe, bool forceIdr)
@@ -85,8 +118,6 @@ internal static unsafe partial class NvencNative
 /// <summary>The <c>--test-nvenc-native</c> spike.</summary>
 internal static unsafe class NvencNativeSpike
 {
-    private const int Width = 1280;
-    private const int Height = 720;
     private const int Fps = 30;
     private const int Frames = 30;
     private const int Bitrate = 8_000_000;
@@ -96,8 +127,9 @@ internal static unsafe class NvencNativeSpike
 
     public static int Run()
     {
-        Console.WriteLine($"clippy_nvenc.dll, built against NVENC API {NvencNative.MaxVersion():X}");
-        Console.WriteLine($"target {Width}x{Height} @ {Fps}fps, {Bitrate / 1_000_000} Mbit/s, {Frames} frames");
+        var api = NvencNative.MaxVersion();
+        Console.WriteLine($"clippy_nvenc.dll, version {NvencNative.BridgeVersion()}, built against NVENC API {api & 0xFFFFFF}.{api >> 24}");
+        Console.WriteLine($"target {Fps}fps, {Bitrate / 1_000_000} Mbit/s, {Frames} frames");
         Console.WriteLine();
 
         D3D11.D3D11CreateDevice(
@@ -106,13 +138,26 @@ internal static unsafe class NvencNativeSpike
             out ID3D11Device device, out _, out ID3D11DeviceContext context).CheckError();
         Console.WriteLine("[ok] D3D11 device created");
 
+        // HEVC is the default codec. At 4K a GPU with several encoder engines would share one picture
+        // between them unless it is told not to.
+        var passed = NvencNative.BridgeVersion() > 0;
+        foreach (var (width, height, hevc) in new[] { (1280, 720, false), (1280, 720, true), (3840, 2160, true) })
+            passed &= Encode(device, context, width, height, hevc);
+        return passed ? 0 : 1;
+    }
+
+    private static bool Encode(ID3D11Device device, ID3D11DeviceContext context, int width, int height, bool hevc)
+    {
+        var codec = $"{(hevc ? "HEVC" : "H.264")} {width}x{height}";
+        Console.WriteLine();
+
         // CPU_ACCESS_WRITE so the pattern can be pushed straight into the texture. NVENC reads the
         // texture where it already sits, so nothing is uploaded twice and there is no staging copy --
         // that was the point of dropping the media-foundation path.
         var desc = new Texture2DDescription
         {
-            Width = Width,
-            Height = Height,
+            Width = (uint)width,
+            Height = (uint)height,
             MipLevels = 1,
             ArraySize = 1,
             Format = Vortice.DXGI.Format.B8G8R8A8_UNorm,
@@ -121,17 +166,18 @@ internal static unsafe class NvencNativeSpike
             BindFlags = BindFlags.None,
             CPUAccessFlags = CpuAccessFlags.Write,
         };
-        ID3D11Texture2D texture = device.CreateTexture2D(desc);
-        Console.WriteLine("[ok] BGRA texture created");
+        using ID3D11Texture2D texture = device.CreateTexture2D(desc);
+        using ID3D11Texture2D other = device.CreateTexture2D(desc);
+        var unused = References(texture);
 
         void* ctx = null;
-        int rc = NvencNative.Open((void*)device.NativePointer, Width, Height, Fps, Bitrate, hevc: false, &ctx);
+        int rc = NvencNative.Open((void*)device.NativePointer, width, height, Fps, Bitrate, hevc, &ctx);
         if (rc != 0)
         {
-            Console.WriteLine($"[FAIL] Nvenc_Open returned {rc}: {NvencNative.ErrorText}");
-            return 1;
+            Console.WriteLine($"[FAIL] {codec}: Nvenc_Open returned {rc}: {NvencNative.ErrorText}");
+            return false;
         }
-        Console.WriteLine("[ok] NVENC session open (H.264, preset P1, low-latency tuning, CBR, 1 IDR per second)");
+        Console.WriteLine($"[ok] NVENC session open ({codec}, preset P1, CBR, 1 IDR per second)");
 
         var outBuf = new byte[8 * 1024 * 1024];
         int totalBytes = 0, framesOut = 0, keyframes = 0, emptyFrames = 0;
@@ -139,13 +185,17 @@ internal static unsafe class NvencNativeSpike
 
         // Reused across frames: a per-frame allocation here would put GC pauses in the middle of the
         // timing the encoder is being measured on.
-        var parser = new AnnexBParser();
-        int nalCount = 0, sliceNalCount = 0;
-        int capturedBytes = 0;
+        var parser = new AnnexBParser(hevc);
+        int nalCount = 0, pictureNalCount = 0;
+        void Count(ReadOnlySpan<byte> nal, bool isIdr, double time)
+        {
+            nalCount++;
+            if (hevc ? HevcNal.IsVcl(HevcNal.Type(nal)) : (nal[0] & 0x1F) is >= 1 and <= 5) pictureNalCount++;
+        }
 
         for (int i = 0; i < Frames; i++)
         {
-            DrawFrame(context, texture, i);
+            DrawFrame(context, texture, width, height, i);
 
             int isKey = 0;
             int written;
@@ -160,7 +210,7 @@ internal static unsafe class NvencNativeSpike
             {
                 Console.WriteLine($"[FAIL] frame {i}: Nvenc_EncodeTexture returned {written}: {NvencNative.ErrorText}");
                 NvencNative.Close(ctx);
-                return 1;
+                return false;
             }
             if (written == 0) { emptyFrames++; continue; }
 
@@ -177,21 +227,20 @@ internal static unsafe class NvencNativeSpike
                 {
                     Console.WriteLine("[FAIL] stream does not begin with a 4-byte Annex B start code");
                     NvencNative.Close(ctx);
-                    return 1;
+                    return false;
                 }
             }
 
-            // The real check. Bytes that merely look like H.264 are not the question; bytes the
+            // The real check. Bytes that merely look like video are not the question; bytes the
             // project's own parser turns back into NAL units are.
-            capturedBytes += written;
-            parser.Append(outBuf.AsSpan(0, written), i / (double)Fps, (nal, len, isSlice, _) =>
-            {
-                nalCount++;
-                if (isSlice) sliceNalCount++;
-            });
+            parser.Append(outBuf.AsSpan(0, written), i / (double)Fps, Count);
         }
 
-        parser.Flush((double)Frames / Fps, (_, _, _, _) => nalCount++);
+        parser.Flush((double)Frames / Fps, Count);
+
+        // A texture that is freed while it is registered leaves its address to the next one, which the
+        // bridge would take for the registered one. So that one is held, and no other.
+        bool held = References(texture) == unused + 1;
 
         // A picture larger than the buffer has to say so, because that text is what makes the live
         // encoder grow its buffer. It used to be overwritten with "no bitstream after 500 attempts".
@@ -200,31 +249,62 @@ internal static unsafe class NvencNativeSpike
         fixed (byte* dst = outBuf)
         {
             int ignored = 0;
-            DrawFrame(context, texture, Frames);
-            tooSmall = NvencNative.Encode(ctx, (void*)texture.NativePointer, 0, dst, 64, &ignored, forceIdr: true);
+            DrawFrame(context, other, width, height, Frames);
+            tooSmall = NvencNative.Encode(ctx, (void*)other.NativePointer, 0, dst, 64, &ignored, forceIdr: true);
             tooSmallError = NvencNative.ErrorText;
         }
+        held &= References(texture) == unused && References(other) == unused + 1;
         bool tooSmallReported = tooSmall == 0 && tooSmallError.Contains("does not fit");
+        bool coloursLabelled = SaysBt709(NvencNative.GetSequenceParams(ctx));
 
         NvencNative.Close(ctx);
+        held &= References(other) == unused;
         Console.WriteLine("[ok] session closed");
         Console.WriteLine();
         Console.WriteLine($"frames in       {Frames}");
         Console.WriteLine($"frames out      {framesOut}   (empty: {emptyFrames})");
         Console.WriteLine($"keyframes       {keyframes}   (forced at frame {ForcedIdrFrame}: {(forcedIdrHonoured ? "yes" : "NO")})");
         Console.WriteLine($"bytes encoded   {totalBytes:N0}   (mean {totalBytes / Math.Max(1, framesOut):N0} per frame)");
-        Console.WriteLine($"bitrate actual  {totalBytes * 8.0 / Frames:F0} bit/s");
-        Console.WriteLine($"NAL units       {nalCount}   (VCL: {sliceNalCount})");
+        Console.WriteLine($"bitrate actual  {totalBytes * 8.0 * Fps / Frames:N0} bit/s");
+        Console.WriteLine($"NAL units       {nalCount}   (pictures: {pictureNalCount})");
+        Console.WriteLine($"colours         {(coloursLabelled ? "labelled BT.709" : "NOT labelled")}");
         Console.WriteLine($"small buffer    {(tooSmallReported ? "reported" : "NOT reported")}: {tooSmallError}");
+        Console.WriteLine($"texture         {(held ? "held while it is registered" : "NOT held while it is registered, or not given back")}");
 
         Console.WriteLine();
         // Exactly two: the opening IDR and the forced one, which also restarts the driver's own period.
-        bool pass = framesOut == Frames && nalCount > 0 && sliceNalCount > 0 && keyframes == 2 && forcedIdrHonoured
-                    && tooSmallReported;
+        // One picture NAL per frame: the export writes every one of them as a picture of its own.
+        bool pass = framesOut == Frames && pictureNalCount == Frames && keyframes == 2 && forcedIdrHonoured
+                    && tooSmallReported && coloursLabelled && held;
         Console.WriteLine(pass
-            ? $"[PASS] {framesOut}/{Frames} frames encoded, {nalCount} NAL units parsed by AnnexBParser"
-            : "[FAIL] see the counts above");
-        return pass ? 0 : 1;
+            ? $"[PASS] {codec}: {framesOut}/{Frames} frames encoded, {nalCount} NAL units parsed by AnnexBParser"
+            : $"[FAIL] {codec}: see the counts above");
+        return pass;
+    }
+
+    private static uint References(ID3D11Texture2D texture)
+    {
+        texture.AddRef();
+        return texture.Release();
+    }
+
+    /// <summary>
+    /// Looks for BT.709 in limited range, the way an SPS spells it: signal type present, format 5, range 0,
+    /// description present, then primaries, transfer and matrix as one byte each. It can start at any bit.
+    /// </summary>
+    private static bool SaysBt709(ReadOnlySpan<byte> parameterSets)
+    {
+        const uint label = 0b1_101_0_1_00000001_00000001_00000001;
+        uint window = 0;
+        foreach (var value in parameterSets)
+        {
+            for (int bit = 7; bit >= 0; bit--)
+            {
+                window = (window << 1 | (uint)(value >> bit & 1)) & 0x3FFFFFFF;
+                if (window == label) return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>
@@ -235,17 +315,17 @@ internal static unsafe class NvencNativeSpike
     /// the interesting behaviour is what happens when there is real work for the encoder, and a
     /// near-empty frame also hides ordering bugs because every frame looks identical.
     /// </remarks>
-    private static void DrawFrame(ID3D11DeviceContext context, ID3D11Texture2D texture, int frame)
+    private static void DrawFrame(ID3D11DeviceContext context, ID3D11Texture2D texture, int width, int height, int frame)
     {
         // MapMode.Write, not WriteDiscard: WriteDiscard is only legal on a dynamic texture, and this
         // one has to be staging. A dynamic texture would live in system memory, which NVENC cannot
         // read as a D3D texture -- the whole point of this path is that the pixels never leave VRAM.
         var mapping = context.Map(texture, 0, MapMode.Write, MapFlags.None);
         int shift = frame * 4;
-        for (int y = 0; y < Height; y++)
+        for (int y = 0; y < height; y++)
         {
             var row = (uint*)(mapping.DataPointer + (nint)y * mapping.RowPitch);
-            for (int x = 0; x < Width; x++)
+            for (int x = 0; x < width; x++)
             {
                 // B, G, R, A -- BGRA byte order.
                 byte b = (byte)((x + shift) & 0xFF);

@@ -24,7 +24,7 @@ public sealed class ClippyConfig
     /// </summary>
     public string OutputFolder { get; set; } = "clips";
 
-    /// <summary>Where debug artifacts go: ffmpeg logs, timing CSVs, crash breadcrumbs.</summary>
+    /// <summary>Where the logs of ffmpeg go. The program's own stay in <see cref="LogPaths.LogsDirectory"/>.</summary>
     public string LogsFolder { get; set; } = "logs";
     public double ShortClipSeconds { get; set; } = 30;
     public double LongClipSeconds { get; set; } = 180;
@@ -57,18 +57,13 @@ public sealed class ClippyConfig
     public static readonly string[] SupportedNotificationTypes = ["overlay", "windows_toast", "none"];
 
     /// <summary>True when the config asks for the Medal-style game overlay card.</summary>
+    [JsonIgnore]
     public bool UseOverlayNotification => string.Equals(NotificationType, "overlay", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>True when the config asks for the plain Windows toast balloon.</summary>
+    [JsonIgnore]
     public bool UseWindowsToastNotification => string.Equals(NotificationType, "windows_toast", StringComparison.OrdinalIgnoreCase);
 
-
-    /// <summary>
-    /// Start with the console hidden, living only in the tray. False by default: while the recorder
-    /// is being developed the log is the whole point, and a process that vanishes into the tray
-    /// looks identical to one that crashed on startup.
-    /// </summary>
-    public bool StartMinimizedToTray { get; set; } = true;
 
     /// <summary>
     /// Which video encoder runs. "nvenc_direct" (the default) is the native bridge: the captured
@@ -83,13 +78,18 @@ public sealed class ClippyConfig
     public string VideoEncoder { get; set; } = "nvenc_direct";
 
     /// <summary>
+    /// The only encoder values this class accepts, always in this spelling afterwards; anything else falls
+    /// back to the default. All but the first need ffmpeg.
+    /// </summary>
+    public static readonly string[] SupportedVideoEncoders = ["nvenc_direct", "h264_nvenc", "h264_qsv", "h264_amf", "libx264"];
+
+    /// <summary>
     /// Which video codec the encoder produces: "hevc" (H.265, the default) or "h264".
     ///
-    /// Only the direct NVENC bridge honours it -- it is the path that talks to the encoder without
-    /// an ffmpeg process in between, so it is also the one that can ask for NV_ENC_CODEC_HEVC_GUID.
-    /// The ffmpeg-backed encoders keep producing H.264 whatever this says, and the muxer follows the
-    /// bytes rather than this setting: a file is written as hvc1 only when the encoder actually
-    /// handed over a VPS. So a fallback to ffmpeg yields a correct H.264 clip, never a broken HEVC one.
+    /// On Windows only the direct NVENC bridge honours it: the ffmpeg-backed encoders keep producing
+    /// H.264 whatever this says. On Linux every encoder does. The muxer follows the bytes rather than
+    /// this setting: a file is written as hvc1 only when the encoder actually handed over a VPS. So a
+    /// fallback to the other codec yields a correct clip, never a broken one.
     ///
     /// HEVC buys roughly twice the detail per bit, so the same picture survives a bitrate about
     /// half the size: at 3 Mbit/s it matches what H.264 needed 6 Mbit/s for.
@@ -99,21 +99,22 @@ public sealed class ClippyConfig
     /// <summary>The only codec values this class accepts; anything else falls back to the default.</summary>
     public static readonly string[] SupportedVideoCodecs = ["hevc", "h264"];
 
-    /// <summary>True when the config asks for HEVC, which is the only codec the NVENC bridge can switch.</summary>
+    /// <summary>True when the config asks for HEVC.</summary>
+    [JsonIgnore]
     public bool UseHevc => string.Equals(VideoCodec, "hevc", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Video bitrate in Mbps, used by the hardware (NVENC) rate control. The ring buffer holds
-    /// ENCODED NAL units, so this value is close to a direct multiplier on its memory use:
-    /// The figures quoted in the tray menu are the ones to go by. Clamped to 2-50, because below 2
-    /// the picture falls apart and above 50 the buffer grows without any visible gain.
+    /// Video bitrate in Mbps, used by the hardware (NVENC) rate control. The replay holds encoded
+    /// video, so this is close to a direct multiplier on the memory of its head, on its disk tail and on
+    /// the size of a clip. Clamped to 2-50, because below 2 the picture falls apart and above 50 the
+    /// files grow without any visible gain.
     /// Ignored by the software fallback, which is CRF-controlled and quality-targeted by design.
     /// </summary>
     public int VideoBitrateMbps { get; set; } = 6;
 
     /// <summary>
-    /// The bitrate range this class accepts. Named rather than inlined at the clamp so the tray's
-    /// bitrate menu can be checked against the same numbers instead of a second copy of them.
+    /// The bitrate range this class accepts. Every value the tray offers lies inside it, or the next
+    /// load would silently replace what the menu wrote.
     /// </summary>
     public const int MinVideoBitrateMbps = 2;
     public const int MaxVideoBitrateMbps = 50;
@@ -128,10 +129,15 @@ public sealed class ClippyConfig
     /// wrote are counted and deleted, recognised by their names: the folder may hold other files,
     /// videos included, and silently removing those to satisfy a quota would be unforgivable.
     ///
-    /// The permitted values are 0, 10, 20, 30 and 50. Anything else is replaced by 0, so a typo means
-    /// "no limit" rather than "one gigabyte", which would delete clips without the user having asked
-    /// for a limit at all.
+    /// The permitted values are <see cref="SupportedClipLimitsGB"/>. Anything else is replaced by 0, so a
+    /// typo means "no limit" rather than "one gigabyte", which would delete clips without the user having
+    /// asked for a limit at all.
     /// </remarks>
+    public int MaxClipsFolderSizeGB { get; set; }
+
+    /// <summary>The only limits this class accepts, in the order the tray offers them.</summary>
+    public static readonly int[] SupportedClipLimitsGB = [0, 10, 20, 30, 50];
+
     /// <summary>
     /// The clips folder as an absolute path.
     /// </summary>
@@ -156,8 +162,6 @@ public sealed class ClippyConfig
         );
     }
 
-    public int MaxClipsFolderSizeGB { get; set; }
-
     /// <summary>
     /// Which audio encoder runs. "media_foundation" (default) uses the Windows AAC MFT in-process and
     /// needs no ffmpeg at all; "ffmpeg" forces the old two-process path.
@@ -178,15 +182,14 @@ public sealed class ClippyConfig
     public string AudioDevice { get; set; } = "default";
 
     /// <summary>
-    /// Mix the microphone over the system sound into the same audio track. Off by default: a
-    /// commentary track is a deliberate choice, not something a screen recorder should assume.
-    /// On Linux this switches the audio ffmpeg to a two-input amix (see LinuxAudioPipeline); a
+    /// Mix the microphone over the system sound into the same audio track. Linux only. Off by default: a
+    /// commentary track is a deliberate choice, not something a screen recorder should assume. A
     /// microphone that fails to open rolls back to system-sound-only for that run.
     /// </summary>
     public bool RecordMicrophone { get; set; } = false;
 
     /// <summary>
-    /// Which microphone records when <see cref="RecordMicrophone"/> is on. "default" (the default)
+    /// Which microphone records when <see cref="RecordMicrophone"/> is on. Linux only. "default" (the default)
     /// follows the system's default input; any other value is the source's technical name, as
     /// offered by the tray's Microphone menu (real inputs only -- *.monitor loopbacks are never
     /// listed). An unknown value degrades to no-mic rather than killing the audio track.
@@ -202,17 +205,6 @@ public sealed class ClippyConfig
 
     /// <summary>Where config.json is looked up: beside the binary, not the current directory.</summary>
     public static string Path => System.IO.Path.Combine(AppContext.BaseDirectory, "config.json");
-
-    private static readonly JsonSerializerOptions SerializerOptions = new()
-    {
-        WriteIndented = true,
-        TypeInfoResolver = ClippyConfigContext.Default,
-        // config.example.json ships commented, because a config file you cannot explain is a config
-        // file nobody edits. Both options are needed for that: a // line is a comment, and the
-        // trailing comma after the last entry is a comma the reader would otherwise reject.
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-    };
 
     private static readonly JsonDocumentOptions DocumentOptions = new()
     {
@@ -236,25 +228,15 @@ public sealed class ClippyConfig
     internal string? Problem { get; private set; }
 
     /// <summary>
-    /// Loads the config, or returns the defaults when the file is absent. Never throws. Also applies
-    /// the clips quota, so it is for a recorder that is starting; <see cref="LoadFrom"/> only reads.
+    /// Loads the config, or returns the defaults when the file is absent. Never throws, and changes
+    /// nothing: processes that only show a notification read the config too.
     /// </summary>
     public static ClippyConfig Load()
     {
         var config = LoadFrom(Path);
+        // The console is hidden by default, so the log is where this can be found later.
         if (config.Problem is { } problem)
-        {
-            // The console is hidden by default, so the log is where this can be found later.
             UpdateService.LogDiagnostic($"Config: {problem}");
-            // Not with values that are partly a guess: the folder or the limit may be the broken one,
-            // and the quota deletes for good.
-            return config;
-        }
-
-        // At startup as well as after every save. Startup is the half that matters: it is the only
-        // moment the user is not actively recording, so it is the safe time to reclaim a few hundred
-        // megabytes rather than making a save slow down to pay for last week's backlog.
-        ClipsQuota.Enforce(config.ResolveOutputFolder(), config.MaxClipsFolderSizeGB);
         return config;
     }
 
@@ -278,10 +260,9 @@ public sealed class ClippyConfig
         try
         {
             config = Parse(File.ReadAllText(path), out problem);
-            if (config is null)
-                problem = $"config.json {problem}, so the default settings are in use. The file was not changed.";
-            else if (problem is not null)
-                problem = $"config.json: {problem} could not be used and has its default value.";
+            problem = config is null
+                ? $"config.json {problem}, so the default settings are in use. The file was not changed."
+                : config.Normalize(problem);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -294,12 +275,14 @@ public sealed class ClippyConfig
         config ??= new ClippyConfig();
         config.file = path;
         config.Problem = problem;
-        config.Normalize();
         // After the corrections: a value corrected in memory is not something the user changed, and
         // writing it back would be an edit nobody asked for.
         config.synced = Values(config);
         return config;
     }
+
+    /// <summary>What the file holds by now, which may have been edited since; null when there is none.</summary>
+    internal ClippyConfig? OnDisk() => File.Exists(file) ? LoadFrom(file) : null;
 
     /// <summary>
     /// Reads the values out of the text. Null when it is not JSON at all, with <paramref name="problem"/>
@@ -358,37 +341,69 @@ public sealed class ClippyConfig
         }
     }
 
-    /// <summary>Replaces values that parse but cannot work.</summary>
-    private void Normalize()
+    /// <summary>
+    /// Replaces values that parse but cannot work. Returns a report for the user, or null when there is
+    /// nothing to tell; it includes <paramref name="wrongType"/>, the names of the values that did not
+    /// even parse.
+    /// </summary>
+    private string? Normalize(string? wrongType)
     {
+        List<string> unusable = wrongType is null ? [] : [.. wrongType.Split(", ")];
+        var report = "";
+
+        void Check(string name, bool usable, Action useDefault)
+        {
+            if (usable)
+                return;
+            useDefault();
+            unusable.Add(name);
+        }
+
         // A negative clip length would make ExportClip slice an empty window, and a hotkey that
         // is not a function key can never be pressed, so both are corrected here.
-        if (ShortClipSeconds <= 0)
-            ShortClipSeconds = 30;
-        if (LongClipSeconds <= 0)
-            LongClipSeconds = 180;
-        if (!TryParseHotkey(ShortClipHotkey, out _))
-            ShortClipHotkey = "F8";
-        if (!TryParseHotkey(LongClipHotkey, out _))
-            LongClipHotkey = "F9";
-        if (MaxClipsFolderSizeGB is not (0 or 10 or 20 or 30 or 50))
-            MaxClipsFolderSizeGB = 0;
-        if (string.IsNullOrWhiteSpace(OutputFolder))
-            OutputFolder = "clips";
-        if (string.IsNullOrWhiteSpace(LogsFolder))
-            LogsFolder = "logs";
-        if (string.IsNullOrWhiteSpace(MicrophoneDevice))
-            MicrophoneDevice = "default";
-        if (VideoBitrateMbps < MinVideoBitrateMbps || VideoBitrateMbps > MaxVideoBitrateMbps)
-            VideoBitrateMbps = 6;
+        Check(nameof(ShortClipSeconds), ShortClipSeconds > 0, () => ShortClipSeconds = 30);
+        Check(nameof(LongClipSeconds), LongClipSeconds > 0, () => LongClipSeconds = 180);
+        Check(nameof(ShortClipHotkey), TryParseHotkey(ShortClipHotkey, out _), () => ShortClipHotkey = "F8");
+        Check(nameof(LongClipHotkey), TryParseHotkey(LongClipHotkey, out _), () => LongClipHotkey = "F9");
+        Check(nameof(MaxClipsFolderSizeGB), SupportedClipLimitsGB.Contains(MaxClipsFolderSizeGB), () => MaxClipsFolderSizeGB = 0);
+        Check(nameof(OutputFolder), !string.IsNullOrWhiteSpace(OutputFolder), () => OutputFolder = "clips");
+        Check(nameof(LogsFolder), !string.IsNullOrWhiteSpace(LogsFolder), () => LogsFolder = "logs");
+        // Two names that still mean something and are not worth a message: any "libx..." is a wish for the
+        // CPU, whose codec is decided elsewhere, and media_foundation is an encoder that no longer exists.
+        VideoEncoder = VideoEncoder.StartsWith("libx", StringComparison.OrdinalIgnoreCase) ? "libx264"
+            : VideoEncoder.Equals("media_foundation", StringComparison.OrdinalIgnoreCase) ? "nvenc_direct"
+            : SupportedVideoEncoders.FirstOrDefault(e => e.Equals(VideoEncoder, StringComparison.OrdinalIgnoreCase)) ?? VideoEncoder;
+        Check(nameof(VideoEncoder), SupportedVideoEncoders.Contains(VideoEncoder), () => VideoEncoder = "nvenc_direct");
         // A codec this build cannot produce falls back to the default rather than reaching the
         // encoder: a typo in a config file must not stop the recorder, same as everywhere else.
-        if (!SupportedVideoCodecs.Contains(VideoCodec, StringComparer.OrdinalIgnoreCase))
-            VideoCodec = "hevc";
-        // An unknown notification style falls back to the overlay default, same rationale as the
-        // codec: a typo must not stop the recorder, it just picks the default look.
-        if (!SupportedNotificationTypes.Contains(NotificationType, StringComparer.OrdinalIgnoreCase))
-            NotificationType = "overlay";
+        Check(nameof(VideoCodec), SupportedVideoCodecs.Contains(VideoCodec, StringComparer.OrdinalIgnoreCase),
+            () => VideoCodec = "hevc");
+        Check(nameof(NotificationType), SupportedNotificationTypes.Contains(NotificationType, StringComparer.OrdinalIgnoreCase),
+            () => NotificationType = "overlay");
+        if (string.IsNullOrWhiteSpace(MicrophoneDevice))
+            MicrophoneDevice = "default";
+
+        if (unusable.Count > 0)
+            report += $" No usable value for {string.Join(", ", unusable)}, so the default is in use.";
+
+        // The limit was set for another folder than the one in use now, and the quota deletes for good.
+        if (unusable.Contains(nameof(OutputFolder)) && MaxClipsFolderSizeGB > 0)
+        {
+            MaxClipsFolderSizeGB = 0;
+            report += " The clips storage limit is off until you choose a folder and a limit.";
+        }
+
+        var bitrate = Math.Clamp(VideoBitrateMbps, MinVideoBitrateMbps, MaxVideoBitrateMbps);
+        if (bitrate != VideoBitrateMbps)
+        {
+            VideoBitrateMbps = bitrate;
+            report += $" VideoBitrateMbps goes from {MinVideoBitrateMbps} to {MaxVideoBitrateMbps}, so {bitrate} is in use.";
+        }
+
+        if (TryParseHotkey(ShortClipHotkey, out var shortKey) && TryParseHotkey(LongClipHotkey, out var longKey) && shortKey == longKey)
+            report += $" {ShortClipHotkey} is the key of both clips, so it saves the short one and the long one has none.";
+
+        return report.Length == 0 ? null : $"config.json:{report}";
     }
 
     /// <summary>
@@ -409,27 +424,46 @@ public sealed class ClippyConfig
     /// The change is also tried on what the file holds right now. Picking the value that is already in
     /// force here is still a change when the file says something else by now, and comparing this object
     /// with itself would miss it.
+    /// <para>
+    /// So <paramref name="change"/> runs twice. A toggle has to work out the new value beforehand, or it
+    /// may write the opposite of what it left in memory.
+    /// </para>
     /// </remarks>
     public string? Update(Action<ClippyConfig> change)
     {
-        change(this);
-        var changes = Changes(synced, Values(this));
-        try
+        // From the first read to the write: a change made in between would be undone by this one.
+        lock (WriteGate)
         {
-            if (File.Exists(file) && Parse(File.ReadAllText(file), out _) is { } onDisk)
+            change(this);
+            var changes = Changes(synced, Values(this));
+            try
             {
-                var before = Values(onDisk);
-                change(onDisk);
-                foreach (var (key, value) in Changes(before, Values(onDisk)))
-                    changes[key] = value;
+                if (File.Exists(file) && Parse(File.ReadAllText(file), out _) is { } onDisk)
+                {
+                    var before = Values(onDisk);
+                    change(onDisk);
+                    foreach (var (key, value) in Changes(before, Values(onDisk)))
+                        changes[key] = value;
+                }
             }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Write runs into the same problem and reports it.
-        }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Write runs into the same problem and reports it.
+            }
 
-        return Write(changes);
+            return Write(changes);
+        }
+    }
+
+    /// <summary>
+    /// Stores the clips folder that was chosen, together with the limit in force here. That is the one the
+    /// clips in the folder were checked against, and the user was asked about. The file can hold another
+    /// one, set for the folder before, and the next start would delete clips by it without a question.
+    /// </summary>
+    public string? UpdateOutputFolder(string folder)
+    {
+        var limit = MaxClipsFolderSizeGB;
+        return Update(c => (c.OutputFolder, c.MaxClipsFolderSizeGB) = (folder, limit));
     }
 
     // Everything below goes through the source-generated context. JsonSerializer.Serialize(this, options)
@@ -586,11 +620,6 @@ public sealed class ClippyConfig
         if (found is { } range)
             return Encoding.UTF8.GetString(utf8[..range.Start]) + value + Encoding.UTF8.GetString(utf8[range.End..]);
 
-        // UseHevc and its kin are written out with the rest but never read back. Where they are present
-        // they are kept true to the setting they come from; there is no reason to add them.
-        if (ClippyConfigContext.Default.ClippyConfig.Properties.First(p => p.Name == key).Set is null)
-            return text;
-
         var newline = text.Contains("\r\n") ? "\r\n" : "\n";
         return Encoding.UTF8.GetString(utf8[..lastEnd])
             + $"{(empty ? "" : ",")}{newline}  \"{key}\": {value}{(empty ? newline : "")}"
@@ -638,12 +667,13 @@ public sealed class ClippyConfig
 /// </summary>
 [JsonSourceGenerationOptions(
     WriteIndented = true,
-    // These belong to the CONTEXT, not to SerializerOptions: Deserialize is handed
-    // ClippyConfigContext.Default.ClippyConfig, whose options come from this attribute alone.
-    // Setting them on a separate JsonSerializerOptions would look right and do nothing, and the
-    // commented config.example.json would then fail to load with a confusing parse error.
+    // config.example.json ships commented, because a config file you cannot explain is a config file
+    // nobody edits. Deserialize takes its options from this attribute alone, so a separate
+    // JsonSerializerOptions would look right and do nothing.
     ReadCommentHandling = JsonCommentHandling.Skip,
-    AllowTrailingCommas = true
+    AllowTrailingCommas = true,
+    // A null is a value of the wrong type like any other: reported, and its default used instead.
+    RespectNullableAnnotations = true
 )]
 [JsonSerializable(typeof(ClippyConfig))]
 public sealed partial class ClippyConfigContext : JsonSerializerContext;

@@ -1,0 +1,500 @@
+using System.Collections.Concurrent;
+#if WINDOWS
+using System.Runtime.InteropServices;
+#endif
+using static Clippy.ConfigSelfTest;
+
+namespace Clippy;
+
+/// <summary>
+/// What the tray menus offer, say and store, without a desktop to show them on. Part of --test-config.
+/// </summary>
+internal static class TraySelfTest
+{
+    internal static int RunChecks()
+    {
+        var failures = 0;
+        failures += Check("Tray: every key and bitrate offered is one the config accepts", Choices);
+        failures += Check("Tray: a key that saves the other clip is refused", TakenKeys);
+        failures += Check("Tray: a storage limit names what it deletes", LimitTexts);
+        failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
+        failures += Check("Tray: only encoders that can run are offered", Encoders);
+        failures += Check("Tray: a clip can be saved from the menu", SaveRows);
+        failures += Check("Tray: the last clip is the newest one", LastClip);
+        failures += Check("Tray: an update is announced once and stays in the menu", UpdateRow);
+#if LINUX
+        failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
+        failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
+        failures += Check("Tray: the folder dialog asks for a folder and can be cancelled", FolderDialog);
+#endif
+        return failures;
+    }
+
+    /// <summary>
+    /// A row the config does not accept is written to the file and replaced on the next load, so the menu
+    /// would offer a setting that does not stick. Two names for one key would leave one of them as
+    /// decoration, which is why the keypad rows are checked against the parser rather than trusted.
+    /// </summary>
+    private static void Choices()
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var codes = new HashSet<int>();
+        foreach (var (key, _) in TraySettings.Hotkeys)
+        {
+            Expect(keys.Add(key), true, $"'{key}' is offered once");
+            Expect(ClippyConfig.TryParseHotkey(key, out var code), true, $"the config can parse '{key}'");
+            Expect(codes.Add(code), true, $"'{key}' has a key code of its own");
+        }
+        Expect((keys.Count, TraySettings.Hotkeys[TraySettings.FirstKeypadRow].Key), (22, "NumPad0"), "keys and the first one of the keypad");
+
+        Expect(TraySettings.BitratesMbps.Distinct().Count(), TraySettings.BitratesMbps.Length, "different bitrates");
+        foreach (var mbps in TraySettings.BitratesMbps)
+        {
+            Expect(Math.Clamp(mbps, ClippyConfig.MinVideoBitrateMbps, ClippyConfig.MaxVideoBitrateMbps), mbps, "bitrate in the range of the config");
+            Expect(TraySettings.BitrateLabel(mbps).StartsWith($"{mbps} Mbps", StringComparison.Ordinal), true, $"the label names {mbps} Mbps");
+        }
+        Expect((TraySettings.BitrateLabel(6), TraySettings.BitrateLabel(25)),
+            ("6 Mbps (~45 MB per minute)", "25 Mbps (~188 MB per minute)"), "labels");
+    }
+
+    private static void TakenKeys() => WithConfigFile("{ \"LongClipHotkey\": \"f9\" }", path =>
+    {
+        var config = ClippyConfig.LoadFrom(path);
+        Expect(TraySettings.HotkeyClash(config, "F9", isShort: true), "F9 already saves the long clip. Choose another key.", "the long clip's key");
+        Expect(TraySettings.HotkeyClash(config, "F8", isShort: false), "F8 already saves the short clip. Choose another key.", "the short clip's key");
+        Expect(TraySettings.HotkeyClash(config, "F8", isShort: true), null, "the clip's own key");
+
+        // Edited since the program read it: F7 would clash at the next start.
+        File.WriteAllText(path, "{ \"LongClipHotkey\": \"F7\" }");
+        Expect(TraySettings.HotkeyClash(config, "F7", isShort: true), "F7 is the long clip's key in config.json. Choose another key.", "a key only the file has");
+        Expect(TraySettings.HotkeyClash(config, "F6", isShort: true), null, "a free key");
+
+        File.Delete(path);
+        Expect(TraySettings.HotkeyClash(config, "F7", isShort: true), null, "a free key without a file");
+        Expect(File.Exists(path), false, "looking for the file creates it");
+    });
+
+    private static void LimitTexts()
+    {
+        const long megabyte = 1024 * 1024;
+        Expect(TraySettings.LimitQuestion(10, 214, 83251 * megabyte),
+            "A 10 GB limit permanently deletes the 214 oldest clips (81.3 GB) now. Continue?", "question about a limit");
+        Expect(TraySettings.LimitQuestion(20, 1, 109 * megabyte),
+            "A 20 GB limit permanently deletes the oldest clip (109 MB) now. Continue?", "question about one clip");
+        Expect(TraySettings.FolderQuestion(10, 2, 300 * megabyte),
+            "This folder is over your 10 GB limit. The 2 oldest clips in it (300 MB) will be permanently deleted. Use this folder?",
+            "question about a folder");
+        Expect(TraySettings.LimitWarning(10, 214, 83251 * megabyte),
+            "10 GB limit: the next save or start deletes the 214 oldest clips (81.3 GB) for good. Choose Unlimited to keep them.",
+            "card about a limit");
+        Expect(TraySettings.LimitWarning(10, 1, 1024 * megabyte),
+            "10 GB limit: the next save or start deletes the oldest clip (1.0 GB) for good. Choose Unlimited to keep it.",
+            "card about one clip");
+        Expect((TraySettings.Deleted(0), TraySettings.Deleted(1), TraySettings.Deleted(214)),
+            ("", " 1 old clip deleted.", " 214 old clips deleted."), "what was deleted");
+        Expect((TraySettings.LimitLabel(0), TraySettings.LimitLabel(50)), ("Unlimited", "50 GB"), "labels");
+    }
+
+    /// <summary>
+    /// A row of the menu as the user sees it. Setting is false for one that does something at once, and
+    /// Toggles is true for one that is switched on and off instead of being one of several.
+    /// </summary>
+    private sealed record Row(int Id, string Label, bool Checked, bool Enabled, bool Setting, bool Toggles);
+
+    /// <summary>
+    /// Clicks every setting in the menu. Afterwards the menu has to mark it, and a config read back from
+    /// the file has to build the same marks: a choice that is only in memory is gone after a restart.
+    /// </summary>
+    private static void ClicksAreSaved() => WithConfigFile("{ \"VideoBitrateMbps\": 6 } // mine", path =>
+    {
+        using var menu = new Menu(path);
+        var rows = menu.Rows();
+        Expect(rows.Select(r => r.Id).Distinct().Count(), rows.Count, "different menu ids");
+
+        menu.Click(rows.Single(r => r.Label.StartsWith("12 Mbps", StringComparison.Ordinal)).Id);
+        Expect(File.ReadAllText(path), "{ \"VideoBitrateMbps\": 12 } // mine", "file after a click");
+
+        // The codecs come before the encoders that rule one of them out.
+        var settings = rows.Where(r => r is { Setting: true, Enabled: true }).OrderByDescending(r => r.Id).ToList();
+        var refused = new List<string>();
+        foreach (var row in settings)
+        {
+            var before = Values(menu.Config);
+            var wanted = !row.Toggles || !menu.Rows().Single(r => r.Id == row.Id).Checked;
+            menu.Click(row.Id);
+            var marked = menu.Rows().Single(r => r.Id == row.Id).Checked;
+            if (marked != wanted && Values(menu.Config) == before)
+            {
+                refused.Add(row.Label);
+                continue;
+            }
+
+            using var restarted = new Menu(path);
+            Expect(marked, wanted, $"'{row.Label}' ({row.Id}) is marked");
+            Expect(restarted.Rows().Single(r => r.Id == row.Id).Checked, wanted, $"'{row.Label}' ({row.Id}) is marked after a restart");
+        }
+
+        // In either hotkey menu the key that saves the other clip, and nothing else.
+        Console.WriteLine($"       {settings.Count} settings clicked, refused: {string.Join(", ", refused)}");
+        Expect(refused.Count, 2, "clicks that changed nothing");
+
+        static string Values(ClippyConfig config) =>
+            System.Text.Json.JsonSerializer.Serialize(config, ClippyConfigContext.Default.ClippyConfig);
+    });
+
+    /// <summary>
+    /// ffmpeg is not part of the download. Without it an encoder that needs it is greyed and says so, and
+    /// the mark is on what is going to run.
+    /// </summary>
+    private static void Encoders() => InFolder(folder =>
+    {
+        var name = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+        var programs = Directory.CreateDirectory(Path.Combine(folder, "programs")).FullName;
+        var path = $"{Path.Combine(folder, "missing")}{Path.PathSeparator}{Path.PathSeparator}\"{programs}\"";
+        Expect(FfmpegLocator.IsIn(folder, path), false, "ffmpeg is found where there is none");
+        Expect(FfmpegLocator.IsIn(folder, null), false, "ffmpeg is found without a PATH");
+        File.WriteAllText(Path.Combine(programs, name), "");
+        Expect(FfmpegLocator.IsIn(folder, path), true, "ffmpeg is found in a folder of PATH");
+        Expect(FfmpegLocator.IsIn(programs, null), true, "ffmpeg is found next to the program");
+
+        if (File.Exists(Path.Combine(AppContext.BaseDirectory, name)))
+        {
+            Console.WriteLine($"       skipped the menu without ffmpeg: {name} is next to the program");
+            return;
+        }
+
+        // The encoder and codec rows: * is the mark, - is grey.
+        string Menu(string encoder)
+        {
+            var config = Path.Combine(folder, "config.json");
+            File.WriteAllText(config, $"{{ \"VideoEncoder\": \"{encoder}\" }}");
+            using var menu = new Menu(config);
+            return string.Join(" | ", menu.Rows().Where(r => r.Id is >= 1401 and <= 1405).OrderBy(r => r.Id)
+                .Select(r => $"{(r.Checked ? "*" : "")}{(r.Enabled ? "" : "-")}{r.Label}"));
+        }
+
+        var before = Environment.GetEnvironmentVariable("PATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", folder);
+#if WINDOWS
+            foreach (var encoder in ClippyConfig.SupportedVideoEncoders)
+                Expect(Menu(encoder),
+                    "-NVIDIA NVENC via ffmpeg (h264_nvenc) - needs ffmpeg.exe | -CPU x264 (libx264) - needs ffmpeg.exe | " +
+                    "*Direct NVENC (0-copy VRAM, no ffmpeg) | *HEVC / H.265  (sharper at the same bitrate) | H.264  (wider compatibility)",
+                    $"menu for {encoder} without ffmpeg");
+
+            Environment.SetEnvironmentVariable("PATH", programs);
+            Expect(Menu("libx264"),
+                "NVIDIA NVENC via ffmpeg (h264_nvenc) | *CPU x264 (libx264) | Direct NVENC (0-copy VRAM, no ffmpeg) | " +
+                "-HEVC / H.265 (Direct NVENC only) | *H.264  (wider compatibility)",
+                "menu for libx264 with ffmpeg");
+#else
+            const string codecs = " | *HEVC / H.265  (sharper at the same bitrate) | H.264  (wider compatibility)";
+            Expect(Menu("h264_nvenc"), "-CPU (x264 or x265, follows Video Codec) - needs ffmpeg | *Hardware (NVIDIA NVENC)" + codecs,
+                "menu for h264_nvenc without ffmpeg");
+            Environment.SetEnvironmentVariable("PATH", programs);
+            Expect(Menu("libx264"), "*CPU (x264 or x265, follows Video Codec) | Hardware (NVIDIA NVENC)" + codecs,
+                "menu for libx264 with ffmpeg");
+#endif
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", before);
+        }
+    });
+
+    private static void SaveRows() => WithConfigFile("{ \"ShortClipSeconds\": 90, \"LongClipHotkey\": \"NumPad1\" }", path =>
+    {
+        using var menu = new Menu(path);
+        List<Row> SaveRows() => [.. menu.Rows().Where(r => r.Label.StartsWith("Save Last", StringComparison.Ordinal)).OrderBy(r => r.Id)];
+#if WINDOWS
+        Expect(SaveRows().Any(r => r.Enabled), false, "a clip can be saved before there is a recording");
+        menu.StartRecording();
+#endif
+        var rows = SaveRows();
+        Expect(string.Join(", ", rows.Select(r => r.Label)), "Save Last 90 Seconds (F8), Save Last 3 Minutes (NumPad1)", "rows");
+        foreach (var (row, seconds) in new[] { (rows[0], 90.0), (rows[1], 180.0) })
+        {
+            Expect(row.Enabled, true, $"'{row.Label}' can be clicked");
+            menu.Click(row.Id);
+            Expect(menu.Saved.TryTake(out var saved, 5000) ? saved : 0, seconds, $"seconds saved by '{row.Label}'");
+        }
+
+        Expect(TraySettings.SaveLabel(60, "F8"), "Save Last 60 Seconds (F8)", "row for one minute");
+        Expect(TraySettings.SaveLabel(120, "F9"), "Save Last 2 Minutes (F9)", "row for two minutes");
+        Expect(TraySettings.SaveLabel(12.5, "F9"), "Save Last 12.5 Seconds (F9)", "row for a length set by hand");
+    });
+
+    /// <summary>
+    /// "Open Last Clip" opens the newest file by write time, and every way of getting that wrong is
+    /// invisible until a user watches the wrong moment open.
+    /// </summary>
+    private static void LastClip() => InFolder(folder =>
+    {
+        string Write(string name, DateTime when)
+        {
+            var file = Path.Combine(folder, name);
+            File.WriteAllText(file, "");
+            File.SetLastWriteTimeUtc(file, when);
+            return file;
+        }
+
+        Expect(PlatformClipPath.Newest(folder), null, "last clip of an empty folder");
+        // The newest one is neither the first nor the last by name, and it is created first ON PURPOSE:
+        // any other order fails here instead of agreeing by accident.
+        var newest = Write("clip-2.mp4", DateTime.UtcNow);
+        Write("clip-1.mp4", DateTime.UtcNow.AddHours(-1));
+        Write("clip-3.mp4", DateTime.UtcNow.AddHours(-2));
+        Write("notes.txt", DateTime.UtcNow.AddMinutes(1));
+        Expect(PlatformClipPath.Newest(folder), newest, "last clip");
+        Expect(PlatformClipPath.Newest(Path.Combine(folder, "does-not-exist")), null, "last clip of a missing folder");
+    });
+
+    private static void UpdateRow() => WithConfigFile("{}", path =>
+    {
+        using var menu = new Menu(path);
+        string Row() => menu.Rows().Single(r => r.Id == 1005).Label;
+        string Say(UpdateInfo info, bool asked) => string.Join(" / ", Cards.During(() => UpdateService.Report(info, asked)));
+        static UpdateInfo Found(string tag) => new(true, tag, "", "");
+        const string card = "Clippy Update: v98.0.0 is available. Choose Update to v98.0.0 in the tray menu.";
+
+        Expect((Say(UpdateInfo.Unknown("no network"), asked: false), Row()), ("", "Check for Updates"), "a failure nobody asked about");
+        Expect((Say(Found("v98.0.0"), asked: false), Row()), (card, "Update to v98.0.0"), "a new version");
+        Expect(Say(Found("v98.0.0"), asked: false), "", "the same version again");
+        Expect((Say(UpdateInfo.Unknown("no network"), asked: true), Row()), ("Update Failed: no network", "Update to v98.0.0"), "a failure after a click");
+        Expect((Say(Found("v99.0.0"), asked: true), Row()), ("", "Update to v99.0.0"), "a click, which goes on to install it");
+        Expect((Say(UpdateInfo.UpToDate, asked: true), Row()),
+            ($"Up to Date: Clippy {UpdateService.Version} is the latest version", "Check for Updates"), "nothing newer after a click");
+        Expect(Say(UpdateInfo.UpToDate, asked: false), "", "nothing newer at startup");
+    });
+
+#if WINDOWS
+    /// <summary>The Windows menu, built but never shown, and read back from Windows.</summary>
+    private sealed class Menu(string configPath) : IDisposable
+    {
+        public readonly ClippyConfig Config = ClippyConfig.LoadFrom(configPath);
+        private TrayIcon? tray;
+        private TrayIcon Tray => tray ??= new TrayIcon(Config, () => Path.Combine(Path.GetDirectoryName(configPath)!, "clips"), () => { });
+
+        public List<Row> Rows()
+        {
+            var rows = new List<Row>();
+            var menu = Tray.BuildMenu();
+            try { Read(menu, inSubmenu: false); }
+            finally { DestroyMenu(menu); }
+            return rows;
+
+            void Read(nint from, bool inSubmenu)
+            {
+                const uint MF_BYPOSITION = 0x400, MF_GRAYED = 0x1, MF_CHECKED = 0x8, MF_SEPARATOR = 0x800;
+                for (var i = 0; i < GetMenuItemCount(from); i++)
+                {
+                    if (GetSubMenu(from, i) is var sub and not 0)
+                    {
+                        Read(sub, inSubmenu: true);
+                        continue;
+                    }
+
+                    var state = GetMenuState(from, (uint)i, MF_BYPOSITION);
+                    if ((state & MF_SEPARATOR) != 0)
+                        continue;
+                    var text = new char[256];
+                    var length = GetMenuStringW(from, (uint)i, text, text.Length, MF_BYPOSITION);
+                    var label = new string(text, 0, length);
+                    rows.Add(new Row((int)GetMenuItemID(from, i), label, (state & MF_CHECKED) != 0, (state & MF_GRAYED) == 0,
+                        inSubmenu, Toggles: label == "Play Sound"));
+                }
+            }
+        }
+
+        public void Click(int id) => Tray.OnMenuClicked((uint)id);
+
+        public readonly BlockingCollection<double> Saved = [];
+
+        /// <summary>The thread that saves clips, without the keyboard hook that also feeds it.</summary>
+        public void StartRecording()
+        {
+            var hotkeys = new HotkeyService(Saved.Add, Config);
+            hotkeys.StartWorker();
+            Tray.saveClip = hotkeys.Request;
+        }
+
+        public void Dispose() => tray?.Dispose();
+
+        [DllImport("user32.dll")] private static extern int GetMenuItemCount(nint menu);
+        [DllImport("user32.dll")] private static extern uint GetMenuItemID(nint menu, int position);
+        [DllImport("user32.dll")] private static extern nint GetSubMenu(nint menu, int position);
+        [DllImport("user32.dll")] private static extern uint GetMenuState(nint menu, uint item, uint flags);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetMenuStringW(nint menu, uint item, [Out] char[] text, int capacity, uint flags);
+        [DllImport("user32.dll")] private static extern bool DestroyMenu(nint menu);
+    }
+#endif
+
+    /// <summary>Collects what the user would be shown while the action runs.</summary>
+    private sealed class Cards : INotificationPresenter
+    {
+        private readonly List<string> shown = [];
+
+        public static List<string> During(Action action)
+        {
+            var cards = new Cards();
+            NotificationCenter.SetPresenter(cards);
+            try { action(); }
+            finally { NotificationCenter.SetPresenter(null); }
+            return cards.shown;
+        }
+
+        public void ShowOrUpdate(NotificationPayload payload) => shown.Add($"{payload.Title}: {payload.Subtitle}");
+
+        public void Dispose() { }
+    }
+
+#if LINUX
+    /// <summary>A recorder that only remembers what the menu asked of it.</summary>
+    internal sealed class Host(ClippyConfig config, string folder) : LinuxTrayIcon.IHost
+    {
+        public readonly List<string> Asked = [];
+        public (string Name, string Description)[] Sinks = [("sink.a", "Speakers"), ("sink.b", "Headset")];
+
+        public ClippyConfig Config => config;
+        public string ClipsFolder => Path.Combine(folder, "clips");
+        public string ConfigPath => Path.Combine(folder, "config.json");
+        public readonly BlockingCollection<double> Saved = [];
+        public string SaveClip(bool shortClip) { Saved.Add(shortClip ? config.ShortClipSeconds : config.LongClipSeconds); return ""; }
+        public void SetVideoEncoding(int bitrateMbps, string codec, string encoder) => Asked.Add($"video {bitrateMbps} {codec} {encoder}");
+        public int Listed;
+        public IReadOnlyList<(string Name, string Description)> ListAudioSinks() { Listed++; return Sinks; }
+        public void SetClipsFolder(string path) => Asked.Add($"folder {path}");
+        public void SelectScreen() => Asked.Add("screen");
+        public void RestartAudio() => Asked.Add($"audio {config.AudioDevice} {config.MicrophoneDevice} {config.RecordMicrophone}");
+        public IReadOnlyList<(string Name, string Description)> ListMicrophones() => [("mic.a", "Webcam"), ("mic.b", "Desk")];
+        public void RebindHotkeys(string shortKey, string longKey) => Asked.Add($"keys {shortKey} {longKey}");
+        public void RestartProcess() => Asked.Add("restart");
+        public void RequestExit() => Asked.Add("exit");
+    }
+
+    /// <summary>The Linux menu, as a panel would ask for it.</summary>
+    private sealed class Menu : IDisposable
+    {
+        public readonly ClippyConfig Config;
+        public readonly BlockingCollection<double> Saved;
+        private readonly LinuxTrayIcon tray;
+
+        public Menu(string configPath)
+        {
+            Config = ClippyConfig.LoadFrom(configPath);
+            var host = new Host(Config, Path.GetDirectoryName(configPath)!);
+            Saved = host.Saved;
+            tray = new LinuxTrayIcon(host);
+        }
+
+        // "Start with System" is marked like a setting, but a click would change this system's autostart.
+        public List<Row> Rows() =>
+        [
+            .. LinuxTrayIcon.FlattenMenu(tray.BuildMenu()).Select(e =>
+                new Row(e.Id, e.Label, e.ToggleState == 1, e.Enabled,
+                    Setting: e.ToggleType is not null && e.Label != "Start with System", Toggles: e.ToggleType == "checkmark")),
+        ];
+
+        public void Click(int id) => tray.OnMenuClicked(id);
+
+        public void Dispose() => tray.Dispose();
+    }
+
+    private static void MenuIsBuiltOnce() => InFolder(folder =>
+    {
+        var host = new Host(new ClippyConfig(), folder);
+        using var tray = new LinuxTrayIcon(host);
+        int[] ids = [0, .. LinuxTrayIcon.FlattenMenu(tray.BuildMenu()).Select(e => e.Id), 9999];
+        var request = new DbusWriter();
+        var (length, start) = request.BeginArray(4);
+        foreach (var id in ids)
+            request.Int32(id);
+        request.EndArray(length, start);
+        request.WriteStringArray([]);
+
+        host.Listed = 0;
+        var answer = tray.ServeGetGroupProperties(new DbusReader(request.ToBytes()));
+        Expect(host.Listed, 1, $"menus built for {ids.Length} ids");
+        var text = System.Text.Encoding.UTF8.GetString(answer);
+        foreach (var label in new[] { "Open Clips Folder", "NumPad 9", "Headset", "Exit" })
+            Expect(text.Contains(label), true, $"'{label}' is in the answer");
+    });
+
+    private static void RefusalsAreShown() => InFolder(folder =>
+    {
+        var path = Path.Combine(folder, "config.json");
+        File.WriteAllText(path, "{ \"ShortClipHotkey\": \"F2\" }");
+        var host = new Host(ClippyConfig.LoadFrom(path), folder);
+        using var tray = new LinuxTrayIcon(host);
+        int Row(string label) => LinuxTrayIcon.FlattenMenu(tray.BuildMenu()).First(e => e.Label == label).Id;
+        string Click(int id) => string.Join(" / ", Cards.During(() => tray.OnMenuClicked(id)));
+
+        Expect(Click(3000 + 8), "Clippy: F9 already saves the long clip. Choose another key.", "answer to a taken key");
+        Expect(Click(4000 + 1), "Clippy: F2 already saves the short clip. Choose another key.", "answer to the other taken key");
+        Expect(Click(Row("Open Last Clip")), "Clippy: No clips yet. Press F2 to save one.", "answer without a clip");
+
+        // The index of a click belongs to the menu the user saw, whatever is plugged in since.
+        var headset = Row("Headset");
+        host.Sinks = [("sink.b", "Headset")];
+        Click(headset);
+        Expect(ClippyConfig.LoadFrom(path).AudioDevice, "sink.b", "device picked from the menu that was open");
+
+        // A file that cannot be replaced: the choice is in force, and the user learns that it will not last.
+        File.Delete(path);
+        Directory.CreateDirectory(path);
+        Expect(Click(Row("15 seconds")).StartsWith("Clippy: The change could not be saved to config.json"), true, "answer when saving fails");
+        Expect(host.Config.ShortClipSeconds, 15.0, "clip length in force");
+    });
+
+    /// <summary>
+    /// With stand-ins for the two dialogs on PATH. The first may be missing, may fail to open or may be
+    /// cancelled, and only the last of these ends the question.
+    /// </summary>
+    private static void FolderDialog() => InFolder(folder =>
+    {
+        Expect(string.Join(" | ", LinuxTrayIcon.FolderDialogs("/home/a b/clips").Select(d => $"{d.Program} {string.Join(" ", d.Arguments)}")),
+            "zenity --file-selection --directory --filename=/home/a b/clips/ | kdialog --getexistingdirectory /home/a b/clips",
+            "the two dialogs");
+
+        var programs = Directory.CreateDirectory(Path.Combine(folder, "bin")).FullName;
+        var chosen = Directory.CreateDirectory(Path.Combine(folder, "my clips")).FullName;
+        void Program(string name, string body)
+        {
+            var file = Path.Combine(programs, name);
+            File.WriteAllText(file, $"#!/bin/sh\n{body}\n");
+            if (OperatingSystem.IsLinux())
+                File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        var config = Path.Combine(folder, "config.json");
+        File.WriteAllText(config, "{ \"OutputFolder\": \"\", \"MaxClipsFolderSizeGB\": 10 }");
+        var host = new Host(ClippyConfig.LoadFrom(config), folder);
+        using var tray = new LinuxTrayIcon(host);
+        var path = Environment.GetEnvironmentVariable("PATH");
+        Environment.SetEnvironmentVariable("PATH", programs);
+        try
+        {
+            string Pick() => string.Join(" / ", Cards.During(tray.PickClipsFolder));
+            Expect(Pick(), "Clippy: Install zenity or kdialog to choose a folder, or set OutputFolder in config.json.", "answer without a dialog");
+
+            Program("kdialog", $"echo '{chosen}'");
+            Program("zenity", "exit 1");
+            Expect(Pick(), "", "answer to a cancelled dialog");
+            Expect(host.Config.OutputFolder, "clips", "folder after a cancelled dialog");
+
+            Program("zenity", "exit 255");
+            Expect(Pick(), $"Clippy: Clips folder: {chosen}", "answer to a folder from the second dialog");
+            var restarted = ClippyConfig.LoadFrom(config);
+            Expect((restarted.OutputFolder, restarted.MaxClipsFolderSizeGB), (chosen, 0), "folder and limit in the file");
+            Expect(host.Asked.Last(), $"folder {chosen}", "what the recorder was told");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", path);
+        }
+    });
+#endif
+}

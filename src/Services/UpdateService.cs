@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Clippy;
@@ -58,28 +59,22 @@ internal static class UpdateService
     public static bool IsInstalled =>
         File.Exists(Path.Combine(AppContext.BaseDirectory, "unins000.exe"));
 
-    /// <summary>
-    /// The asset that updates THIS copy, or the other one when a release ships only that. On Linux
-    /// there is no fallback: a release without the tarball (an older, Windows-only one) reads as
-    /// "no matching asset" and therefore no update, which is the honest answer -- a Linux copy
-    /// must never land on a Windows asset.
-    /// </summary>
-    private static string WantedAsset => !OperatingSystem.IsWindows() ? AssetLinux
+    /// <summary>The only asset that can update THIS copy: how it is applied follows from what it is.</summary>
+    internal static string WantedAsset => !OperatingSystem.IsWindows() ? AssetLinux
         : IsInstalled ? AssetSetup : AssetPortable;
-    private static string FallbackAsset => !OperatingSystem.IsWindows() ? ""
-        : IsInstalled ? AssetPortable : AssetSetup;
 
     public static string Version => CurrentVersion;
 
     /// <summary>
     /// Held by whoever is writing a clip, for as long as that takes. An update ends the process with
     /// Environment.Exit, which stops the other threads wherever they are, so it takes this first and
-    /// keeps it: the clip in progress is finished and no new one is begun.
+    /// keeps it: the clip in progress is finished and no new one is begun. A recorder that was told to
+    /// stop does the same before it takes the capture and the history down.
     /// </summary>
     internal static readonly SemaphoreSlim ExportSlot = new(1, 1);
 
     /// <summary>A long clip is written in seconds; an export that takes this long is not going to finish.</summary>
-    private static readonly TimeSpan ExportWait = TimeSpan.FromSeconds(60);
+    internal static readonly TimeSpan ExportWait = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// How long a download may go without a single byte. There is deliberately no limit on the whole:
@@ -130,53 +125,23 @@ internal static class UpdateService
             if (root.TryGetProperty("body", out var bodyElement) && bodyElement.ValueKind == JsonValueKind.String)
                 releaseNotes = ExtractChangeSummary(bodyElement.GetString() ?? "");
 
-            if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+            if (!IsNewer(tag, CurrentVersion))
             {
-                Log($"Release {tag} has no valid assets array; staying on {CurrentVersion}.");
+                Log($"The latest release '{tag}' is not newer than {CurrentVersion}; staying on {CurrentVersion}.");
                 return UpdateInfo.UpToDate;
             }
 
-            var assetList = new List<(string Name, string Url)>();
-            foreach (var asset in assets.EnumerateArray())
-            {
-                if (asset.TryGetProperty("name", out var name) &&
-                    asset.TryGetProperty("browser_download_url", out var download))
-                {
-                    assetList.Add((name.GetString() ?? "", download.GetString() ?? ""));
-                }
-            }
-
-            Log($"Release {tag} contains {assetList.Count} asset(s):" + Environment.NewLine +
-                string.Join(Environment.NewLine, assetList.Select(a => $"  - {a.Name}: {a.Url}")));
-
-            var isInstalled = IsInstalled;
             var wanted = WantedAsset;
-            var fallback = FallbackAsset;
-            Log($"Mode: {(isInstalled ? "Installed (Setup)" : "Portable (Zip)")}. Wanted: '{wanted}', fallback: '{fallback}'.");
-
-            var chosen = assetList.FirstOrDefault(a => string.Equals(a.Name, wanted, StringComparison.OrdinalIgnoreCase));
-            if (chosen.Url is null)
+            if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array ||
+                FindAsset(assets, wanted) is not { } downloadUrl)
             {
-                Log($"Wanted asset '{wanted}' not found, trying fallback '{fallback}'...");
-                chosen = assetList.FirstOrDefault(a => string.Equals(a.Name, fallback, StringComparison.OrdinalIgnoreCase));
+                // There is something newer, so "up to date" would be the wrong answer.
+                Log($"Release {tag} has no '{wanted}'; staying on {CurrentVersion}.");
+                return UpdateInfo.Unknown($"Release {tag} has no {wanted} yet");
             }
 
-            if (chosen.Url is null)
-            {
-                Log($"No matching asset ('{wanted}' or '{fallback}') found in release {tag}.");
-                return UpdateInfo.UpToDate;
-            }
-
-            Log($"Selected asset: '{chosen.Name}' with URL: {chosen.Url}");
-
-            if (tag.Length == 0 || !IsNewer(tag, CurrentVersion))
-            {
-                Log($"{tag} is not newer than {CurrentVersion}; staying on {CurrentVersion}.");
-                return UpdateInfo.UpToDate;
-            }
-
-            Log($"Update available: {CurrentVersion} -> {tag} ({chosen.Url}).");
-            return new UpdateInfo(true, tag, chosen.Url, releaseNotes);
+            Log($"Update available: {CurrentVersion} -> {tag} ({downloadUrl}).");
+            return new UpdateInfo(true, tag, downloadUrl, releaseNotes);
         }
         catch (Exception ex)
         {
@@ -184,6 +149,90 @@ internal static class UpdateService
             return UpdateInfo.Unknown(ex is JsonException ? "GitHub sent an unexpected answer" : "GitHub could not be reached");
         }
     }
+
+    /// <summary>
+    /// The newer version a check has found, for the row in the tray menu; null when none is known. A check
+    /// that fails later says nothing about it and does not take it back.
+    /// </summary>
+    public static string? AvailableTag => availableTag;
+
+    private static volatile string? availableTag;
+
+    /// <summary>
+    /// One check, and what follows from it. False when GitHub gave no answer.
+    ///
+    /// Asking from the menu means "update me", so that installs what it finds, which replaces the program
+    /// and ends the process. The check at startup only mentions it: replacing a program under a user who
+    /// did not ask for it, mid-game, is not a decision software should make on its own.
+    /// </summary>
+    public static async Task<bool> CheckAndReportAsync(bool userInitiated)
+    {
+        // Only for somebody who waits for it: this card stays until another one replaces it.
+        if (userInitiated)
+            NotificationCenter.CheckingForUpdates();
+
+        var info = await CheckForUpdateAsync().ConfigureAwait(false);
+        Report(info, userInitiated);
+        if (userInitiated && info.Available)
+            await ApplyUpdateAsync(info.Tag, info.DownloadUrl, info.ReleaseNotes).ConfigureAwait(false);
+        return info.Problem is null;
+    }
+
+    /// <summary>
+    /// The check at startup. Started at logon, Clippy is often running before the network is, so it is
+    /// repeated until there is an answer.
+    /// </summary>
+    public static async Task CheckInBackgroundAsync()
+    {
+        while (!await CheckAndReportAsync(userInitiated: false).ConfigureAwait(false))
+            await Task.Delay(TimeSpan.FromHours(1)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Keeps the result for the menu and tells the user, who hears about a failure or about nothing new
+    /// only after asking, and about a new version once.
+    /// </summary>
+    internal static void Report(UpdateInfo info, bool userInitiated)
+    {
+        if (info.Problem is { } problem)
+        {
+            if (userInitiated)
+                NotificationCenter.UpdateFailed(problem);
+            return;
+        }
+
+        var known = availableTag;
+        availableTag = info.Available ? info.Tag : null;
+        if (!info.Available && userInitiated)
+            NotificationCenter.UpToDate(Version);
+        else if (info.Available && !userInitiated && info.Tag != known)
+            NotificationCenter.UpdateAvailable(info.Tag);
+    }
+
+    /// <summary>
+    /// The download address of an asset, or null. The checksum GitHub reports for it becomes the fragment
+    /// of the address, a part that is never sent to a server, so that <see cref="DownloadReleaseAsync"/>
+    /// can compare it with what arrived.
+    /// </summary>
+    private static string? FindAsset(JsonElement assets, string wanted)
+    {
+        foreach (var asset in assets.EnumerateArray())
+        {
+            if (!asset.TryGetProperty("name", out var name) || !asset.TryGetProperty("browser_download_url", out var url) ||
+                !string.Equals(name.GetString(), wanted, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // Null for files uploaded before GitHub began to report it.
+            var digest = asset.TryGetProperty("digest", out var element) ? element.GetString() : null;
+            return digest?.StartsWith("sha256:", StringComparison.Ordinal) == true
+                ? $"{url.GetString()}{ChecksumFragment}{digest["sha256:".Length..]}"
+                : url.GetString();
+        }
+
+        return null;
+    }
+
+    private const string ChecksumFragment = "#sha256=";
 
     /// <summary>
     /// Compares two tags as dotted numbers. Anything unparseable counts as "not newer", so a
@@ -209,20 +258,33 @@ internal static class UpdateService
     }
 
     /// <summary>
-    /// The one line of the release notes the completed card shows. Markdown scaffolding is
-    /// stripped, headers and bullets flattened, and the result capped -- the card is a report of
-    /// what changed, not the changelog itself.
+    /// The one line of the release notes the completed card shows: the first change GitHub lists under
+    /// "What's Changed", or the first line of text when there is no such list, because no pull request was
+    /// merged. The release workflow puts the same "Installation Options" into every release, and they say
+    /// nothing about what is new. Markdown, the author and the link are stripped.
     /// </summary>
     internal static string ExtractChangeSummary(string body)
     {
-        foreach (var raw in body.Split('\n'))
+        var lines = body.Split('\n').Select(line => line.Trim()).ToArray();
+        int Heading(string text) => Array.FindIndex(lines, line => line.StartsWith('#') && line.Contains(text));
+        var notes = Heading("What's Changed") is >= 0 and var changes ? lines.Skip(changes + 1)
+            : Heading("Installation Options") is >= 0 and var installation ? lines.Take(installation)
+            : lines;
+        foreach (var raw in notes)
         {
-            var line = raw.Trim();
-            if (line.Length == 0 || line.StartsWith('#') || line.StartsWith('!') || line.StartsWith('<'))
+            if (raw.StartsWith('#') || raw.StartsWith('!') || raw.StartsWith('<') || raw.StartsWith("**Full Changelog"))
                 continue;
-            line = line.TrimStart('*', '-', '+', ' ').Trim();
+            var line = raw.TrimStart('*', '-', '+', ' ').Replace("**", "").Replace("`", "").Trim();
+            // "* fix(tray): the menu opens by @user in https://github.com/..."
+            var author = line.LastIndexOf(" by @", StringComparison.Ordinal);
+            if (author > 0)
+                line = line[..author];
+            var prefix = line.IndexOf(": ", StringComparison.Ordinal);
+            if (prefix > 0 && line[..prefix].All(c => char.IsAsciiLetterLower(c) || "()-/!".Contains(c)))
+                line = line[(prefix + 2)..];
             if (line.Length == 0)
                 continue;
+            line = char.ToUpperInvariant(line[0]) + line[1..];
             return line.Length <= 120 ? line : line[..117] + "...";
         }
         return "";
@@ -355,6 +417,9 @@ internal static class UpdateService
     /// HttpClient.Timeout ends with the headers when the body is streamed, so a server that stops
     /// halfway would be waited for forever. The clock here is restarted by every chunk instead.
     ///
+    /// A checksum in the fragment of the address is compared as well. It comes from the same place as the
+    /// file, so it proves that the file arrived as it was published, not who published it.
+    ///
     /// file:// is not a scheme the release server hands out; it exists for --test-update-apply,
     /// which exercises the apply logic against a local archive without a GitHub release.
     /// </summary>
@@ -413,6 +478,14 @@ internal static class UpdateService
             }
         }
 
+        if (uri?.Fragment.StartsWith(ChecksumFragment, StringComparison.Ordinal) == true)
+        {
+            await using var file = File.OpenRead(targetPath);
+            var actual = Convert.ToHexString(await SHA256.HashDataAsync(file).ConfigureAwait(false));
+            if (!actual.Equals(uri.Fragment[ChecksumFragment.Length..], StringComparison.OrdinalIgnoreCase))
+                throw new IOException($"{what}: the checksum differs from the published one ({actual}); nothing is applied.");
+        }
+
         Log($"Downloaded {what} successfully ({new FileInfo(targetPath).Length} bytes).");
     }
 
@@ -441,17 +514,17 @@ internal static class UpdateService
     /// </summary>
     private static async Task ApplyViaTarballAsync(string version, string downloadUrl, string releaseNotes)
     {
-        var temp = Path.GetTempPath();
-        var tarPath = Path.Combine(temp, $"clippy_update_{Guid.NewGuid():N}.tar.gz");
-        var extractDir = Path.Combine(temp, "clippy_extracted_linux");
+        // A new folder that only this user can enter: /tmp is shared, and a fixed name there belongs to
+        // whichever account updated first.
+        var work = Directory.CreateTempSubdirectory("clippy-update-").FullName;
+        var tarPath = Path.Combine(work, "release.tar.gz");
+        var extractDir = Path.Combine(work, "files");
 
         try
         {
             await DownloadReleaseAsync(version, downloadUrl, tarPath, "tarball").ConfigureAwait(false);
             NotificationCenter.UpdateInstalling(version, "Extracting & updating app + native bridge...");
 
-            if (Directory.Exists(extractDir))
-                Directory.Delete(extractDir, true);
             Directory.CreateDirectory(extractDir);
             // System.Formats.Tar's strict parser chokes on the GNU-flavoured headers the release
             // CI writes ("Unable to parse number"), so extraction goes through the same tar binary
@@ -492,7 +565,6 @@ internal static class UpdateService
             if (!shipped.Any(f => Path.GetFileName(f).Equals("Clippy", StringComparison.Ordinal)))
                 throw new InvalidOperationException("no Clippy binary inside the downloaded archive");
             Log($"Applying {shipped.Count} file(s) from the archive into {installDir}.");
-            var carriedNativeBridge = shipped.Any(f => Path.GetFileName(f).Equals("libclippy_linux.so", StringComparison.Ordinal));
 
             var backups = new List<(string Destination, string Backup)>();
             try
@@ -512,6 +584,8 @@ internal static class UpdateService
                     if (OperatingSystem.IsLinux())
                         File.SetUnixFileMode(destination, File.GetUnixFileMode(file));
                 }
+
+                VerifyStarts(currentBinary);
             }
             catch (Exception)
             {
@@ -535,22 +609,20 @@ internal static class UpdateService
             }
             foreach (var (_, backup) in backups)
                 RemoveIfPresent(backup);
+            // Not left to the end: an exec that works never comes back here.
+            RemoveFolder(work);
 
             await HoldExportsAsync().ConfigureAwait(false);
 
 #if LINUX
-            // The lock must go before the replacement starts: it is held by an fd opened without
-            // close-on-exec, which even survives an exec -- the successor would otherwise find
-            // its own predecessor holding it and exit as a duplicate after the 5 s handoff wait.
+            // Before the replacement starts, which would otherwise wait for a lock that this process
+            // still holds and leave as a duplicate.
             LinuxSingleInstance.Release();
 #endif
 
             // The restart is about to replace this process: the one report of what changed travels
             // in a file, and the --updated startup turns it into the completed card.
-            WriteUpdateSummaryMarker(version, releaseNotes,
-                carriedNativeBridge
-                    ? "Updated Clippy + libclippy_linux.so (config & service kept)"
-                    : "Updated Clippy (config & service kept)");
+            WriteUpdateSummaryMarker(version, releaseNotes, "Your settings are kept.");
 
             NotificationCenter.UpdateInstalling(version, "Restarting into the new version...");
             var replayArguments = BuildRestartArguments();
@@ -571,9 +643,35 @@ internal static class UpdateService
         }
         catch (Exception)
         {
-            RemoveIfPresent(tarPath);
+            RemoveFolder(work);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Runs a program once with --help and throws unless it answers. A binary that needs a newer glibc
+    /// than this system has is replaced and exec'd without an error, and dies before its first line: by
+    /// then the version that worked is gone. --help is answered before the instance lock is touched, so
+    /// the recorder that is running does not notice.
+    /// </summary>
+    internal static void VerifyStarts(string binary)
+    {
+        using var process = Process.Start(new ProcessStartInfo(binary, "--help")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        }) ?? throw new InvalidOperationException($"{binary} could not be started");
+        _ = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(20_000))
+        {
+            process.Kill();
+            throw new InvalidOperationException("the new version did not answer --help within 20 s");
+        }
+
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException(
+                $"the new version does not run on this system (exit {process.ExitCode}): {errors.Result.Trim()}");
     }
 
     /// <summary>
@@ -615,7 +713,7 @@ internal static class UpdateService
             VerifyExecutableImage(setupPath);
             NotificationCenter.UpdateInstalling(version, "Running silent installer...");
             await HoldExportsAsync().ConfigureAwait(false);
-            WriteUpdateSummaryMarker(version, releaseNotes, "Updated via the silent installer (config & shortcuts kept)");
+            WriteUpdateSummaryMarker(version, releaseNotes, "Your settings and shortcuts are kept.");
 
             try
             {
@@ -677,7 +775,7 @@ internal static class UpdateService
                 throw new InvalidOperationException("no Clippy.exe inside the downloaded archive");
 
             await HoldExportsAsync().ConfigureAwait(false);
-            WriteUpdateSummaryMarker(version, releaseNotes, "Updated Clippy.exe + clippy_nvenc.dll (config & shortcuts kept)");
+            WriteUpdateSummaryMarker(version, releaseNotes, "Your settings and shortcuts are kept.");
 
             Log($"Launching detached apply script for: {extractDir}");
             StartPortableApply(extractDir, AppContext.BaseDirectory, zipPath);
@@ -699,6 +797,19 @@ internal static class UpdateService
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Log($"Could not remove temporary file {path} ({ex.GetType().Name}).");
+        }
+    }
+
+    private static void RemoveFolder(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log($"Could not remove temporary folder {path} ({ex.GetType().Name}).");
         }
     }
 
@@ -754,7 +865,7 @@ internal static class UpdateService
     /// that gave up may have replaced one of the exe and the DLL and not the other, and that pair does
     /// not work together, so both are put back first.
     /// </summary>
-    private const string ApplyScript = """
+    internal const string ApplyScript = """
         @echo off
         setlocal EnableExtensions DisableDelayedExpansion
         set "SYS=%SystemRoot%\System32"
@@ -800,14 +911,14 @@ internal static class UpdateService
         " & if exist \"%CLIPPY_EXE%\" start \"\" \"%CLIPPY_EXE%\" --restart-handoff))" +
         " & del /q \"%CLIPPY_PACKAGE%\"";
 
-    internal static Process StartPortableApply(string extractDir, string appDir, string zipPath)
+    internal static Process StartPortableApply(string extractDir, string appDir, string zipPath, string script = ApplyScript)
     {
         var backupDir = Path.TrimEndingDirectorySeparator(extractDir) + "_previous";
         // What an interrupted update left there must not be put back as if it were the current version.
         if (Directory.Exists(backupDir))
             Directory.Delete(backupDir, recursive: true);
 
-        File.WriteAllText(Path.Combine(extractDir, "apply_update.cmd"), ApplyScript.ReplaceLineEndings("\r\n"));
+        File.WriteAllText(Path.Combine(extractDir, "apply_update.cmd"), script.ReplaceLineEndings("\r\n"));
         return StartDetached("\"%CLIPPY_FROM%\\apply_update.cmd\"", appDir, zipPath,
             ("CLIPPY_FROM", extractDir),
             ("CLIPPY_BACKUP", backupDir));
@@ -853,46 +964,25 @@ internal static class UpdateService
     }
 
     /// <summary>
-    /// Self-check verifying update check, asset enumeration, zip extraction with overwrite,
-    /// and HTTP download connectivity.
+    /// Checks that this machine reaches the release server: the update check and one download. What is
+    /// done with the files is covered by --test-config, which needs no network.
     /// </summary>
     public static async Task<int> RunSelfTest()
     {
         var failures = 0;
         Log("Running update self-test...");
 
-        // 1. Check update check and asset resolution
         var info = await CheckForUpdateAsync();
-        Console.WriteLine($"[ OK ] CheckForUpdateAsync completed successfully (Available: {info.Available}, Tag: '{info.Tag}').");
-
-        // 2. Test directory cleanup and zip extraction logic
-        try
+        if (info.Problem is { } problem)
         {
-            var testTemp = Path.Combine(Path.GetTempPath(), $"clippy_test_{Guid.NewGuid():N}");
-            var testZip = Path.Combine(Path.GetTempPath(), $"clippy_test_{Guid.NewGuid():N}.zip");
-            Directory.CreateDirectory(testTemp);
-            File.WriteAllText(Path.Combine(testTemp, "dummy.txt"), "hello");
-            ZipFile.CreateFromDirectory(testTemp, testZip);
-
-            // Re-extracting to existing directory with cleanup
-            if (Directory.Exists(testTemp))
-                Directory.Delete(testTemp, true);
-            ZipFile.ExtractToDirectory(testZip, testTemp, overwriteFiles: true);
-
-            if (!File.Exists(Path.Combine(testTemp, "dummy.txt")))
-                throw new InvalidOperationException("Zip extraction failed to restore dummy.txt");
-
-            Directory.Delete(testTemp, true);
-            File.Delete(testZip);
-            Console.WriteLine("[ OK ] Zip extraction with cleanup and overwriteFiles succeeded.");
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] Zip extraction self-test: {ex.Message}");
+            Console.WriteLine($"[FAIL] Update check: {problem}");
             failures++;
         }
+        else
+        {
+            Console.WriteLine($"[ OK ] Update check answered (Available: {info.Available}, Tag: '{info.Tag}').");
+        }
 
-        // 3. Test HTTP download stream with configured timeout and User-Agent
         try
         {
             using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
@@ -909,38 +999,6 @@ internal static class UpdateService
         {
             Console.WriteLine($"[FAIL] Download test: {ex.Message}");
             failures++;
-        }
-
-        // 4. Test installer command line syntax with cmd.exe /c start.
-        // Windows-only: the installer this exercises is an Inno Setup exe driven by cmd, and a
-        // Linux box has no cmd.exe to launch -- skipping there is the honest result, not a pass.
-        if (OperatingSystem.IsWindows())
-        {
-            try
-            {
-                var dummyExe = "cmd.exe";
-                var dummyArgs = "/c exit 0";
-                var cmdLine = $"/c \"%SystemRoot%\\System32\\ping.exe -n 1 127.0.0.1 >nul & start \"\" \"{dummyExe}\" {dummyArgs}\"";
-                using var proc = Process.Start(new ProcessStartInfo("cmd.exe", cmdLine)
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                });
-                proc?.WaitForExit(5000);
-                if (proc is null || proc.ExitCode != 0)
-                    throw new InvalidOperationException($"cmd start test exited with code {proc?.ExitCode}");
-
-                Console.WriteLine("[ OK ] Installer cmd.exe /c start command syntax succeeded.");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[FAIL] Installer cmd syntax test: {ex.Message}");
-                failures++;
-            }
-        }
-        else
-        {
-            Console.WriteLine("[SKIP] Installer cmd syntax test is Windows-only.");
         }
 
         Console.WriteLine(failures == 0 ? "UPDATE SELFTEST: OK" : $"UPDATE SELFTEST: FAILED ({failures})");

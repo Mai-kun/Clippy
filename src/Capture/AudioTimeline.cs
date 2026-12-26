@@ -18,24 +18,31 @@ internal readonly record struct AudioPlacement(int SilenceFrames, int SkipFrames
 /// not normally reach back that far, so the silence in front of it would be encoded only to be thrown
 /// away: the timeline jumps over it instead, on an AAC frame boundary, and timestamps stay exact on both
 /// sides. A clip long enough to contain the jump shows it as one long audio sample, still in sync.
+///
+/// The clock of a sound card is a few tens of ppm off, seconds per day. That moves the time stamps and
+/// never a sample: a jump of at most 5 ms between two AAC frames, minutes apart.
 /// </summary>
 internal sealed class AudioTimeline
 {
     /// <summary>AAC-LC frame size, fixed.</summary>
     public const int SamplesPerFrame = 1024;
 
-    // Packets are ~10 ms and the device clock drifts by tens of ppm, so anything below the threshold is
-    // left alone on purpose: correcting it would nudge every packet and turn a measured drift into
-    // injected error.
+    // Packets are ~10 ms and their stamps jitter. Below this nothing is missing; filling it would put
+    // silence between packets that belong together.
     public const double GapThresholdSeconds = 0.04;
 
-    // The same drift in the other direction: a device clock running fast delivers more samples than
-    // time has passed, seconds per day of it, and there is no gap to notice that by. Longer than the
+    // More samples than time has passed, for instance after a device was switched. Longer than the
     // 100 ms capture buffer, so packets of one buffer stamped with the same time never trigger it.
     public const double OverlapThresholdSeconds = 0.12;
 
-    // Enough for the longest clip the tray offers, 5 minutes, plus the slack of the replay history and
-    // the 45 s segment it is trimmed by. About a second of encoding, well within what the queue holds.
+    // Between the two thresholds the distance is jitter and drift. Jitter has the same average in every
+    // thousand packets, five or ten seconds of sound, whatever the driver stamps them with, so when the
+    // average moves that is drift.
+    private const int DriftPackets = 1000;
+    private const double DriftStepSeconds = 0.005;
+
+    // Enough for the longest clip the tray offers, plus the slack of the replay history and the segment
+    // it is trimmed by. About a second of encoding, well within what the queue holds.
     public const double MaxSilenceSeconds = 360;
 
     private readonly int sampleRate;
@@ -50,6 +57,9 @@ internal sealed class AudioTimeline
     private long samples;
     private long inputRunStart;
     private double inputRunSeconds;
+    private double gapSum;
+    private int gapCount;
+    private double? usualGap;
 
     public AudioTimeline(int sampleRate) => this.sampleRate = sampleRate;
 
@@ -81,7 +91,7 @@ internal sealed class AudioTimeline
             if (!anchored)
             {
                 anchored = true;
-                StartRun(packetSeconds);
+                StartRun(0, packetSeconds);
                 outputRun = pendingRuns.Dequeue();
             }
 
@@ -94,7 +104,7 @@ internal sealed class AudioTimeline
                 var padding = (int)((SamplesPerFrame - (samples % SamplesPerFrame)) % SamplesPerFrame);
                 samples += padding;
                 silence = (int)(MaxSilenceSeconds * sampleRate);
-                StartRun(packetSeconds - (silence / (double)sampleRate));
+                StartRun(samples, packetSeconds - (silence / (double)sampleRate));
                 samples += silence;
                 silence += padding;
             }
@@ -107,6 +117,13 @@ internal sealed class AudioTimeline
             {
                 skip = (int)Math.Min(frames, Math.Round(-gap * sampleRate));
             }
+            else
+            {
+                FollowDrift(gap);
+            }
+
+            if (silence + skip > 0)
+                (gapSum, gapCount, usualGap) = (0, 0, null);
 
             samples += frames - skip;
             return new AudioPlacement(silence, skip);
@@ -127,10 +144,28 @@ internal sealed class AudioTimeline
         }
     }
 
-    private void StartRun(double seconds)
+    private void FollowDrift(double gap)
     {
-        inputRunStart = samples;
+        gapSum += gap;
+        if (++gapCount < DriftPackets)
+            return;
+
+        usualGap ??= gapSum / gapCount;
+        var drift = (gapSum / gapCount) - usualGap.Value;
+        (gapSum, gapCount) = (0, 0);
+        if (Math.Abs(drift) <= DriftStepSeconds)
+            return;
+
+        var nextFrame = (samples + SamplesPerFrame - 1) / SamplesPerFrame * SamplesPerFrame;
+        StartRun(nextFrame, ExpectedSeconds + ((nextFrame - samples) / (double)sampleRate)
+            + Math.Clamp(drift, -DriftStepSeconds, DriftStepSeconds));
+    }
+
+    /// <summary>From this sample on, which is the first of an AAC frame, time counts from here.</summary>
+    private void StartRun(long firstSample, double seconds)
+    {
+        inputRunStart = firstSample;
         inputRunSeconds = seconds;
-        pendingRuns.Enqueue((samples / SamplesPerFrame, seconds));
+        pendingRuns.Enqueue((firstSample / SamplesPerFrame, seconds));
     }
 }

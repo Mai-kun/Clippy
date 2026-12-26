@@ -1,5 +1,5 @@
-using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using Microsoft.Win32.SafeHandles;
 
 namespace Clippy;
 
@@ -9,7 +9,7 @@ namespace Clippy;
 /// The ring (Tier 1) only ever holds the freshest RAM head of the capture; once <see cref="RingBuffer"/>
 /// trims a packet it is handed here instead of being returned to the pool. A single background
 /// thread appends the evicted packets to segment files under %TEMP%\Clippy\spool (one segment per
-/// <see cref="SegmentSeconds"/> of capture time) and deletes whole segments once the combined
+/// <see cref="SegmentSeconds"/> of capture time) and drops whole segments once the combined
 /// RAM + disk history would exceed <c>maxHistorySeconds</c>.
 ///
 /// Two invariants make the export path correct, and both matter:
@@ -18,22 +18,30 @@ namespace Clippy;
 ///     ring's own lock is held, so by the time a Slice returns, every packet no longer visible in
 ///     RAM is already in this spooler's queue. A packet can therefore never be in neither tier.
 ///  2. <see cref="Flush"/> waits for the queue to be fully written before a read, so ReadRange
-///     never sees a half-written record at the tail it is about to stitch onto the RAM head.
+///     never misses a packet at the tail it is about to stitch onto the RAM head.
 ///
-/// The file format is a flat record stream -- [int32 length][double captureTime][byte keyframe]
-/// [payload] -- because the only reader is this class and the index lives in memory; a crash can
-/// leave segments behind, which is why the folder is wiped at startup and at exit.
+/// A segment is a file this process keeps open and no other one can open, and the system deletes it
+/// together with the handle. That holds for a crash, a kill and a logoff too, where no code of ours
+/// runs any more, so what the screen showed does not stay on the disk. The file is payload after
+/// payload and nothing else; which packet is where is only in memory.
 /// </summary>
 internal sealed class DiskSpooler : IDisposable
 {
-    /// <summary>Nominal length of one on-disk segment, matching the RAM head's window.</summary>
+    /// <summary>
+    /// Nominal length of one on-disk segment. They are dropped whole, so up to this much more than the
+    /// history is kept.
+    /// </summary>
     public const double SegmentSeconds = 45.0;
 
-    /// <summary>Where the tail lives. Deliberately in %TEMP%: it is a cache, not user data.</summary>
-    public static string RootDirectory => Path.Combine(Path.GetTempPath(), "Clippy", "spool");
+    /// <summary>How much of the capture passes before a disk that failed is tried again.</summary>
+    private const double RetrySeconds = 30.0;
 
-    /// <summary>Record header: length, timestamp, keyframe flag.</summary>
-    private const int HeaderLength = 13;
+    /// <summary>Where the tail lives. Deliberately in %TEMP%: it is a cache, not user data.</summary>
+#if LINUX
+    public static string RootDirectory => Path.Combine(LinuxUserFolder.Location, "spool");
+#else
+    public static string RootDirectory => Path.Combine(Path.GetTempPath(), "Clippy", "spool");
+#endif
 
     private readonly string directory;
     private readonly string streamName;
@@ -43,34 +51,43 @@ internal sealed class DiskSpooler : IDisposable
     /// <summary>Evicted packets awaiting disk. Ownership travels with the packet.</summary>
     private readonly BlockingCollection<StoredPacket> queue = new();
 
-    /// <summary>Guards the segment list, the open writer, and the discard boundary.</summary>
+    /// <summary>Guards the segments and the discard boundary.</summary>
     private readonly object gate = new();
 
     /// <summary><c>pending</c> = packets accepted but not yet written; <see cref="Flush"/> waits on it.</summary>
     private readonly object pendingGate = new();
     private int pending;
 
+    /// <summary>Oldest first; packets are appended to the last one.</summary>
     private readonly List<Segment> segments = [];
-    private readonly byte[] headerBuffer = new byte[HeaderLength];
-    private FileStream? current;
-    private double currentStart;
-    private double newestWritten;
     private double discardUpTo = double.NegativeInfinity;
-    private int nextSegmentIndex;
     private bool writeErrorLogged;
     private volatile bool disposed;
 
     private readonly Thread writerThread;
 
-    private readonly record struct Segment(int Index, double Start, double End, string Path);
+    private sealed class Segment(SafeFileHandle file, double start)
+    {
+        public readonly SafeFileHandle File = file;
+        public readonly double Start = start;
+
+        /// <summary>What the file holds, in the order of the payloads in it.</summary>
+        public readonly List<(double Time, int Length, bool IsKeyframe)> Packets = [];
+
+        /// <summary>Bytes written so far, which is where the next payload goes.</summary>
+        public long Length;
+
+        public double End => Packets.Count > 0 ? Packets[^1].Time : Start;
+    }
 
     /// <summary>
     /// How far back an export can reach, RAM and disk together: the longest clip the settings ask
     /// for, plus a margin for the keyframe the clip has to start on. A fixed depth made the 5-minute
-    /// clip in the tray menu come out at a little over three.
+    /// clip in the tray menu come out at a little over three. A recording of fixed length is one clip too,
+    /// cut when it is over.
     /// </summary>
-    public static double ReplayHistorySeconds(ClippyConfig config) =>
-        Math.Max(190, Math.Max(config.ShortClipSeconds, config.LongClipSeconds) + 10);
+    public static double ReplayHistorySeconds(ClippyConfig config, TimeSpan? recording = null) =>
+        Math.Max(190, Math.Max(recording?.TotalSeconds ?? 0, Math.Max(config.ShortClipSeconds, config.LongClipSeconds)) + 10);
 
     public DiskSpooler(
         string streamName,
@@ -94,7 +111,6 @@ internal sealed class DiskSpooler : IDisposable
         this.maxHistorySeconds = maxHistorySeconds;
         this.segmentSeconds = segmentSeconds;
         this.directory = directory ?? RootDirectory;
-        Directory.CreateDirectory(this.directory);
 
         writerThread = new Thread(WriteLoop)
         {
@@ -105,11 +121,10 @@ internal sealed class DiskSpooler : IDisposable
     }
 
     /// <summary>
-    /// Deletes the spool folder. Called at startup (a crash can leave stale segments) and at process
-    /// exit. Never throws: a locked file costs some temp disk space until the next start, while an
-    /// exception here would take down a normal exit for no benefit.
-    /// Only the holder of the instance lock may call this: two recorders share the folder, and this
-    /// wipes the history of whichever one is running.
+    /// Deletes the spool folder at startup: a power loss, or a version whose segments did not go away
+    /// by themselves, can have left something in it. Never throws: a locked file costs some temp disk
+    /// space until the next start, and that is no reason not to record.
+    /// Only the holder of the instance lock may call this, because two recorders share the folder.
     /// </summary>
     public static void Cleanup()
     {
@@ -160,21 +175,13 @@ internal sealed class DiskSpooler : IDisposable
         }
     }
 
-    /// <summary>Blocks until every queued packet has reached the disk. Export reads only after this.</summary>
+    /// <summary>Blocks until every queued packet is in its segment. Export reads only after this.</summary>
     public void Flush()
     {
         lock (pendingGate)
         {
             while (pending > 0)
                 Monitor.Wait(pendingGate);
-        }
-
-        // pending == 0 means the writer finished the records, but the open segment's FileStream
-        // still holds them in its own buffer -- invisible to a second handle. Without this, a read
-        // of the segment currently being written comes back empty or short.
-        lock (gate)
-        {
-            current?.Flush();
         }
     }
 
@@ -185,29 +192,36 @@ internal sealed class DiskSpooler : IDisposable
     /// </summary>
     public List<StoredPacket> ReadRange(double from, double to)
     {
-        // Pre-sized to a plausible packet count rather than grown from zero: at 53 fps a 3-minute
-        // window is ~9500 packets, and growing a list to that size copies its backing array a dozen
-        // times over. A guess that is off only costs a little slack.
-        var result = new List<StoredPacket>(capacity: 8192);
         lock (gate)
         {
+            var result = new List<StoredPacket>(capacity: segments.Sum(s => s.Packets.Count));
             foreach (var segment in segments)
             {
                 if (segment.End < from || segment.Start > to)
                     continue;
-                ReadSegment(segment.Path, from, to, result);
-            }
-        }
 
-        return result;
+                try
+                {
+                    Read(segment, from, to, result);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // A clip has to run on without a hole up to now, so what lies before the one that
+                    // just appeared is of no use either.
+                    Console.WriteLine($"Spool [{streamName}]: disk read failed ({ex.GetType().Name}: {ex.Message}).");
+                    result.Clear();
+                }
+            }
+
+            return result;
+        }
     }
 
     /// <summary>
     /// Drops the entire tail. Used when the video pipeline restarts after a resolution change:
     /// packets encoded at the old size cannot be muxed into a clip written with the new SPS/PPS,
-    /// exactly why the ring itself is cleared there. Packets enqueued up to
-    /// <paramref name="discardBeforeTimestamp"/> are discarded even if the writer thread has not
-    /// picked them up yet.
+    /// exactly why the ring itself is cleared there. Packets up to
+    /// <paramref name="discardBeforeTimestamp"/> are discarded even if they arrive only later.
     /// </summary>
     public void Reset(double discardBeforeTimestamp)
     {
@@ -225,30 +239,20 @@ internal sealed class DiskSpooler : IDisposable
                 }
             }
 
-            current?.Dispose();
-            current = null;
-
-            foreach (var segment in segments)
-            {
-                try
-                {
-                    File.Delete(segment.Path);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
-                {
-                    // A locked or already-gone file is not a reason to keep stale segments around.
-                }
-            }
-
-            segments.Clear();
-            newestWritten = double.NegativeInfinity;
-            nextSegmentIndex = 0;
+            DropSegments();
         }
     }
 
+    private void DropSegments()
+    {
+        foreach (var segment in segments)
+            segment.File.Dispose();
+        segments.Clear();
+    }
+
     /// <summary>
-    /// The export's unified view across both tiers: the RAM head first, then everything the disk
-    /// still holds for the window, merged into one time-ordered list.
+    /// The export's unified view across both tiers: the RAM head first, then, for a clip that goes back
+    /// further, everything the disk still holds for the window, merged into one time-ordered list.
     ///
     /// Order of operations is what makes this gap-free: Slice snapshots the ring, then Flush drains
     /// every packet the ring may have evicted since (eviction enqueues under the ring's own lock, so
@@ -260,7 +264,8 @@ internal sealed class DiskSpooler : IDisposable
     public static List<StoredPacket> SliceHybrid(RingBuffer ring, DiskSpooler? spool, double from, double to)
     {
         var head = ring.Slice(from, to);
-        if (spool is null)
+        // A clip that the head covers does not wait for the disk, which may be busy or stuck.
+        if (spool is null || ring.OldestSeconds <= from)
             return head;
 
         spool.Flush();
@@ -327,14 +332,16 @@ internal sealed class DiskSpooler : IDisposable
             }
             catch (Exception ex)
             {
-                // Disk full or the temp folder vanished mid-write. Losing the tail is survivable;
-                // losing the recorder is not. Logged once, the packets keep being dropped after it.
+                // Mostly a full disk. A packet is missing now, and a clip across the hole would show
+                // one frozen picture for as long as it is. So the tail starts over: clips are shorter
+                // for a while, but whole, and a full disk gets its space back.
+                Reset(packet.CaptureClockSeconds + RetrySeconds);
                 if (!writeErrorLogged)
                 {
                     writeErrorLogged = true;
-                    Console.WriteLine(
+                    UpdateService.LogDiagnostic(
                         $"Spool [{streamName}]: disk write failed ({ex.GetType().Name}: {ex.Message}); " +
-                        "the disk tail is degraded until restart.");
+                        "clips reach back only as far as the memory does until the disk takes data again.");
                 }
             }
             finally
@@ -355,131 +362,56 @@ internal sealed class DiskSpooler : IDisposable
         {
             var t = packet.CaptureClockSeconds;
             if (t <= discardUpTo)
-                return; // queued before a Reset: belongs to a pipeline that no longer exists
+                return; // a pipeline that no longer exists, or a disk that just failed
 
-            if (current is null || t - currentStart >= segmentSeconds)
-                Rotate(t);
+            if (segments.Count == 0 || t - segments[^1].Start >= segmentSeconds)
+                segments.Add(new Segment(OpenFile(), t));
 
-            BinaryPrimitives.WriteInt32LittleEndian(headerBuffer, packet.Length);
-            BinaryPrimitives.WriteDoubleLittleEndian(headerBuffer.AsSpan(4), t);
-            headerBuffer[12] = packet.IsKeyframe ? (byte)1 : (byte)0;
-            current!.Write(headerBuffer);
-            current.Write(packet.Data, 0, packet.Length);
+            var segment = segments[^1];
+            RandomAccess.Write(segment.File, packet.Span, segment.Length);
+            segment.Packets.Add((t, packet.Length, packet.IsKeyframe));
+            segment.Length += packet.Length;
 
-            newestWritten = Math.Max(newestWritten, t);
-
-            var lastIndex = segments.Count - 1;
-            var last = segments[lastIndex];
-            segments[lastIndex] = last with { End = Math.Max(last.End, t) };
-
-            Prune();
-        }
-    }
-
-    private void Rotate(double t)
-    {
-        current?.Dispose();
-        current = null;
-
-        var index = nextSegmentIndex++;
-        var path = Path.Combine(directory, $"spool_{streamName}_{index}.tmp");
-        current = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: 64 * 1024);
-        currentStart = t;
-        segments.Add(new Segment(index, t, t, path));
-    }
-
-    /// <summary>
-    /// Deletes whole segments that fell out of the combined RAM + disk history. Segment-level (not
-    /// packet-level) deletion on purpose: rewriting a partially old segment to save the nominal
-    /// segment length of granularity is not worth the complexity, and keeping a little extra on
-    /// disk only costs temp space, never correctness.
-    /// </summary>
-    private void Prune()
-    {
-        var cutoff = newestWritten - maxHistorySeconds();
-
-        // Walk from the OLDEST segment forward: the list is time-ordered, so the first segment that
-        // reaches into the retained window means every older one is already considered too. The
-        // last entry is the open segment and is never a candidate.
-        for (var i = 0; i < segments.Count - 1; )
-        {
-            if (segments[i].End >= cutoff)
-                break;
-
-            var segment = segments[i];
-            try
+            // Whole segments that fell out of the combined RAM + disk history go, except the one being
+            // written. Keeping a little extra only costs temp space; cutting a segment would mean
+            // rewriting it.
+            var cutoff = t - maxHistorySeconds();
+            while (segments.Count > 1 && segments[0].End < cutoff)
             {
-                File.Delete(segment.Path);
-                segments.RemoveAt(i);
-            }
-            catch (FileNotFoundException)
-            {
-                segments.RemoveAt(i);
-            }
-            catch (DirectoryNotFoundException)
-            {
-                segments.RemoveAt(i);
-            }
-            catch (IOException)
-            {
-                // An export is reading it right now. Keep it listed so the next write retries.
-                break;
+                segments[0].File.Dispose();
+                segments.RemoveAt(0);
             }
         }
     }
 
-
-    private void ReadSegment(string path, double from, double to, List<StoredPacket> result)
+    private SafeFileHandle OpenFile()
     {
-        var header = new byte[HeaderLength];
-        try
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, $"{streamName}-{Guid.NewGuid():N}.tmp");
+        var file = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, FileOptions.DeleteOnClose);
+
+        // Only Windows deletes with the handle whatever happens; elsewhere .NET does it itself, and only
+        // on Dispose. But there a file can lose its name while it is open.
+        if (!OperatingSystem.IsWindows())
+            File.Delete(path);
+        return file;
+    }
+
+    private static void Read(Segment segment, double from, double to, List<StoredPacket> result)
+    {
+        var offset = 0L;
+        foreach (var (time, length, isKeyframe) in segment.Packets)
         {
-            using var stream = new FileStream(
-                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-
-            while (true)
+            if (time >= from && time <= to)
             {
-                // A short read here means either the real end of the file or a record the writer is
-                // mid-way through; after Flush the writer is idle, so this is belt-and-braces.
-                if (ReadFully(stream, header) < HeaderLength)
-                    break;
-
-                var length = BinaryPrimitives.ReadInt32LittleEndian(header);
-                if (length <= 0 || length > 64 * 1024 * 1024)
-                    break; // torn header: nothing sane can follow it
-
-                var t = BinaryPrimitives.ReadDoubleLittleEndian(header.AsSpan(4));
-                var isKeyframe = header[12] != 0;
-
                 var payload = new byte[length];
-                if (ReadFully(stream, payload) < length)
-                    break; // torn record
-
-                if (t < from || t > to)
-                    continue;
-
-                result.Add(new StoredPacket(payload, length, t, isKeyframe));
+                if (RandomAccess.Read(segment.File, payload, offset) < length)
+                    throw new EndOfStreamException($"a segment of {segment.Length} bytes ends early");
+                result.Add(new StoredPacket(payload, length, time, isKeyframe));
             }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // The segment vanished between listing and opening. Skipped rather than fatal: an export
-            // must still produce the clip from whatever history survives.
-        }
-    }
 
-    private static int ReadFully(Stream stream, byte[] buffer)
-    {
-        var read = 0;
-        while (read < buffer.Length)
-        {
-            var n = stream.Read(buffer, read, buffer.Length - read);
-            if (n == 0)
-                break;
-            read += n;
+            offset += length;
         }
-
-        return read;
     }
 
     public void Dispose()
@@ -493,8 +425,7 @@ internal sealed class DiskSpooler : IDisposable
 
         lock (gate)
         {
-            current?.Dispose();
-            current = null;
+            DropSegments();
         }
 
         queue.Dispose();

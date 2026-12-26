@@ -9,7 +9,7 @@ namespace Clippy;
 /// into one debounced dispatcher, so an F8 that arrives from two backends at once still saves
 /// exactly one clip:
 ///
-/// 1. a Unix-domain IPC socket (/tmp/clippy-ipc.sock), so "clippy --save-short" -- bound to any
+/// 1. a Unix-domain IPC socket in the user's own folder, so "clippy --save-short" -- bound to any
 ///    compositor shortcut on KDE Plasma or Niri -- saves a clip and prints its path;
 /// 2. SIGUSR1 / SIGUSR2, for the same job from a shell or a script;
 /// 3. the XDG Desktop Portal org.freedesktop.portal.GlobalShortcuts (CreateSession, BindShortcuts
@@ -26,7 +26,12 @@ namespace Clippy;
 /// </summary>
 internal sealed partial class LinuxHotkeyService : IDisposable
 {
-    public const string SocketPath = "/tmp/clippy-ipc.sock";
+    /// <summary>
+    /// Where the recorder listens, and the only place that earlier versions know: there it leaves a
+    /// link, and a client that has found nobody at the first looks there for such a version.
+    /// </summary>
+    internal static string[] SocketPaths { get; set; } =
+        [Path.Combine(LinuxUserFolder.Location, "ipc.sock"), "/tmp/clippy-ipc.sock"];
 
     /// <summary>A clip request that arrived while the exporter is busy is answered with ERR busy, never queued.</summary>
     public enum Trigger { Short, Long, Stop }
@@ -34,7 +39,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// <summary>
     /// One physical F8 can arrive from several backends within milliseconds (evdev and the X11
     /// grab both see it, the portal fires alongside them). A second dispatch of the same trigger
-    /// inside this window is dropped -- which also eats keyboard auto-repeat.
+    /// inside this window is dropped. Auto-repeat starts later than that; the backends that see it
+    /// skip it themselves.
     /// </summary>
     private const int DebounceMs = 300;
 
@@ -43,10 +49,9 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     private Socket? listener;
     private Thread? acceptThread;
     private volatile bool stopped;
-    private readonly List<int> openedEvdevFds = [];
 
-    // Per-trigger debounce bookkeeping: lastDispatchTicks[i] is when trigger i was last dispatched.
-    private readonly long[] lastDispatchTicks = new long[3];
+    // Per trigger: when it was last dispatched, and what came of it.
+    private readonly (long Ticks, string Answer)[] last = new (long, string)[3];
     private readonly object dispatchGate = new();
 
     public LinuxHotkeyService(Func<Trigger, string> handle, ClippyConfig config)
@@ -55,60 +60,50 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         this.config = config;
     }
 
-    // The sigaction trampoline: one static entry point, since a signal can arrive on any thread and
-    // the kernel needs an unmanaged address. The registry is plain static state; a recorder is a
-    // one-per-process object, which is also the assumption the Windows hotkey service makes.
-    private static LinuxHotkeyService? signalTarget;
-
-    [UnmanagedCallersOnly]
-    private static void SignalTrampoline(int signalNumber)
-    {
-        // The handler body does nothing but enqueue a request; an export happens on a worker.
-        try
-        {
-            signalTarget?.handle(signalNumber == SigUsr1 ? Trigger.Short : Trigger.Long);
-        }
-        catch (Exception)
-        {
-            // A signal handler that throws is a dead process; nothing here is allowed to.
-        }
-    }
-
-    private const int SigUsr1 = 10;
-    private const int SigUsr2 = 12;
-    private const int SaRestart = 0x10000000;
-
     public void Start()
     {
         StartIpc();
         StartSignals();
         StartEvdev();
-        StartX11();
+        WatchX11();
         StartPortal();
+    }
+
+    internal void WatchX11()
+    {
+        LinuxX11.ConnectionLost += OnX11ConnectionLost;
+        StartX11();
     }
 
     /// <summary>
     /// The debounced funnel every capture source goes through. The debounce window is short on
-    /// purpose -- it eats double delivery and auto-repeat, not a deliberate second press -- and it
-    /// does not span the export itself: handle() runs on the calling thread, the way the IPC path
-    /// needs its return value and the other threads simply drop it.
+    /// purpose: it eats double delivery, not a deliberate second press. handle() runs on the calling
+    /// thread, the way the IPC path needs its return value and the other threads simply drop it. The
+    /// window starts again when it returns, because the presses that waited in this source meanwhile
+    /// come through now, and nobody wants the same clip once more. A dropped request gets the answer of
+    /// the one it repeats.
     /// </summary>
-    private void Dispatch(Trigger trigger, string source)
+    private string Dispatch(Trigger trigger, string source)
     {
+        if (stopped)
+            return "ERR Clippy is about to close";
         lock (dispatchGate)
         {
             var now = Environment.TickCount64;
-            var since = now - lastDispatchTicks[(int)trigger];
+            var since = now - last[(int)trigger].Ticks;
             if (since < DebounceMs)
             {
                 Console.WriteLine($"Hotkeys: {trigger} from {source} dropped -- the same trigger fired {since} ms ago (debounce {DebounceMs} ms).");
-                return;
+                return last[(int)trigger].Answer;
             }
-            lastDispatchTicks[(int)trigger] = now;
+            last[(int)trigger] = (now, "OK the clip is being saved");
         }
 
         var answer = handle(trigger);
+        lock (dispatchGate)
+            last[(int)trigger] = (Environment.TickCount64, answer);
         Console.WriteLine($"Hotkeys: {trigger} ({source}) -> {answer}");
+        return answer;
     }
 
     /// <summary>
@@ -133,31 +128,39 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// would otherwise refuse the address -- and one accept thread serves one command per
     /// connection, the way a CLI flag needs it.
     /// </summary>
-    private void StartIpc()
+    internal void StartIpc()
     {
+        var path = SocketPaths[0];
         try
         {
-            if (File.Exists(SocketPath))
-                File.Delete(SocketPath);
-
-            listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            listener.Bind(new UnixDomainSocketEndPoint(SocketPath));
-            // Only the owner may talk to the recorder; /tmp is world-writable otherwise.
-            try { if (OperatingSystem.IsLinux()) File.SetUnixFileMode(SocketPath, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                Console.WriteLine($"Hotkeys: could not restrict {SocketPath} to the owner ({ex.Message}).");
-            }
+            File.Delete(path);
+            var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            socket.Bind(new UnixDomainSocketEndPoint(path));
+            listener = socket;
+            // Only the owner may talk to the recorder, wherever the folder had to be.
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             listener.Listen(2);
 
             acceptThread = new Thread(AcceptLoop) { IsBackground = true, Name = "clippy-ipc" };
             acceptThread.Start();
-            Console.WriteLine($"Hotkeys: IPC listening on {SocketPath} (--save-short / --save-long / --stop).");
+            Console.WriteLine($"Hotkeys: IPC listening on {path} (--save-short / --save-long / --stop).");
         }
-        catch (Exception ex) when (ex is SocketException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is SocketException or IOException or UnauthorizedAccessException or ArgumentException)
         {
-            Console.WriteLine($"Hotkeys: could not listen on {SocketPath} ({ex.Message}); " +
+            // An ArgumentException is a path that is too long for a socket.
+            Console.WriteLine($"Hotkeys: could not listen on {path} ({ex.Message}); " +
                 "use the hotkeys or SIGUSR1/SIGUSR2 instead.");
+            return;
+        }
+
+        try
+        {
+            File.Delete(SocketPaths[1]);
+            File.CreateSymbolicLink(SocketPaths[1], path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Another account's. Only a client of an earlier version misses it.
         }
     }
 
@@ -186,8 +189,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                     var command = ReadLine(connection);
                     var answer = command switch
                     {
-                        "SHORT" => handle(Trigger.Short),
-                        "LONG" => handle(Trigger.Long),
+                        "SHORT" => Dispatch(Trigger.Short, "command"),
+                        "LONG" => Dispatch(Trigger.Long, "command"),
                         "STOP" => handle(Trigger.Stop),
                         _ => "ERR unknown command",
                     };
@@ -223,18 +226,17 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// <summary>The client half, used by the --save-short / --save-long / --stop flags.</summary>
     public static string? SendCommand(string command)
     {
-        if (!File.Exists(SocketPath))
+        using var client = ConnectToRecorder();
+        if (client is null)
         {
-            Console.WriteLine($"IPC: no recorder is listening on {SocketPath}. Start Clippy first (it prints this socket path on startup).");
+            Console.WriteLine($"IPC: no recorder is listening on {SocketPaths[0]}. Start Clippy first (it prints this socket path on startup).");
             return null;
         }
 
         try
         {
-            using var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             client.ReceiveTimeout = 60_000; // an export can take seconds; the reply is worth waiting for
             client.SendTimeout = 5000;
-            client.Connect(new UnixDomainSocketEndPoint(SocketPath));
             var request = System.Text.Encoding.UTF8.GetBytes(command + "\n");
             var sent = 0;
             while (sent < request.Length)
@@ -260,44 +262,48 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         }
         catch (Exception ex) when (ex is SocketException or IOException)
         {
-            Console.WriteLine($"IPC: could not reach the recorder on {SocketPath} ({ex.Message}).");
+            Console.WriteLine($"IPC: the recorder did not answer ({ex.Message}).");
             return null;
         }
     }
 
-    /// <summary>
-    /// SIGUSR1 = short clip, SIGUSR2 = long clip, via raw sigaction: the runtime's
-    /// PosixSignalRegistration covers only the signals it manages itself, and USR1/USR2 are not
-    /// among them. The handler is an unmanaged trampoline so the address survives Native AOT.
-    /// </summary>
-    private unsafe void StartSignals()
+    private static Socket? ConnectToRecorder()
     {
-        signalTarget = this;
-        Span<int> signals = [SigUsr1, SigUsr2];
-        foreach (var signal in signals)
+        foreach (var path in SocketPaths)
         {
-            var action = new SigAction
+            var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            try
             {
-                Handler = (nint)(delegate* unmanaged<int, void>)&SignalTrampoline,
-                Flags = SaRestart, // interrupted syscalls restart; the recorder must not lose reads
-            };
-            if (sigaction(signal, ref action, 0) != 0)
-                Console.WriteLine($"Hotkeys: could not register signal {signal} (errno {Marshal.GetLastWin32Error()}).");
+                client.Connect(new UnixDomainSocketEndPoint(path));
+                return client;
+            }
+            catch (Exception ex) when (ex is SocketException or IOException or ArgumentException)
+            {
+                client.Dispose(); // nobody there, or another account's
+            }
+        }
+        return null;
+    }
+
+    // In a field, because a registration that is collected ends.
+    private readonly List<PosixSignalRegistration> signals = [];
+
+    /// <summary>
+    /// SIGUSR1 = short clip, SIGUSR2 = long clip. The runtime takes raw signal numbers next to its own
+    /// names, and calls back on an ordinary thread, where an export may run.
+    /// </summary>
+    internal void StartSignals()
+    {
+        foreach (var (number, trigger) in new[] { (10, Trigger.Short), (12, Trigger.Long) })
+        {
+            signals.Add(PosixSignalRegistration.Create((PosixSignal)number, context =>
+            {
+                context.Cancel = true; // the default for both is to end the process
+                Dispatch(trigger, "signal");
+            }));
         }
         Console.WriteLine("Hotkeys: SIGUSR1 saves the short clip, SIGUSR2 the long one.");
     }
-
-    /// <summary>glibc's struct sigaction layout: handler, mask (128 bytes), flags, restorer.</summary>
-    private unsafe struct SigAction
-    {
-        public nint Handler;
-        public fixed byte Mask[128];
-        public int Flags;
-        public nint Restorer;
-    }
-
-    [LibraryImport("libc", SetLastError = true)]
-    private static unsafe partial int sigaction(int signum, ref SigAction action, nint oldAction);
 
     /// <summary>
     /// Raw evdev listening, one thread per readable device so a silent device's blocking read never
@@ -309,39 +315,11 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     private void StartEvdev()
     {
         RecomputeEvdevCodes();
+        var opened = OpenNewKeyboards();
+        // A keyboard that was asleep, unplugged or behind a switch comes back as a new device.
+        evdevTimer = new Timer(_ => OpenNewKeyboards(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
         if (evdevShortCode == 0 && evdevLongCode == 0)
             return;
-
-        var opened = 0;
-        for (var i = 0; i < 32; i++)
-        {
-            var path = $"/dev/input/event{i}";
-            if (!File.Exists(path))
-                break;
-            try
-            {
-                var fd = open(path, OReadOnly);
-                if (fd < 0)
-                    continue;
-                if (!IsKeyboard(fd))
-                {
-                    close(fd);
-                    continue; // mice, audio jacks, power buttons, sensors: not our business
-                }
-                openedEvdevFds.Add(fd);
-                opened++;
-                var thread = new Thread(() => EvdevLoop(fd))
-                {
-                    IsBackground = true,
-                    Name = $"clippy-evdev-{i}",
-                };
-                thread.Start();
-            }
-            catch (Exception)
-            {
-                // Not readable: the usual no-input-group case, handled by the count below.
-            }
-        }
 
         if (opened == 0)
         {
@@ -354,6 +332,55 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             Console.WriteLine($"Hotkeys: evdev listening on {opened} device(s); " +
                 $"{config.ShortClipHotkey} saves {config.ShortClipSeconds:F0} s, {config.LongClipHotkey} saves {config.LongClipSeconds:F0} s.");
         }
+    }
+
+    private Timer? evdevTimer;
+
+    /// <summary>
+    /// Per /dev/input/eventN: when the node was made that has been looked at, so that each device is
+    /// opened once and one that takes over the number of another is noticed. Guarded by itself.
+    /// </summary>
+    private readonly DateTime[] evdevSeen = new DateTime[32];
+    private readonly Thread?[] evdevReaders = new Thread?[32];
+
+    /// <summary>Starts a reader for every keyboard that has appeared since the last time.</summary>
+    private int OpenNewKeyboards()
+    {
+        var opened = 0;
+        if (evdevShortCode == 0 && evdevLongCode == 0)
+            return opened; // until a rebind picks keys that evdev knows
+        lock (evdevSeen)
+        {
+            for (var i = 0; i < evdevSeen.Length && !stopped; i++)
+            {
+                if (evdevReaders[i] is { IsAlive: true })
+                    continue; // udev renews the time of a node that stays, too
+                var path = $"/dev/input/event{i}";
+                if (!File.Exists(path))
+                    continue; // the numbers have holes once something was unplugged
+                var node = File.GetLastWriteTimeUtc(path);
+                if (evdevSeen[i] == node)
+                    continue;
+                var fd = open(path, OReadOnly | OCloExec);
+                if (fd < 0)
+                    continue; // not in the input group, or the group does not have the new node yet
+                evdevSeen[i] = node;
+                if (!IsKeyboard(fd))
+                {
+                    close(fd);
+                    continue; // mice, audio jacks, power buttons, sensors: not our business
+                }
+                opened++;
+                var thread = new Thread(() => EvdevLoop(fd))
+                {
+                    IsBackground = true,
+                    Name = $"clippy-evdev-{i}",
+                };
+                thread.Start();
+                evdevReaders[i] = thread;
+            }
+        }
+        return opened;
     }
 
     /// <summary>
@@ -413,6 +440,12 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     }
 
     private void EvdevLoop(int fd)
+    {
+        ReadKeys(fd);
+        close(fd); // only here: closed by somebody else, its number could be another file's by the next read
+    }
+
+    private void ReadKeys(int fd)
     {
         // input_event on linux-x64: struct timeval (2 x i64 = 16 bytes), u16 type, u16 code,
         // i32 value, 4 pad = 24 bytes. The type/code/value offsets MUST be counted from after
@@ -503,25 +536,37 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     private volatile bool x11RegrabPending;
     private int xShortKeycode, xLongKeycode;     // written only by the X11 thread
 
-    // Modifier combos to grab alongside the bare key: LockMask = Caps Lock, Mod2Mask = Num Lock
-    // (a numpad binding needs it), Mod5Mask = Scroll Lock. All eight combinations, so the key
-    // fires no matter which locking modifiers the user has on.
+    // Modifier combos to grab alongside the bare key, because a grab wants the exact set: LockMask =
+    // Caps Lock, Mod2Mask = Num Lock (a numpad binding needs it), Mod5Mask = Scroll Lock, in all
+    // combinations, and each of them with Shift, which a player holds to run. Not with Ctrl or Alt:
+    // KDE and Xfce use those with F8 and F9 themselves.
     private static readonly uint[] GrabModifierCombos =
     [
-        0,
-        LockMask, Mod2Mask, LockMask | Mod2Mask,
-        Mod5Mask, LockMask | Mod5Mask, Mod2Mask | Mod5Mask, LockMask | Mod2Mask | Mod5Mask,
+        .. from shift in new[] { 0u, ShiftMask }
+           from caps in new[] { 0u, LockMask }
+           from num in new[] { 0u, Mod2Mask }
+           from scroll in new[] { 0u, Mod5Mask }
+           select shift | caps | num | scroll,
     ];
 
+    private const uint ShiftMask = 0x01;
     private const uint LockMask = 0x02;
     private const uint Mod2Mask = 0x10;
     private const uint Mod5Mask = 0x80;
     private const int KeyPressType = 2;
-    private const int GrabModeAsync = 0;
+    private const int KeyReleaseType = 3;
+    private const int GrabModeAsync = 1; // 0 is GrabModeSync: every key and the mouse stay frozen after the first press
     private const int PollIn = 0x001;
 
-    /// <summary>Count of X errors since the last grab install (a conflicting grab is the common one).</summary>
-    private static int xErrorCount;
+    /// <summary>
+    /// How long a key may go without a repeat and still count as held, as on Windows. A release can be
+    /// missed: while one of the keys is down the server reports the other as well, but only until the
+    /// first one is up.
+    /// </summary>
+    private const ulong HeldKeyMs = 2500;
+
+    // When the server last reported the key as down, 0 once it is up.
+    private ulong shortKeyDownMs, longKeyDownMs;
 
     private void StartX11()
     {
@@ -532,6 +577,18 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         // display answers; the portal and evdev captures run meanwhile, exactly as before.
         x11Thread = new Thread(X11ConnectLoop) { IsBackground = true, Name = "clippy-x11-keys" };
         x11Thread.Start();
+    }
+
+    /// <summary>
+    /// Called on the thread that has found its X server gone, and that will not run on. A compositor
+    /// that restarts XWayland has a new one soon.
+    /// </summary>
+    private void OnX11ConnectionLost()
+    {
+        if (Thread.CurrentThread != x11Thread || stopped)
+            return;
+        xDisplay = 0;
+        StartX11();
     }
 
     /// <summary>
@@ -574,10 +631,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     {
         var disp = xDisplay;
         var root = XDefaultRootWindow(disp);
-        // The default Xlib error handler EXITS the process on the first protocol error. A key
-        // already grabbed by another client (a screenshot tool on F8, say) is a routine situation,
-        // not a fatal one: the handler below just counts, and the grabber logs.
-        XSetErrorHandler(&XErrorTrampoline);
+        // Without this a held key looks like one that is released and pressed again and again.
+        XkbSetDetectableAutoRepeat(disp, 1, out _);
 
         InstallGrabs(disp, root);
         Console.WriteLine($"Hotkeys: X11 grabs active on the root window ({config.ShortClipHotkey}, {config.LongClipHotkey}).");
@@ -594,21 +649,28 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                 Console.WriteLine("Hotkeys: X11 grabs updated for the new key bindings.");
             }
 
-            if (!WaitReadable(fd, 200))
-                continue;
+            // The grabs above may have read a key along with their answers; the descriptor is silent then.
+            if (XPending(disp) == 0)
+                WaitReadable(fd, 200);
 
             while (!stopped && XPending(disp) > 0)
             {
                 XNextEvent(disp, ref ev);
-                if (ev.Type != KeyPressType)
+                if (ev.Type is not (KeyPressType or KeyReleaseType))
                     continue;
 
                 // Keycode comparison, not keysym lookup: the keycode is what the grab was made
                 // for, and a numpad key keeps its keycode whether or not Num Lock is on.
                 if (xShortKeycode != 0 && ev.KeyCode == xShortKeycode)
-                    Dispatch(Trigger.Short, "X11");
+                {
+                    if (IsNewPress(ev, ref shortKeyDownMs))
+                        Dispatch(Trigger.Short, "X11");
+                }
                 else if (xLongKeycode != 0 && ev.KeyCode == xLongKeycode)
-                    Dispatch(Trigger.Long, "X11");
+                {
+                    if (IsNewPress(ev, ref longKeyDownMs))
+                        Dispatch(Trigger.Long, "X11");
+                }
             }
         }
 
@@ -616,19 +678,27 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         xDisplay = 0;
     }
 
+    /// <summary>False for a release, and for the auto-repeat of a key that is held.</summary>
+    private static bool IsNewPress(in XEvent ev, ref ulong downMs)
+    {
+        var before = downMs;
+        downMs = ev.Type == KeyPressType ? ev.TimeMs : 0;
+        return downMs != 0 && (before == 0 || downMs - before > HeldKeyMs);
+    }
+
     /// <summary>Ungrabs whatever is in force, then grabs the configured keys in all modifier combos.</summary>
     private unsafe void InstallGrabs(nint disp, nint root)
     {
         RemoveGrabs(disp, root);
-        xShortKeycode = 0;
-        xLongKeycode = 0;
-        Interlocked.Exchange(ref xErrorCount, 0);
+        // The release of a key that is down right now goes with its grab.
+        shortKeyDownMs = longKeyDownMs = 0;
+        LinuxX11.TakeErrorCount();
 
         xShortKeycode = GrabKey(disp, root, config.ShortClipHotkey);
         xLongKeycode = GrabKey(disp, root, config.LongClipHotkey);
-        XFlush(disp);
+        XSync(disp, 0); // the refusals are answers, and have to arrive first
 
-        var errors = Interlocked.Exchange(ref xErrorCount, 0);
+        var errors = LinuxX11.TakeErrorCount();
         if (errors > 0)
             Console.WriteLine($"Hotkeys: {errors} X11 grab(s) were refused -- those keys are already taken by another client; " +
                 "the portal and evdev captures still cover them.");
@@ -681,10 +751,10 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             x11RegrabPending = true;
     }
 
-    private static unsafe bool WaitReadable(int fd, int timeoutMs)
+    private static unsafe void WaitReadable(int fd, int timeoutMs)
     {
         var pfd = new PollFd { fd = fd, events = PollIn };
-        return poll(&pfd, 1, timeoutMs) > 0 && (pfd.revents & PollIn) != 0;
+        poll(&pfd, 1, timeoutMs);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -695,7 +765,7 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         public short revents;
     }
 
-    /// <summary>The XEvent union is 192 bytes; XKeyEvent.keycode sits at offset 84 of it.</summary>
+    /// <summary>The XEvent union is 192 bytes; in an XKeyEvent the time sits at offset 56, the keycode at 84.</summary>
     [StructLayout(LayoutKind.Sequential)]
     private unsafe struct XEvent
     {
@@ -710,6 +780,15 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             }
         }
 
+        public readonly ulong TimeMs
+        {
+            get
+            {
+                fixed (byte* p = Raw)
+                    return *(ulong*)(p + 56);
+            }
+        }
+
         public readonly int KeyCode
         {
             get
@@ -718,13 +797,6 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                     return *(int*)(p + 84);
             }
         }
-    }
-
-    [UnmanagedCallersOnly]
-    private static int XErrorTrampoline(nint display, nint errorEvent)
-    {
-        Interlocked.Increment(ref xErrorCount);
-        return 0; // handled: the protocol continues, the failed grab simply is not ours
     }
 
     [LibraryImport("libX11.so.6")]
@@ -753,7 +825,10 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     private static partial void XFlush(nint display);
 
     [LibraryImport("libX11.so.6")]
-    private static unsafe partial void XSetErrorHandler(delegate* unmanaged<nint, nint, int> handler);
+    private static partial int XSync(nint display, int discard);
+
+    [LibraryImport("libX11.so.6")]
+    private static partial int XkbSetDetectableAutoRepeat(nint display, int detectable, out int supported);
 
     [LibraryImport("libX11.so.6")]
     private static partial int XConnectionNumber(nint display);
@@ -777,87 +852,121 @@ internal sealed partial class LinuxHotkeyService : IDisposable
 
     private LinuxDbus? portalBus;
     private string portalSender = "";
+    private string portalSessionPath = "";
     private volatile bool portalRebindPending;
     private Thread? portalThread;
 
-    private void StartPortal()
+    internal void StartPortal()
     {
         portalThread = new Thread(PortalLoop) { IsBackground = true, Name = "clippy-portal-keys" };
         portalThread.Start();
     }
 
+    private enum PortalAnswer
+    {
+        /// <summary>The bus or the portal was not there, or has no global shortcuts.</summary>
+        Unavailable,
+        /// <summary>The user has dismissed the dialog or left it alone. Asked again it would come up over a game.</summary>
+        Declined,
+        Bound,
+    }
+
+    /// <summary>
+    /// Gets the shortcuts from the portal, and again after the portal was restarted, which ends them. A
+    /// portal that is still waking up after a login is tried a few times. One that never has them is
+    /// only tried again when it is a new one.
+    /// </summary>
     private void PortalLoop()
     {
-        try
+        var failures = 0;
+        while (!stopped)
         {
-            portalBus = LinuxDbus.Connect();
-            portalSender = portalBus.Hello();
+            try
+            {
+                using var bus = LinuxDbus.Connect();
+                portalBus = bus;
+                portalSender = bus.Hello();
+                portalSessionPath = "";
+                portalRebindPending = false;
+
+                var created = TryCreateSession(bus);
+                // Not before: the call may just have started the portal, which is no restart.
+                bus.AddMatch("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus'," +
+                             $"member='NameOwnerChanged',arg0='{PortalDestination}'");
+                var answer = created ? TryBindShortcuts(bus, "bind") : PortalAnswer.Unavailable;
+                if (answer == PortalAnswer.Declined)
+                    return; // X11 and evdev remain active
+
+                if (answer == PortalAnswer.Bound)
+                {
+                    Console.WriteLine($"Hotkeys: GlobalShortcuts portal session bound ({config.ShortClipHotkey}, {config.LongClipHotkey}). " +
+                        "Plasma will show these keys under the app's Global Shortcuts.");
+                }
+                if (answer == PortalAnswer.Bound || failures >= 5)
+                {
+                    ServePortal(bus);
+                    failures = 0;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException)
+            {
+                if (!stopped && failures == 0)
+                    Console.WriteLine($"Hotkeys: no session bus for the GlobalShortcuts portal ({ex.Message}); X11 and evdev still work.");
+            }
+            finally
+            {
+                portalBus = null;
+            }
+            if (!stopped)
+                Thread.Sleep(Math.Min(60_000, 3000 << Math.Min(failures++, 5)));
         }
-        catch (Exception ex) when (ex is IOException or TimeoutException)
-        {
-            Console.WriteLine($"Hotkeys: no session bus for the GlobalShortcuts portal ({ex.Message}); X11 and evdev still work.");
-            portalBus = null;
-            return;
-        }
+    }
 
-        if (!TryCreateAndBind())
-            return; // the session bus connection dies with the thread; X11 and evdev remain active
-
-        var sessionPath = portalSessionPath;
-        Console.WriteLine($"Hotkeys: GlobalShortcuts portal session bound ({config.ShortClipHotkey}, {config.LongClipHotkey}). " +
-            "Plasma will show these keys under the app's Global Shortcuts.");
-
+    /// <summary>Saves clips for the portal's signals until another portal process takes over.</summary>
+    private void ServePortal(LinuxDbus bus)
+    {
         while (!stopped)
         {
             // A rebind re-issues BindShortcuts on the SAME session: on KDE the triggers are
             // registered in kglobalaccel, so changed keys get a fresh (one-click) approval.
-            if (portalRebindPending)
+            if (portalRebindPending && portalSessionPath.Length > 0)
             {
                 portalRebindPending = false;
-                TryBindShortcuts(sessionPath, "rebind");
+                TryBindShortcuts(bus, "rebind");
             }
-
-            // A local capture: Dispose can null the field while this loop waits below.
-            var bus = portalBus;
-            if (bus is null)
-                return;
 
             try
             {
+                var (member, _, body) = bus.NextSignal(500);
+                var reader = new DbusReader(body);
                 // Activated comes from the portal's own object and names the session in its first
                 // argument. Deactivated has the same shape and the portal addresses it to us whether
                 // or not we asked for it, so the member has to be checked: a key release is not a save.
-                var (_, body) = bus.WaitForSignal(GlobalShortcutsInterface, PortalPath, 500, "Activated", keepOthers: false);
-                var reader = new DbusReader(body);
-                if (reader.ReadObjectPath() != sessionPath)
-                    continue;
-                var shortcutId = reader.ReadString();
-                var trigger = shortcutId == PortalShortId ? Trigger.Short
-                    : shortcutId == PortalLongId ? Trigger.Long
-                    : (Trigger?)null;
-                if (trigger is { } t)
-                    Dispatch(t, "portal");
+                if (member == GlobalShortcutsInterface + ".Activated" && reader.ReadObjectPath() == portalSessionPath)
+                {
+                    var shortcutId = reader.ReadString();
+                    if (shortcutId is PortalShortId or PortalLongId)
+                        Dispatch(shortcutId == PortalShortId ? Trigger.Short : Trigger.Long, "portal");
+                }
+                else if (member == "org.freedesktop.DBus.NameOwnerChanged" && reader.ReadString() == PortalDestination)
+                {
+                    reader.ReadString(); // who had the name until now
+                    if (reader.ReadString().Length > 0)
+                    {
+                        Console.WriteLine("Hotkeys: the desktop portal was started again; asking it for the shortcuts once more.");
+                        return;
+                    }
+                }
             }
             catch (TimeoutException)
             {
-                continue;
-            }
-            catch (IOException ex)
-            {
-                if (!stopped)
-                    Console.WriteLine($"Hotkeys: the portal session closed ({ex.Message}); X11 and evdev keep working.");
-                return;
+                // Nothing pressed; look at the flags again.
             }
         }
     }
 
-    private string portalSessionPath = "";
-
-    private bool TryCreateAndBind()
+    private bool TryCreateSession(LinuxDbus bus)
     {
-        var bus = portalBus;
-        if (bus is null)
-            return false;
         var token = NewPortalToken();
         var requestPath = RequestPathFor(token);
         try
@@ -879,14 +988,12 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             {
                 var (code, body) = bus.WaitForSignal(RequestInterface, requestPath, 15_000);
                 var results = new DbusReader(body).ReadResponseResults();
-                portalSessionPath = code == 0 && results.TryGetValue("session_handle", out var handle)
-                    ? handle.String
-                    : replyPath;
                 if (code != 0)
                 {
                     Console.WriteLine($"Hotkeys: the portal CreateSession answered with response code {code}.");
                     return false;
                 }
+                portalSessionPath = results.TryGetValue("session_handle", out var handle) ? handle.String : replyPath;
             }
             catch (TimeoutException)
             {
@@ -903,8 +1010,7 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                 "gives it an identity, while a bare terminal launch may not. The X11 grab and evdev captures are active.");
             return false;
         }
-
-        return TryBindShortcuts(portalSessionPath, "bind");
+        return true;
     }
 
     /// <summary>
@@ -912,11 +1018,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// works through the approval dialog (KDE shows one for keys it has not seen before), so the
     /// response timeout is generous and a timeout is logged, not fatal.
     /// </summary>
-    private bool TryBindShortcuts(string sessionPath, string what)
+    private PortalAnswer TryBindShortcuts(LinuxDbus bus, string what)
     {
-        var bus = portalBus;
-        if (bus is null)
-            return false;
         var token = NewPortalToken();
         var requestPath = RequestPathFor(token);
         try
@@ -929,7 +1032,7 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             bus.Call(PortalDestination, PortalPath, GlobalShortcutsInterface, "BindShortcuts", "oa(sa{sv})sa{sv}",
                 w =>
                 {
-                    w.ObjectPath(sessionPath);
+                    w.ObjectPath(portalSessionPath);
                     WritePortalShortcuts(w);
                     w.String(""); // parent window: none
                     w.WriteOptionsDict(PortalOptions(token, withSessionToken: false));
@@ -940,29 +1043,29 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             if (code == 1)
             {
                 Console.WriteLine($"Hotkeys: the portal shortcut {what} dialog was dismissed; the X11 and evdev captures stay active.");
-                return false;
+                return PortalAnswer.Declined;
             }
             if (code != 0)
             {
                 Console.WriteLine($"Hotkeys: the portal shortcut {what} failed with response code {code}.");
-                return false;
+                return PortalAnswer.Declined;
             }
 
             // The response names the triggers actually in force (the dialog may have changed them).
             if (results.TryGetValue("shortcuts", out var value) && value.Shortcuts.Count > 0)
                 foreach (var (id, props) in value.Shortcuts)
                     Console.WriteLine($"Hotkeys: portal shortcut '{id}' is bound to '{props.GetValueOrDefault("trigger")?.String ?? "?"}'.");
-            return true;
+            return PortalAnswer.Bound;
         }
         catch (TimeoutException)
         {
             Console.WriteLine($"Hotkeys: nobody answered the portal shortcut {what} dialog; the X11 and evdev captures stay active.");
-            return false;
+            return PortalAnswer.Declined;
         }
         catch (IOException ex)
         {
             Console.WriteLine($"Hotkeys: the portal shortcut {what} failed ({ex.Message}).");
-            return false;
+            return PortalAnswer.Unavailable;
         }
     }
 
@@ -977,7 +1080,7 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             w.WriteOptionsDict(new Dictionary<string, (string, Action<DbusWriter>)>
             {
                 ["description"] = ("s", x => x.WriteString(description)),
-                ["preferred_trigger"] = ("s", x => x.WriteString(trigger)),
+                ["preferred_trigger"] = ("s", x => x.WriteString(XKeysymName(trigger))),
             });
         }
         Shortcut(PortalShortId, "Save the short clip from the instant replay", config.ShortClipHotkey);
@@ -1011,6 +1114,7 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         $"clippy_{DateTime.UtcNow:yyyyMMddHHmmssfff}_{Environment.ProcessId}";
 
     private const int OReadOnly = 0;      // O_RDONLY, blocking: one thread per device waits politely
+    private const int OCloExec = 0x80000;
     private const int ErrnoAgain = 11;
 
     [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
@@ -1025,17 +1129,23 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     public void Dispose()
     {
         stopped = true;
-        try { listener?.Close(); } catch (Exception) { /* already closed */ }
-        try { File.Delete(SocketPath); } catch (Exception) { /* never bound, or taken over */ }
-        signalTarget = null;
-        foreach (var fd in openedEvdevFds)
-            close(fd);
-        openedEvdevFds.Clear();
+        if (listener is not null)
+        {
+            try { listener.Close(); } catch (Exception) { /* already closed */ }
+            foreach (var path in SocketPaths)
+                try { File.Delete(path); } catch (Exception) { /* another account's */ }
+        }
+        foreach (var signal in signals)
+            signal.Dispose();
+        signals.Clear();
+        evdevTimer?.Dispose();
+        LinuxX11.ConnectionLost -= OnX11ConnectionLost;
 
         // The X11 thread owns its display end to end: it polls the stopped flag every 200 ms,
         // exits the loop and closes the display itself -- closing it here would race the thread
-        // into a double close. The portal thread's blocking wait throws the moment its bus fd is
-        // closed below. Both threads are background, so even a straggler cannot hold the process.
+        // into a double close. The keyboard readers own their descriptors in the same way. The portal
+        // thread's blocking wait throws the moment its bus is closed below. All of them are background
+        // threads, so even a straggler cannot hold the process.
         try { portalBus?.Dispose(); } catch (Exception) { /* already gone */ }
         portalBus = null;
     }

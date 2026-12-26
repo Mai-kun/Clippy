@@ -23,44 +23,6 @@ namespace Clippy;
 /// </summary>
 internal sealed partial class OverlayNotification : IDisposable
 {
-    // Design units, as laid out at 96 DPI. Everything below is multiplied by the target monitor's
-    // scale before it is used: a card built at 320 physical pixels is a quarter of its intended size
-    // on a 200% display, and its 16 px font with it. See Layout().
-    private const int BaseWidth = 320;
-    private const int BaseHeight = 68;
-    private const int BaseCornerRadius = 12;
-    private const int BaseBorder = 1;
-    private const int BaseMargin = 16;
-
-    // The progress strip rides below the text block when a payload carries one: the card grows by
-    // BarZone design pixels and draws a 6 px pill there, track and fill from the shared palette
-    // (NotificationCenter owns the colours, so both platforms' bars are the same bar).
-    private const int BaseBarZone = NotificationCenter.BarZoneDesignPx;
-
-    // Text only, no left-hand icon: the inset is the same on both sides, so the two lines read as
-    // one centred block instead of a label stuck beside a picture. 16 px of air on every side of
-    // the text block -- the 14/12 px fonts inside the 68 px card leave 18 px above and below, so
-    // the ink never touches the border.
-    private const int BaseTextX = 16;
-    // Vertical rhythm of the two lines: title, a small gap, subtitle. Layout() centres the whole
-    // block on the card's height, so this gap is the only thing separating the lines.
-    private const int BaseLineGap = 5;
-
-    // Font heights are in pixels here (the memory DC is a screen DC, so 1 unit = 1 pixel) and are
-    // the one place the scale has to reach: a 14 px title on a 200% monitor must be 28 px or it is
-    // unreadable next to the game's own UI.
-    internal const int BaseTitleFontPx = 14;
-    private const int BaseMessageFontPx = 12;
-
-    // Enough to fit the 320 px card at Segoe UI without wrapping; a longer string is ellipsised
-    // rather than allowed to spill past the rounded border. Character counts do not scale: the card
-    // grows in pixels at the same rate as the font, so the capacity is the same at every DPI.
-    private const int TitleMaxChars = 28;
-    private const int MessageMaxChars = 38;
-
-    private const int FadeInMs = 120;
-    private const int HoldMs = 2600;
-    private const int FadeOutMs = 220;
     private const int TimerIntervalMs = 15;
 
     private const int TimerId = 1;
@@ -86,7 +48,6 @@ internal sealed partial class OverlayNotification : IDisposable
     private const int SW_SHOWNOACTIVATE = 4;
 
     // SetWindowPos flags: never activate, never reorder z, and the two "I am only changing this" ones.
-    private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
 
@@ -102,6 +63,8 @@ internal sealed partial class OverlayNotification : IDisposable
     private const byte AC_SRC_OVER = 0x00;
     private const byte AC_SRC_ALPHA = 0x01;
     private const int TRANSPARENT_BK = 1;
+    private const uint TA_BASELINE = 24;
+    private const int SYSTEM_FONT = 13;
     private const int DEFAULT_CHARSET = 1;
     private const int FW_BOLD = 700;
     private const uint SPI_GETWORKAREA = 0x0030;
@@ -116,8 +79,6 @@ internal sealed partial class OverlayNotification : IDisposable
     private const uint TrackColor = 0x003D3D3D;   // #3D3D3D the progress bar's groove
     private const uint AccentColor = 0x005EC522;  // #22C55E the moving fill (0x00BBGGRR of the shared accent)
 
-    private enum Phase { Idle, FadeIn, Hold, StickyHold, FadeOut }
-
     private readonly ManualResetEventSlim ready = new(false);
     private Thread? thread;
     private volatile bool disposed;
@@ -128,13 +89,16 @@ internal sealed partial class OverlayNotification : IDisposable
     private volatile NotificationPayload pendingPayload = new() { Title = "", Subtitle = "" };
 
     // Overlay-thread state.
+    // The card on screen and where its parts go. Always set together, so an animation tick never
+    // combines one card's text with the next one's size.
+    private NotificationPayload shown = new();
+    private CardLayout layout = CardLayout.Compute(new NotificationPayload(), 1f, _ => 0, _ => 0);
     private nint hwnd;
     private nint memDc;
     private nint dib;
     private nint oldBitmap;
     private nint bitsPtr;
-    // The size the DIB was made at. Width and Height are what the next card wants, and Layout() puts
-    // them back to the design size on every show, so they say nothing about the bitmap in memDc.
+    // The size the DIB was made at: a card of another size needs another DIB.
     private int bitmapWidth;
     private int bitmapHeight;
     private nint borderBrush;
@@ -143,54 +107,20 @@ internal sealed partial class OverlayNotification : IDisposable
     private nint accentBrush;
     private nint titleFont;
     private nint messageFont;
+    // The DPI the fonts were made for. The game can sit on a 100% screen one clip and on a 200% one
+    // the next, and fonts cannot be resized, only remade.
+    private uint fontDpi;
     private int posX;
     private int posY;
-    private Phase phase = Phase.Idle;
-    private int alpha;
-    private long phaseStartTicks;
-    // How long the current card holds before fading out; payload-driven, because the completed
-    // card wants to be read rather than glimpsed.
-    private int holdMs = HoldMs;
-    // The wall-clock moment the current card APPEARED, anchoring the lifecycle watchdogs.
-    private long shownAtTicks;
-
-    /// <summary>A sticky card parks for at most this long without a payload refresh; a hung
-    /// download step must not hold the screen hostage (same net the Linux card hangs).</summary>
-    private const int StickyRefreshTimeoutMs = 30_000;
-
-    // The card's real pixel metrics for the monitor it is currently aimed at, derived from the
-    // Base* design units by Layout(). Not constants: the game can sit on a 100% screen one clip and
-    // a 200% one the next, and the DIB and the fonts are built at one size, so graphicsDpi records
-    // which size that was and BeginShow rebuilds them when it stops matching.
-    private float layoutScale = 1f;
-    private uint graphicsDpi;
-
-    // Read by the smoke test: it asserts the scaled numbers without a monitor of its own.
-    internal int Width;
-    internal int Height;
-    internal int Margin;
-    internal int MessageY;
-    internal int TitleY;
-    internal int TextX;
-    internal int Border;
-    /// <summary>Height of the two text lines plus the gap between them; what <see cref="TitleY"/> centres.</summary>
-    internal int TextHeight;
-    internal int TitleFontPx;
-    private int messageFontPx = BaseMessageFontPx;
-
-    private int CornerRadius = BaseCornerRadius;
+    private readonly CardFade fade = new();
+    // What Paint pushed last; a tick that would push the same again is skipped.
+    private int paintedAlpha;
 
     // Kept alive for the life of the window: if the GC collected the delegate while the window still
     // existed, Windows would call into freed memory.
     private readonly WndProcDelegate wndProc;
 
-    public OverlayNotification()
-    {
-        wndProc = WndProc;
-        // The design units have to land in the fields before the window exists: CreateWindowEx and
-        // the DIB both read them, and 0 would make a zero-sized window.
-        Layout(96);
-    }
+    public OverlayNotification() => wndProc = WndProc;
 
     /// <summary>
     /// Creates the overlay window on its own thread and waits until it exists (or fails). Safe to
@@ -270,17 +200,13 @@ internal sealed partial class OverlayNotification : IDisposable
             return;
         }
 
-        var placement = ComputePlacement();
-        posX = placement.X;
-        posY = placement.Y;
-
         // WS_POPUP (no frame), WS_EX_NOACTIVATE (never foreground), WS_EX_TRANSPARENT (clicks pass
         // through), WS_EX_TOOLWINDOW (out of Alt+Tab), WS_EX_TOPMOST (over the game), WS_EX_LAYERED
-        // (per-pixel alpha). Created hidden; WM_SHOW is what makes it appear.
+        // (per-pixel alpha). Created hidden and without a size: PlaceCard gives it both per card.
         hwnd = CreateWindowEx(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             className, "ClippyOverlay", WS_POPUP,
-            posX, posY, Width, Height, 0, 0, windowClass.hInstance, 0);
+            0, 0, 1, 1, 0, 0, windowClass.hInstance, 0);
         if (hwnd == 0)
         {
             Console.WriteLine($"Overlay: CreateWindowEx failed (error {Marshal.GetLastWin32Error()}); notifications disabled.");
@@ -302,43 +228,65 @@ internal sealed partial class OverlayNotification : IDisposable
         FreeGraphicsResources();
     }
 
-    /// <summary>Creates the memory DC, then the per-size DIB.</summary>
-    private unsafe void CreateGraphicsResources()
+    /// <summary>What every card shares. The fonts follow the DPI and the DIB the card's size, see Prepare.</summary>
+    private void CreateGraphicsResources()
     {
         var screenDc = GetDC(0);
         memDc = CreateCompatibleDC(screenDc);
         if (screenDc != 0)
             ReleaseDC(0, screenDc);
 
-        ResizeGraphics();
+        borderBrush = CreateSolidBrush(BorderColor);
+        bgBrush = CreateSolidBrush(BgColor);
+        trackBrush = CreateSolidBrush(TrackColor);
+        accentBrush = CreateSolidBrush(AccentColor);
     }
 
     /// <summary>
-    /// Rebuilds the DIB at the card's current size, and the fonts and brushes with it. Called when the
-    /// DPI changes, which means a new card on another monitor, or a resolution change under a running
-    /// Clippy, and when a card needs another size than the last one. Stretching a 320 px bitmap to 640 would be the blurry result DPI
-    /// awareness exists to avoid, so the pixels are redrawn at the real size instead.
+    /// Makes this payload the current card: fonts for the monitor's DPI, the layout measured with them,
+    /// and a bitmap of exactly the layout's size. A smaller card drawn into a bigger bitmap would have
+    /// its rows cut at the wrong length and most of them left transparent.
     /// </summary>
-    private unsafe void ResizeGraphics()
+    private void Prepare(NotificationPayload payload, uint dpi)
     {
         if (memDc == 0)
             return;
 
-        if (dib != 0)
+        var scale = dpi / 96f;
+        if (dpi != fontDpi)
         {
-            SelectObject(memDc, oldBitmap);
-            DeleteObject(dib);
-            dib = 0;
-            bitsPtr = 0;
-            bitmapWidth = bitmapHeight = 0;
+            FreeFonts();
+            titleFont = CreateCardFont(CardLayout.TitleFontPx * scale, FW_BOLD);
+            messageFont = CreateCardFont(CardLayout.MessageFontPx * scale, 0);
+            fontDpi = dpi;
         }
-        FreeFontsAndBrushes();
+
+        shown = payload;
+        layout = CardLayout.Compute(payload, scale, text => TextWidth(titleFont, text), text => TextWidth(messageFont, text));
+        if (bitmapWidth != layout.Width || bitmapHeight != layout.Height)
+            ResizeBitmap(layout.Width, layout.Height);
+    }
+
+    /// <summary>A negative height is the size of the letters; a positive one would include the line spacing.</summary>
+    private static nint CreateCardFont(float pixels, int weight) =>
+        CreateFont(-(int)MathF.Round(pixels), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Segoe UI");
+
+    private int TextWidth(nint font, string text)
+    {
+        SelectObject(memDc, font);
+        GetTextExtentPoint32(memDc, text, text.Length, out var size);
+        return size.cx;
+    }
+
+    private unsafe void ResizeBitmap(int width, int height)
+    {
+        FreeBitmap();
 
         var header = new BitmapInfoHeader
         {
             biSize = (uint)sizeof(BitmapInfoHeader),
-            biWidth = Width,
-            biHeight = -Height, // negative => top-down rows, which is what UpdateLayeredWindow wants
+            biWidth = width,
+            biHeight = -height, // negative => top-down rows, which is what UpdateLayeredWindow wants
             biPlanes = 1,
             biBitCount = 32,
             biCompression = 0, // BI_RGB
@@ -348,122 +296,52 @@ internal sealed partial class OverlayNotification : IDisposable
         if (dib != 0 && bitsPtr != 0)
         {
             oldBitmap = SelectObject(memDc, dib);
-            bitmapWidth = Width;
-            bitmapHeight = Height;
+            bitmapWidth = width;
+            bitmapHeight = height;
         }
+    }
 
-        borderBrush = CreateSolidBrush(BorderColor);
-        bgBrush = CreateSolidBrush(BgColor);
-        trackBrush = CreateSolidBrush(TrackColor);
-        accentBrush = CreateSolidBrush(AccentColor);
+    private void FreeBitmap()
+    {
+        if (dib == 0)
+            return;
 
-        // CreateFont's height is in pixels on a screen DC and must be negative for "cell height",
-        // which is what a design size means. TitleFontPx / messageFontPx already carry the monitor's
-        // scale from Layout(); scaling again here would compound it.
-        titleFont = CreateFont(-TitleFontPx, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
-            0, 0, 0, 0, "Segoe UI");
-        messageFont = CreateFont(-messageFontPx, 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET,
-            0, 0, 0, 0, "Segoe UI");
+        if (oldBitmap != 0)
+            SelectObject(memDc, oldBitmap);
+        DeleteObject(dib);
+        dib = oldBitmap = bitsPtr = 0;
+        bitmapWidth = bitmapHeight = 0;
+    }
+
+    private void FreeFonts()
+    {
+        // An object still selected into a DC is not deleted.
+        if (memDc != 0)
+            SelectObject(memDc, GetStockObject(SYSTEM_FONT));
+        if (titleFont != 0) { DeleteObject(titleFont); titleFont = 0; }
+        if (messageFont != 0) { DeleteObject(messageFont); messageFont = 0; }
+        fontDpi = 0;
     }
 
     private void FreeGraphicsResources()
     {
-        if (memDc != 0)
-        {
-            if (dib != 0)
-                SelectObject(memDc, oldBitmap);
-            DeleteDC(memDc);
-            memDc = 0;
-        }
-
-        if (dib != 0) { DeleteObject(dib); dib = 0; }
-        FreeFontsAndBrushes();
-    }
-
-    /// <summary>One list for the resize and the teardown: two would drift apart, and what a resize misses leaks per card.</summary>
-    private void FreeFontsAndBrushes()
-    {
+        FreeBitmap();
+        FreeFonts();
+        if (memDc != 0) { DeleteDC(memDc); memDc = 0; }
         if (borderBrush != 0) { DeleteObject(borderBrush); borderBrush = 0; }
         if (bgBrush != 0) { DeleteObject(bgBrush); bgBrush = 0; }
         if (trackBrush != 0) { DeleteObject(trackBrush); trackBrush = 0; }
         if (accentBrush != 0) { DeleteObject(accentBrush); accentBrush = 0; }
-        if (titleFont != 0) { DeleteObject(titleFont); titleFont = 0; }
-        if (messageFont != 0) { DeleteObject(messageFont); messageFont = 0; }
     }
 
     /// <summary>
-    /// Decides where the card goes and how big it is, from the monitor the player is actually
-    /// looking at: the one holding the foreground window (the game), not the primary display. On a
-    /// two-monitor setup the old code always drew on monitor 0, so a notification about a clip of a
-    /// game running on monitor 1 appeared where the player was not looking.
-    ///
-    /// The DPI of THAT monitor drives the scale. A monitor is not a property of the process: 125% on
-    /// one screen and 200% on the other is the normal multi-display setup, and the card follows the
-    /// game rather than the desktop it was launched from.
-    /// </summary>
-    private Placement ComputePlacement()
-    {
-        // MONITOR_DEFAULTTONEAREST rather than NULL: the foreground window can be gone by the time
-        // this runs (it is read on the overlay thread, after the game closed), and "nearest" still
-        // yields a real screen instead of a null handle that would silently disable the feature.
-        var monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
-        var dpi = MonitorDpi(monitor);
-        Layout(dpi);
-
-        var work = new Rect();
-        if (!GetMonitorInfo(monitor, ref work) &&
-            !SystemParametersInfo(SPI_GETWORKAREA, 0, ref work, 0))
-        {
-            // Neither call worked: fall back to the whole primary screen rather than drawing at 0,0.
-            work = new Rect
-            {
-                right = GetSystemMetrics(SM_CXSCREEN),
-                bottom = GetSystemMetrics(SM_CYSCREEN),
-            };
-        }
-
-        // rcWork, not rcMonitor: the taskbar is part of the screen and the card must not sit under
-        // it. 16 design px in from the right and top edges, scaled with everything else.
-        var spot = CornerInWorkArea(work.right, work.top, Width, Margin);
-        return new Placement(spot.x, spot.y, dpi);
-    }
-
-    /// <summary>
-    /// Where the card's left edge goes: inside the right edge of the work area it was given, by its
-    /// own width plus the margin. Separate from <see cref="ComputePlacement"/> because this is the
-    /// one line that decides whether the card lands on the game's monitor or somewhere else, and
-    /// therefore the one line worth testing against a second monitor's rectangle (see SmokeTest).
+    /// Where the card's top-left corner goes: inside the top-right corner of the work area it was
+    /// given, by its own width plus the margin. The one line that decides whether the card lands on the
+    /// game's monitor or somewhere else, and therefore worth testing against a second monitor's
+    /// rectangle.
     /// </summary>
     internal static (int x, int y) CornerInWorkArea(int workRight, int workTop, int width, int margin) =>
         (workRight - margin - width, workTop + margin);
-
-    /// <summary>
-    /// Recomputes every pixel metric from the Base* design units for <paramref name="dpi"/>.
-    /// Called on each show, so a game dragged to another display re-lays-out the card.
-    /// </summary>
-    internal void Layout(uint dpi)
-    {
-        layoutScale = dpi / 96f;
-
-        Width = Scaled(BaseWidth);
-        Height = Scaled(BaseHeight);
-        CornerRadius = Scaled(BaseCornerRadius);
-        Border = Math.Max(1, Scaled(BaseBorder));
-        Margin = Scaled(BaseMargin);
-        TextX = Scaled(BaseTextX);
-        TitleFontPx = Scaled(BaseTitleFontPx);
-        messageFontPx = Scaled(BaseMessageFontPx);
-
-        // One text block, centred as a whole: title + gap + subtitle. Centring each line separately
-        // would leave the two lines drifting apart as the card and the fonts scale at different
-        // rounding steps, which is exactly the "the text sits low" look this replaces.
-        var lineGap = Scaled(BaseLineGap);
-        TextHeight = TitleFontPx + lineGap + messageFontPx;
-        TitleY = (Height - TextHeight) / 2;
-        MessageY = TitleY + TitleFontPx + lineGap;
-    }
-
-    private int Scaled(int design) => (int)MathF.Round(design * layoutScale);
 
     /// <summary>
     /// The effective DPI of a monitor, or 96 when it cannot be determined -- which is the right
@@ -483,9 +361,6 @@ internal sealed partial class OverlayNotification : IDisposable
 
         return GetDpiForSystem() is var fromSystem and > 0 ? fromSystem : 96;
     }
-
-    /// <summary>Top-right of the work area (the screen minus the taskbar), with a margin.</summary>
-    private readonly record struct Placement(int X, int Y, uint Dpi);
 
     private nint WndProc(nint hWnd, int message, nint wParam, nint lParam)
     {
@@ -514,13 +389,12 @@ internal sealed partial class OverlayNotification : IDisposable
             case WM_MOUSEACTIVATE:
                 return MA_NOACTIVATE;
 
-            // The window's own DPI changed (it was dragged to another monitor, or the user changed
-            // the scaling). Answering with a resize+reposition from the suggested rectangle is the
-            // documented contract; the geometry is ours to choose, so keep the card's top-right
-            // corner anchored and its designed size at the new scale.
+            // The scaling of the monitor under the card was changed. A hidden card needs nothing: the
+            // next one is laid out for its monitor anyway. The rectangle Windows suggests is ignored on
+            // purpose: it is meant for a resizable window, and this one's size follows from its text.
             case WM_DPICHANGED:
-                // wParam packs the new DPI's low word.
-                MonitorDpiOnChange((uint)(wParam.ToInt64() & 0xFFFF));
+                if (!fade.IsOver(Environment.TickCount64))
+                    PlaceCard(shown, MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), (uint)(wParam.ToInt64() & 0xFFFF));
                 return 0;
 
             default:
@@ -528,100 +402,37 @@ internal sealed partial class OverlayNotification : IDisposable
         }
     }
 
-    /// <summary>
-    /// Applies a WM_DPICHANGED for the window itself: re-layout, rebuild the DIB, and keep the card
-    /// in the top-right of whatever work area it now lives on. Suggested rectangles are ignored on
-    /// purpose -- the shell proposes a rectangle for a resizable window, while this one keeps its
-    /// designed size and only its position follows the monitor.
-    /// </summary>
-    private void MonitorDpiOnChange(uint dpi)
+    /// <summary>Lays the card out for a monitor, moves the window into its top-right corner and draws it.</summary>
+    private void PlaceCard(NotificationPayload payload, nint monitor, uint dpi)
     {
-        if (dpi == 0)
-            return;
+        Prepare(payload, dpi);
 
-        Layout(dpi);
-        graphicsDpi = dpi;
-        ResizeGraphics();
-        ApplyPayloadSize(pendingPayload, WorkAreaWidthOf(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)));
+        // The work area, not the whole monitor: the taskbar is part of the screen and the card must not
+        // sit under it. This monitor's one: SPI_GETWORKAREA only knows the primary screen.
+        var work = WorkAreaOf(monitor);
+        var margin = (int)MathF.Round(CardLayout.DesignMargin * dpi / 96f);
+        (posX, posY) = CornerInWorkArea(work.right, work.top, layout.Width, margin);
 
-        // This monitor's work area, not the primary one's: the window already sits on the monitor
-        // whose DPI changed, and SPI_GETWORKAREA would move the card back to the main screen.
-        var work = new Rect();
-        if (GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ref work))
-        {
-            var spot = CornerInWorkArea(work.right, work.top, Width, Margin);
-            posX = spot.x;
-            posY = spot.y;
-            SetWindowPos(hwnd, 0, posX, posY, Width, Height, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-
-        if (phase != Phase.Idle)
-            RenderCard(pendingPayload);
+        // SWP_NOZORDER keeps TOPMOST without re-asserting it, SWP_NOACTIVATE keeps the game focused:
+        // this is a reposition, not an activation.
+        SetWindowPos(hwnd, 0, posX, posY, layout.Width, layout.Height, SWP_NOZORDER | SWP_NOACTIVATE);
+        RenderCard();
     }
 
     private void BeginShow()
     {
-        // Recomputed per payload, not once per process: the game may have been moved to the other
-        // monitor since the last card, and the card has to follow it. Also where a DPI change is
-        // noticed -- the DIB and fonts cannot be resized after the fact, they have to be rebuilt.
+        // The monitor the player is looking at: the one with the foreground window (the game), not the
+        // primary one. Asked per card, because the game may have moved since the last one. NEAREST
+        // rather than NULL: that window can be gone by now, and any real screen beats none.
         var payload = pendingPayload;
         var monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
-        LayoutCard(payload, MonitorDpi(monitor), monitor);
+        PlaceCard(payload, monitor, MonitorDpi(monitor));
 
-        var work = WorkAreaOf(monitor);
-        posX = work.right - Margin - Width;
-        posY = work.top + Margin;
-
-        // SWP_NOZORDER keeps TOPMOST without re-asserting it, SWP_NOACTIVATE keeps the game focused:
-        // this is a reposition, not an activation.
-        SetWindowPos(hwnd, 0, posX, posY, Width, Height, SWP_NOZORDER | SWP_NOACTIVATE);
-
-        RenderCard(payload);
-
-        // The in-place contract: a card already on screen swaps its content at the current alpha
-        // and re-times itself per the payload -- a sticky one parks in hold indefinitely, a normal
-        // one restarts its hold. An idle window fades in from nothing.
-        if (alpha > 0)
-        {
-            phase = payload.Sticky ? Phase.StickyHold : Phase.Hold;
-            phaseStartTicks = Environment.TickCount64;
-            holdMs = payload.HoldMs;
-        }
-        else
-        {
-            phase = Phase.FadeIn;
-            phaseStartTicks = Environment.TickCount64;
-            holdMs = payload.HoldMs;
-        }
-        shownAtTicks = Environment.TickCount64;
-
+        var now = Environment.TickCount64;
+        fade.Show(payload, now);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TimerId, TimerIntervalMs, 0);
-        Paint();
-    }
-
-    /// <summary>
-    /// Everything about a new card's size: the design units at this DPI, the bitmap and fonts to match,
-    /// then the growth its own text and bar ask for. Before the position is worked out, because that
-    /// needs the final width.
-    /// </summary>
-    private void LayoutCard(NotificationPayload payload, uint dpi, nint monitor)
-    {
-        Layout(dpi);
-        if (dpi != graphicsDpi)
-        {
-            graphicsDpi = dpi;
-            ResizeGraphics();
-        }
-
-        ApplyPayloadSize(payload, WorkAreaWidthOf(monitor));
-    }
-
-    /// <summary>The work area's width, the card's growth ceiling: never wider than its screen.</summary>
-    private int WorkAreaWidthOf(nint monitor)
-    {
-        var work = WorkAreaOf(monitor);
-        return Math.Max(Scaled(BaseWidth), work.right - work.left - 2 * Margin);
+        Paint(fade.Alpha(now));
     }
 
     private Rect WorkAreaOf(nint monitor)
@@ -639,319 +450,170 @@ internal sealed partial class OverlayNotification : IDisposable
         return work;
     }
 
-    /// <summary>
-    /// Sizes the card for this payload. Long text GROWS the card instead of being clipped -- the
-    /// width goes to the longest measured line plus the symmetric text insets, capped by the
-    /// monitor; a payload with a progress bar adds the bar zone to the height. Everything is
-    /// scaled already, so the numbers here are physical pixels.
-    /// </summary>
-    private void ApplyPayloadSize(NotificationPayload payload, int maxWidth)
-    {
-        var hasBar = payload.Progress is not null || payload.Indeterminate;
-        var targetHeight = Scaled(hasBar ? BaseHeight + BaseBarZone : BaseHeight);
-
-        var (titleW, messageW) = MeasureText(payload.Title, payload.Subtitle);
-        var wanted = TextX * 2 + Math.Max(titleW, messageW);
-        var targetWidth = Math.Clamp(wanted, Scaled(BaseWidth), Math.Max(Scaled(BaseWidth), maxWidth));
-
-        // Against the bitmap, not against Width and Height: those were just reset to the design size,
-        // so a plain card after a wide one looked unchanged and was drawn into the wide bitmap, its rows
-        // cut at the wrong length.
-        Width = targetWidth;
-        Height = targetHeight;
-        if (bitmapWidth != Width || bitmapHeight != Height)
-            ResizeGraphics();
-    }
-
-    /// <summary>The rendered widths of the two lines, via GDI on the card's own fonts.</summary>
-    private (int Title, int Message) MeasureText(string title, string message)
-    {
-        SelectObject(memDc, titleFont);
-        GetTextExtentPoint32(memDc, title, title.Length, out var titleSize);
-        SelectObject(memDc, messageFont);
-        GetTextExtentPoint32(memDc, message, message.Length, out var messageSize);
-        return (titleSize.cx, messageSize.cx);
-    }
-
     private void StepAnimation()
     {
         var now = Environment.TickCount64;
-        var elapsed = now - phaseStartTicks;
-
-        // The safety nets of the lifecycle, on the wall clock since the card appeared: a non-sticky
-        // card must be gone holdMs + FadeIn + FadeOut + 500 ms after it was shown, whatever the
-        // phase machine believes; a sticky one must not hold the screen for more than 30 s without
-        // a payload refresh (a hung network step would otherwise park Checking forever).
-        if (!pendingPayload.Sticky && now - shownAtTicks > holdMs + FadeInMs + FadeOutMs + 500)
+        if (fade.IsOver(now))
         {
-            alpha = 0;
             KillTimer(hwnd, TimerId);
             ShowWindow(hwnd, SW_HIDE);
-            phase = Phase.Idle;
             return;
         }
-        if (phase == Phase.StickyHold && now - shownAtTicks > StickyRefreshTimeoutMs)
-        {
-            phase = Phase.FadeOut;
-            phaseStartTicks = now;
-        }
 
-        switch (phase)
-        {
-            case Phase.FadeIn:
-                if (elapsed >= FadeInMs)
-                {
-                    alpha = 255;
-                    // THE stuck-card bug, fixed: the fade-in must land in the phase the PAYLOAD
-                    // asks for. Unconditionally entering StickyHold here parked every non-sticky
-                    // card on the screen until the next payload arrived to re-time it.
-                    phase = pendingPayload.Sticky ? Phase.StickyHold : Phase.Hold;
-                    phaseStartTicks = now;
-                }
-                else
-                {
-                    alpha = (int)(elapsed * 255 / FadeInMs);
-                }
-                break;
+        // The indeterminate sweep moves with every tick; any other card only changes while it fades.
+        var alpha = fade.Alpha(now);
+        if (shown.Indeterminate)
+            RenderCard();
+        else if (alpha == paintedAlpha)
+            return;
 
-            case Phase.Hold:
-                alpha = 255;
-                if (elapsed >= holdMs)
-                {
-                    phase = Phase.FadeOut;
-                    phaseStartTicks = now;
-                }
-                break;
-
-            case Phase.StickyHold:
-                // Full opacity, no close timer: the card lives until a non-sticky payload replaces
-                // it. The one thing that still animates here is the indeterminate sweep, which
-                // redraws the card each tick with the pill at its new position.
-                alpha = 255;
-                if (pendingPayload.Indeterminate)
-                    RenderCard(pendingPayload);
-                else
-                    return; // nothing changed this tick; do not push the same bitmap again
-                break;
-
-            case Phase.FadeOut:
-                var remaining = FadeOutMs - elapsed;
-                if (remaining <= 0)
-                {
-                    alpha = 0;
-                    KillTimer(hwnd, TimerId);
-                    ShowWindow(hwnd, SW_HIDE);
-                    phase = Phase.Idle;
-                    return;
-                }
-                alpha = (int)(remaining * 255 / FadeOutMs);
-                break;
-        }
-
-        Paint();
+        Paint(alpha);
     }
 
-    /// <summary>Pushes the current bitmap at the current alpha to the layered window.</summary>
-    private unsafe void Paint()
+    /// <summary>Pushes the current bitmap to the layered window at this opacity.</summary>
+    private unsafe void Paint(int alpha)
     {
         if (memDc == 0 || bitsPtr == 0)
             return;
 
         var dst = new Point { x = posX, y = posY };
         var src = new Point { x = 0, y = 0 };
-        var size = new Size { cx = Width, cy = Height };
+        var size = new Size { cx = layout.Width, cy = layout.Height };
         var blend = new BlendFunction
         {
             BlendOp = AC_SRC_OVER,
             BlendFlags = 0,
-            SourceConstantAlpha = (byte)Math.Clamp(alpha, 0, 255),
+            SourceConstantAlpha = (byte)alpha,
             AlphaFormat = AC_SRC_ALPHA,
         };
 
         UpdateLayeredWindow(hwnd, 0, &dst, &size, memDc, &src, 0, &blend, ULW_ALPHA);
+        paintedAlpha = alpha;
     }
 
     /// <summary>
-    /// Draws the card into the DIB. The shape (background + border), the text and -- when the
-    /// payload carries one -- the progress bar are drawn by GDI, which never touches the alpha
-    /// byte; a final managed pass then sets alpha to 255 inside the rounded rectangle and 0 in the
-    /// corners, so the result is correct regardless of what GDI left behind.
-    ///
-    /// With a bar present the text block centres in the space ABOVE the bar zone, so the card
-    /// grows downward and the two lines keep the exact same offsets they have on a bar-less card.
+    /// Draws the current card into the DIB. The shape, the text and the progress bar are drawn by GDI,
+    /// which leaves the alpha byte at zero; a final managed pass then sets alpha to 255 inside the
+    /// rounded rectangle and 0 in the corners, so the result is correct regardless of what GDI left
+    /// behind.
     /// </summary>
-    private unsafe void RenderCard(NotificationPayload payload)
+    private unsafe void RenderCard()
     {
         if (memDc == 0 || bitsPtr == 0)
             return;
 
-        new Span<byte>((void*)bitsPtr, Width * Height * 4).Clear();
-
-        var title = Fit(payload.Title, TitleMaxChars);
-        var message = Fit(payload.Subtitle, MessageMaxChars);
-        var hasBar = payload.Progress is not null || payload.Indeterminate;
+        var width = layout.Width;
+        var height = layout.Height;
+        var border = layout.Border;
+        var diameter = layout.CornerRadius * 2;
+        new Span<byte>((void*)bitsPtr, width * height * 4).Clear();
 
         // GDI's round-rect region is exclusive of its right and bottom edges: CreateRoundRectRgn(0, 0,
         // W, H) covers x in [0, W-1] but y only up to H-2, so the last row and column of the card
         // were never painted -- the bottom border came out transparent black against a dark game.
         // The +1 makes the region reach the final pixel; the interior is inset the same way, so the
         // hairline keeps its 1 px thickness on all four sides.
-        var outer = CreateRoundRectRgn(0, 0, Width + 1, Height + 1, CornerRadius * 2, CornerRadius * 2);
-        var inner = CreateRoundRectRgn(Border, Border, Width - Border + 1, Height - Border + 1,
-            (CornerRadius - Border) * 2, (CornerRadius - Border) * 2);
+        var outer = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        var inner = CreateRoundRectRgn(border, border, width - border + 1, height - border + 1,
+            diameter - border * 2, diameter - border * 2);
 
         FillRgn(memDc, outer, borderBrush); // hairline border ring
         FillRgn(memDc, inner, bgBrush);     // dark interior
-
-        SetBkMode(memDc, TRANSPARENT_BK);
-
-        // The text block's vertical centre: the space above the bar zone when one rides along, the
-        // whole card otherwise -- which reproduces Layout()'s centring exactly (TitleY/MessageY are
-        // that same computation for the bar-less height). A single-line payload (empty subtitle)
-        // centres the title alone, with the same air above and below it.
-        var lineGap = Scaled(BaseLineGap);
-        var singleLine = message.Length == 0;
-        var blockHeight = singleLine ? TitleFontPx : TitleFontPx + lineGap + messageFontPx;
-        var zoneHeight = hasBar ? Height - Scaled(BaseBarZone) : Height;
-        var titleY = (zoneHeight - blockHeight) / 2;
-        var messageY = titleY + TitleFontPx + lineGap;
-
-        SelectObject(memDc, titleFont);
-        SetTextColor(memDc, TitleColor);
-        TextOut(memDc, TextX, titleY, title, title.Length);
-
-        if (!singleLine)
-        {
-            SelectObject(memDc, messageFont);
-            SetTextColor(memDc, MessageColor);
-            TextOut(memDc, TextX, messageY, message, message.Length);
-        }
-
-        if (hasBar)
-            DrawProgress(payload, messageY + messageFontPx);
-
         DeleteObject(outer);
         DeleteObject(inner);
 
+        SetBkMode(memDc, TRANSPARENT_BK);
+        SetTextAlign(memDc, TA_BASELINE);
+        DrawLine(layout.Title, titleFont, TitleColor);
+        foreach (var line in layout.Message)
+            DrawLine(line, messageFont, MessageColor);
+        if (layout.Bar is { } bar)
+            DrawProgress(bar);
+
+        // GDI collects drawing calls and may run them later. Without this the ones still waiting would
+        // land after the pass below and take the alpha it sets away again.
+        GdiFlush();
+
         // Per-pixel alpha: opaque inside the rounded rectangle, transparent in the corners.
         var pixels = (byte*)bitsPtr;
-        for (var y = 0; y < Height; y++)
+        for (var y = 0; y < height; y++)
         {
-            for (var x = 0; x < Width; x++)
-            {
-                var i = (y * Width + x) * 4;
-                pixels[i + 3] = InsideRoundedRect(x, y) ? (byte)255 : (byte)0;
-            }
+            for (var x = 0; x < width; x++)
+                pixels[(y * width + x) * 4 + 3] = InsideRoundedRect(x, y) ? (byte)255 : (byte)0;
         }
     }
 
-    /// <summary>
-    /// The progress strip: a rounded track spanning the text's width, the fill (or the sweep pill)
-    /// drawn over it. Same insets as the text above, so bar and text read as one composition.
-    /// </summary>
-    private void DrawProgress(NotificationPayload payload, int afterMessageY)
+    private void DrawLine(CardLine line, nint font, uint color)
     {
-        var barHeight = Scaled(NotificationCenter.BarHeightDesignPx);
-        var zone = Scaled(BaseBarZone);
-        var y = Height - zone + (zone - barHeight) / 2;
-        var x0 = TextX;
-        var x1 = Width - TextX;
-        if (x1 - x0 < barHeight)
-            return;
+        SelectObject(memDc, font);
+        SetTextColor(memDc, color);
+        TextOut(memDc, layout.TextX, line.Baseline, line.Text, line.Text.Length);
+    }
 
-        FillPill(x0, y, x1, y + barHeight, trackBrush);
+    /// <summary>The progress strip: a rounded track, and the fill (or the sweep pill) drawn over it.</summary>
+    private void DrawProgress(CardBar bar)
+    {
+        var length = bar.Right - bar.Left;
+        var thickness = bar.Bottom - bar.Top;
+        FillPill(bar.Left, bar.Top, bar.Right, bar.Bottom, trackBrush);
 
-        if (payload.Indeterminate)
+        if (shown.Indeterminate)
         {
             // A quarter-width pill gliding back and forth: honest motion for an unknown total.
-            var travel = x1 - x0;
-            var pillWidth = Math.Max(barHeight, travel / 4);
+            var pillWidth = Math.Max(thickness, length / 4);
             var period = 1600;
             var t = (Environment.TickCount64 % period) / (double)(period / 2);
             if (t > 1)
                 t = 2 - t; // ping-pong
-            var position = (int)((travel - pillWidth) * t);
-            FillPill(x0 + position, y, x0 + position + pillWidth, y + barHeight, accentBrush);
+            var left = bar.Left + (int)((length - pillWidth) * t);
+            FillPill(left, bar.Top, left + pillWidth, bar.Bottom, accentBrush);
         }
-        else if (payload.Progress is { } progress)
+        else if (shown.Progress is { } progress)
         {
-            var fillWidth = (int)((x1 - x0) * Math.Clamp(progress, 0, 1));
+            var fillWidth = (int)(length * Math.Clamp(progress, 0, 1));
             if (fillWidth > 0)
-                FillPill(x0, y, x0 + Math.Max(fillWidth, barHeight), y + barHeight, accentBrush);
+                FillPill(bar.Left, bar.Top, bar.Left + Math.Max(fillWidth, thickness), bar.Bottom, accentBrush);
         }
     }
 
     /// <summary>One rounded pill; the +1s extend the region to the final pixel, like the card's own ring.</summary>
     private void FillPill(int x0, int y0, int x1, int y1, nint brush)
     {
-        var radius = (y1 - y0) * 2;
-        var region = CreateRoundRectRgn(x0, y0, x1 + 1, y1 + 1, radius, radius);
+        var diameter = y1 - y0 + 1;
+        var region = CreateRoundRectRgn(x0, y0, x1 + 1, y1 + 1, diameter, diameter);
         FillRgn(memDc, region, brush);
         DeleteObject(region);
     }
 
-    /// <summary>Truncates with an ellipsis so text never runs past the card.</summary>
-    private static string Fit(string text, int max) =>
-        text.Length <= max ? text : string.Concat(text.AsSpan(0, max - 1), "\u2026");
-
     /// <summary>
-    /// Renders one card into an off-screen DIB and returns its BGRA pixels, so a test can assert on
-    /// what actually reaches the screen -- the hairline's colour, and where the ink starts and stops
-    /// -- rather than only on the numbers <see cref="Layout"/> computed. Both are needed: every
-    /// measurement can be right while the drawn card is wrong (a stale brush, a column of icon that
-    /// no layout metric reserves room for any more).
+    /// Draws the payloads one after another, the way the screen would get them, and returns the last
+    /// card's layout and BGRA pixels, so a test can assert on what was drawn and not only on the numbers
+    /// the layout computed. The pixels are read with the row length the bitmap really has, which is what
+    /// UpdateLayeredWindow does.
     ///
-    /// The DC, DIB and fonts are all made and freed on the calling thread, because a GDI DC may only
-    /// be deleted by the thread that created it. The overlay's own pump thread is never started
-    /// here, so this draws without a window existing at all.
+    /// No window is created, and the DC, the DIB and the fonts are made and freed on the calling thread,
+    /// because a GDI DC may only be deleted by the thread that created it.
     /// </summary>
-    internal unsafe byte[] RenderForTest(string title, string message, uint dpi = 96)
+    internal unsafe (CardLayout Layout, byte[] Pixels) RenderForTest(uint dpi, params ReadOnlySpan<NotificationPayload> payloads)
     {
-        Layout(dpi);
-        CreateGraphicsResources();
-        if (memDc == 0 || bitsPtr == 0)
-        {
-            FreeGraphicsResources();
-            throw new InvalidOperationException(
-                "No GDI device context in this session, so the card cannot be rendered off-screen.");
-        }
-
-        // A plain two-line card, exactly what a payload without a bar renders: the test asserts the
-        // design geometry, so the card is NOT widened here (only BeginShow grows it).
-        RenderCard(new NotificationPayload { Title = title, Subtitle = message });
-
-        var pixels = new byte[Width * Height * 4];
-        new Span<byte>((void*)bitsPtr, pixels.Length).CopyTo(pixels);
-        FreeGraphicsResources();
-        return pixels;
-    }
-
-    /// <summary>
-    /// Shows the payloads one after another, sized the way <see cref="BeginShow"/> sizes them, and returns
-    /// the last card as the screen would get it: the pixels are read with the row length the bitmap
-    /// really has, which is what UpdateLayeredWindow does. Off-screen, like <see cref="RenderForTest"/>.
-    /// </summary>
-    internal unsafe byte[] RenderSequenceForTest(params ReadOnlySpan<NotificationPayload> payloads)
-    {
-        Layout(96);
         CreateGraphicsResources();
         try
         {
-            var monitor = MonitorFromWindow(0, MONITOR_DEFAULTTONEAREST);
             foreach (var payload in payloads)
             {
-                LayoutCard(payload, 96, monitor);
-                RenderCard(payload);
+                Prepare(payload, dpi);
+                RenderCard();
             }
 
-            if (bitsPtr == 0 || bitmapWidth < Width || bitmapHeight < Height)
+            if (bitsPtr == 0 || bitmapWidth < layout.Width || bitmapHeight < layout.Height)
                 throw new InvalidOperationException(
-                    $"a {Width}x{Height} card was left with a {bitmapWidth}x{bitmapHeight} bitmap");
+                    $"a {layout.Width}x{layout.Height} card was left with a {bitmapWidth}x{bitmapHeight} bitmap");
 
-            var pixels = new byte[Width * Height * 4];
-            for (var y = 0; y < Height; y++)
-                new ReadOnlySpan<byte>((byte*)bitsPtr + y * bitmapWidth * 4, Width * 4).CopyTo(pixels.AsSpan(y * Width * 4));
-            return pixels;
+            var row = layout.Width * 4;
+            var pixels = new byte[row * layout.Height];
+            for (var y = 0; y < layout.Height; y++)
+                new ReadOnlySpan<byte>((byte*)bitsPtr + y * bitmapWidth * 4, row).CopyTo(pixels.AsSpan(y * row));
+            return (layout, pixels);
         }
         finally
         {
@@ -959,22 +621,12 @@ internal sealed partial class OverlayNotification : IDisposable
         }
     }
 
-    /// <summary>The pixel at (x, y) of a DIB rendered by <see cref="RenderForTest"/>.</summary>
-    internal static (byte blue, byte green, byte red) PixelAt(byte[] pixels, int width, int x, int y)
-    {
-        var i = (y * width + x) * 4;
-        return (pixels[i], pixels[i + 1], pixels[i + 2]);
-    }
-
-    /// <summary>Whether (x, y) lies inside the card's rounded rectangle of radius <see cref="CornerRadius"/>.</summary>
+    /// <summary>Whether (x, y), a pixel of the card, lies inside its rounded rectangle.</summary>
     private bool InsideRoundedRect(int x, int y)
     {
-        if (x < 0 || y < 0 || x >= Width || y >= Height)
-            return false;
-
-        var r = CornerRadius;
-        var cx = x < r ? r : (x >= Width - r ? Width - 1 - r : -1);
-        var cy = y < r ? r : (y >= Height - r ? Height - 1 - r : -1);
+        var (width, height, r) = (layout.Width, layout.Height, layout.CornerRadius);
+        var cx = x < r ? r : (x >= width - r ? width - 1 - r : -1);
+        var cy = y < r ? r : (y >= height - r ? height - 1 - r : -1);
         if (cx >= 0 && cy >= 0)
         {
             var dx = x - cx;
@@ -1198,6 +850,16 @@ internal sealed partial class OverlayNotification : IDisposable
 
     [LibraryImport("gdi32.dll", EntryPoint = "SetBkMode")]
     private static partial int SetBkMode(nint hdc, int mode);
+
+    [LibraryImport("gdi32.dll", EntryPoint = "SetTextAlign")]
+    private static partial uint SetTextAlign(nint hdc, uint align);
+
+    [LibraryImport("gdi32.dll", EntryPoint = "GetStockObject")]
+    private static partial nint GetStockObject(int index);
+
+    [LibraryImport("gdi32.dll", EntryPoint = "GdiFlush")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GdiFlush();
 
     [LibraryImport("gdi32.dll", EntryPoint = "SetTextColor")]
     private static partial uint SetTextColor(nint hdc, uint color);

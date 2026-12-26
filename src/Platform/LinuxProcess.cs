@@ -13,8 +13,8 @@ namespace Clippy;
 /// a moment earlier).
 ///
 /// The flip side is that no graceful shutdown runs: the recording pipelines die with the image,
-/// exactly as they would in any restart, and the next startup clears the disk spool that was
-/// left behind. The single-instance lock should still be released before the call; the descriptors
+/// exactly as they would in any restart, and the disk spool goes with its descriptors.
+/// The single-instance lock should still be released before the call; the descriptors
 /// that would otherwise outlive this image are closed by the exec itself (see
 /// <see cref="CloseDescriptorsOnExec"/>).
 /// </summary>
@@ -59,10 +59,9 @@ internal static partial class LinuxProcess
     }
 
     /// <summary>
-    /// The D-Bus sockets, the portal's PipeWire descriptor and the instance lock are opened without
-    /// close-on-exec, and an exec carries such descriptors along. A D-Bus connection that stays open
-    /// keeps its owner alive on the bus: the old tray icon would remain as a dead twin of the new
-    /// one, and the old capture session would never end. Only stdin, stdout and stderr go across.
+    /// The portal's PipeWire descriptor has no close-on-exec, for the sake of the capture child, and a
+    /// library may have opened one without it too. An exec would carry them along, and the old capture
+    /// session would never end. Only stdin, stdout and stderr go across.
     /// </summary>
     private static void CloseDescriptorsOnExec()
     {

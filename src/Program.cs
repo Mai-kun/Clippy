@@ -72,46 +72,75 @@ if (args.Contains("--test-overlay-lifecycle"))
 #endif
 }
 
+if (args.Contains("--test-card"))
+    return Clippy.NotificationCardSelfTest.Run();
+
+if (args.Contains("--test-config"))
+    return Clippy.ConfigSelfTest.Run();
+
 if (args.Contains("--test-ring"))
     return Clippy.RingBufferSelfTest.Run();
 
 if (args.Contains("--test-mp4"))
     return Clippy.Mp4WriterSelfTest.Run();
 
-if (args.FirstOrDefault() == "--test-audio-timeline")
-    return Clippy.FfmpegAudioEncoder.SelfTest() ? 0 : 1;
+if (args.Contains("--test-audio-timeline"))
+    return Clippy.AudioTimelineSelfTest.Run();
+
+if (args.Contains("--test-linux"))
+{
+#if LINUX
+    return Clippy.LinuxSelfTest.Run();
+#else
+    Console.WriteLine("Linux-only test.");
+    return 0;
+#endif
+}
+
+if (args.Contains("--test-windows"))
+{
+#if WINDOWS
+    return Clippy.SmokeTest.RunWithoutDevices();
+#else
+    Console.WriteLine("Windows-only test.");
+    return 0;
+#endif
+}
 
 if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
     return PrintUsage();
 
 // One recorder at a time. The client flags above were answered by the RUNNING recorder and
 // already returned, so the only launches left here are recorder runs -- and a second one must
-// not kill the first one's IPC socket or wipe its disk spool below. The lock lives on Linux
-// (flock on /tmp/clippy-instance.lock) and in a named mutex on Windows, where only the runs that
-// record take it: --self-update and the diagnostics do not touch the spool.
+// not kill the first one's IPC socket or wipe its disk spool below. The lock is a locked file on
+// Linux and a named mutex on Windows, where only the runs that record take it: --self-update and
+// the diagnostics do not touch the spool.
 //
 // A handoff launch (--updated after an update, --restart-handoff from the tray's Restart) is a
 // different second launch: its own predecessor started it and is STILL ALIVE, holding the lock
 // on its way out. Without patience the replacement kills itself as a duplicate, the predecessor
 // exits behind it, and nothing is left running -- which is exactly the dead-recorder-after-update
-// report. A handoff therefore waits up to 5 s for the lock before believing "already running".
+// report. A handoff therefore waits for the lock before believing "already running": on Windows for
+// longer than the predecessor may take to finish a clip, while on Linux that one has ended by then.
 var handoff = args.Contains("--updated", StringComparer.OrdinalIgnoreCase)
     || args.Contains("--restart-handoff", StringComparer.OrdinalIgnoreCase);
 #if LINUX
 if (!LinuxSingleInstance.TryAcquireWithTimeout(handoff ? TimeSpan.FromSeconds(5) : TimeSpan.Zero))
 {
     Console.WriteLine("Clippy is already running");
-    // The shared pipeline routes it (a toast here -- the second process has no overlay of its
-    // own); ForceVisual so a Sound Only user still learns why nothing started.
-    NotificationCenter.SetPresenter(new LinuxNotificationPresenter(ClippyConfig.Load));
+    using var alreadyRunning = new LinuxNotificationPresenter(ClippyConfig.Load);
+    NotificationCenter.SetPresenter(alreadyRunning);
     NotificationCenter.AlreadyRunning();
+    // The card lives on a thread of this process, so leaving at once would take it off the screen.
+    Thread.Sleep(3500);
     NotificationCenter.SetPresenter(null);
     return 0;
 }
 var ownsSpool = true;
+LinuxUserFolder.RemoveFormerSpool();
 #else
 var ownsSpool = args.All(IsRunOption) || args.FirstOrDefault() == "--record";
-if (ownsSpool && !WindowsSingleInstance.TryAcquire(handoff ? TimeSpan.FromSeconds(30) : TimeSpan.Zero))
+if (ownsSpool && !WindowsSingleInstance.TryAcquire(handoff ? TimeSpan.FromSeconds(120) : TimeSpan.Zero))
 {
     Console.WriteLine("Clippy is already running");
     using var alreadyRunning = new WindowsNotificationPresenter(ClippyConfig.Load, (_, _) => { });
@@ -144,15 +173,10 @@ TaskScheduler.UnobservedTaskException += (_, e) =>
     e.SetObserved();
 };
 
-// Hybrid-buffer housekeeping. The disk spool under %TEMP%\Clippy\spool is a cache, never user data:
-// startup clears whatever a previous crash left behind, and a normal exit clears this run's segments.
-// Cleanup never throws, so neither path can take the process down. Only the holder of the instance
-// lock may do this: anyone else would be wiping the history of the recorder that is running.
+// Only the holder of the instance lock may do this: anyone else would be wiping the history of the
+// recorder that is running.
 if (ownsSpool)
-{
-    AppDomain.CurrentDomain.ProcessExit += (_, _) => DiskSpooler.Cleanup();
     DiskSpooler.Cleanup();
-}
 
 var isUpdated = args.Contains("--updated", StringComparer.OrdinalIgnoreCase);
 
@@ -165,6 +189,7 @@ var nonOptionArgs = args.Where(a => !IsRunOption(a)).ToArray();
 if (nonOptionArgs.Length == 0)
 {
     var defaults = ClippyConfig.Load();
+    ClipsQuota.Enforce(defaults.ResolveOutputFolder(), defaults.MaxClipsFolderSizeGB);
     return platform.RunVideo(new PlatformRecordingOptions(
         // No timeout: this mode runs until the user quits it from the tray, which is what an instant
         // replay is for. A duration would silently stop the recorder at an arbitrary moment.
@@ -174,9 +199,7 @@ if (nonOptionArgs.Length == 0)
         OutputPath: PlatformClipPath.ClipPath(
             Path.Combine(AppContext.BaseDirectory, defaults.OutputFolder), DateTime.Now),
         EncoderName: defaults.VideoEncoder,
-        FpsMode: "passthrough",
         WithAudio: true,
-        AudioCaptureOnly: false,
         Hotkeys: true,
         ExportAt: null,
         ExportDuration: null,
@@ -274,50 +297,33 @@ if (args.Contains("--test-update-apply", StringComparer.OrdinalIgnoreCase))
     }
 }
 
-if (args.Contains("--help") || args.Contains("-h") || args.Contains("--usage"))
-{
-    return PrintUsage();
-}
-
-if (args.Contains("--test-parsers"))
-{
-    return Clippy.ParserSelfTest.Run();
-}
-
-if (args.Contains("--test-ring"))
-{
-    return Clippy.RingBufferSelfTest.Run();
-}
-
-if (args.Contains("--test-mp4"))
-{
-    return Clippy.Mp4WriterSelfTest.Run();
-}
-
 if (args.FirstOrDefault() == "--record")
 {
     // Loaded once here and passed down, so the output folder, the hotkey bindings and the sound
     // setting all come from the same file for the whole run.
     var config = ClippyConfig.Load();
+    ClipsQuota.Enforce(config.ResolveOutputFolder(), config.MaxClipsFolderSizeGB);
     var videoSeconds = args.Length > 1 && double.TryParse(args[1], CultureInfo.InvariantCulture, out var parsed) && parsed > 0
         ? parsed
         : 60;
+    // The clip is cut when the recording is over. It has to fit into memory for that and into the 4 GB of an
+    // MP4 file, which a high bitrate reaches first; found out only then, the recording would be lost.
+    var longest = Math.Min(30 * 60, 30_000 / config.VideoBitrateMbps);
+    if (videoSeconds > longest)
+    {
+        Console.Error.WriteLine("--record saves one clip at the end. " +
+            $"At {config.VideoBitrateMbps} Mbit/s it can be {longest} seconds long at most.");
+        return 1;
+    }
     var videoPath = PlatformClipPath.ClipPath(
         Path.Combine(Environment.CurrentDirectory, config.OutputFolder), DateTime.Now);
     // The config file is the default; an explicit --encoder= on the command line overrides it for
     // one run, which is how you test a different GPU without editing anything.
     var videoEncoder = args.FirstOrDefault(a => a.StartsWith("--encoder=", StringComparison.Ordinal))?["--encoder=".Length..]
         ?? config.VideoEncoder;
-    // passthrough is the default: vfr makes ffmpeg resample onto a 1/25 grid and drop frames
-    // (measured: 658 captured -> 346 encoded). Pass --fps-mode=vfr to reproduce that for debugging.
-    var fpsMode = args.FirstOrDefault(a => a.StartsWith("--fps-mode=", StringComparison.Ordinal))?["--fps-mode=".Length..]
-        ?? "passthrough";
     var withAudio = args.Any(a => a.Equals("--audio", StringComparison.OrdinalIgnoreCase));
-    // Bisection: WASAPI runs, audio ffmpeg does not exist. Isolates Clippy's threads from the
-    // coexistence of two ffmpeg processes.
-    var audioCaptureOnly = args.Any(a => a.Equals("--audio-capture-only", StringComparison.OrdinalIgnoreCase));
-    // --export-at <seconds> exports while the recording is still running; --export-dur sets its
-    // length in seconds. Phase 6 replaces this timer with a hotkey.
+    // --export-at <seconds> exports while the recording is still running; --export-dur sets the length
+    // of that clip in seconds.
     TimeSpan? exportAt = null;
     if (args.FirstOrDefault(a => a.StartsWith("--export-at=", StringComparison.Ordinal)) is { } atArg
         && double.TryParse(atArg["--export-at=".Length..], CultureInfo.InvariantCulture, out var at) && at > 0)
@@ -331,22 +337,14 @@ if (args.FirstOrDefault() == "--record")
     {
         exportDuration = dur;
     }
-    // --tray / --minimized imply the tray icon even when the config does not ask for it, so the flag
-    // on the command line wins over the file.
-    var trayRequested = config.StartMinimizedToTray
-        || args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase)
-                      || a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
+    var trayRequested = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase)
+                                   || a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
 
     return platform.RunVideo(new PlatformRecordingOptions(
-        TimeSpan.FromSeconds(videoSeconds), videoPath, videoEncoder, fpsMode, withAudio || audioCaptureOnly, audioCaptureOnly,
+        TimeSpan.FromSeconds(videoSeconds), videoPath, videoEncoder, withAudio,
         args.Any(a => a.Equals("--hotkeys", StringComparison.OrdinalIgnoreCase)), exportAt?.TotalSeconds, exportDuration, config,
         trayRequested,
         Updated: isUpdated));
-}
-
-if (args.FirstOrDefault() == "--test-audio-timeline")
-{
-    return Clippy.FfmpegAudioEncoder.SelfTest() ? 0 : 1;
 }
 
 if (args is ["--capture"])
@@ -397,32 +395,33 @@ static int PrintUsage()
     Console.WriteLine("  --console, --debug        allocate a console for this run (the Windows build is windowed)");
     Console.WriteLine();
     Console.WriteLine("Modes:");
-    Console.WriteLine("  --record [seconds]         record to a file for a fixed time (default 60s)");
+    Console.WriteLine("  --record [seconds]         record to a file for a fixed time (default 60s, at most 1800s)");
     Console.WriteLine("  --capture [seconds]        capture without encoding, for diagnosing capture");
     Console.WriteLine();
     Console.WriteLine("Modifiers for --record:");
     Console.WriteLine("  --audio                    include system audio");
     Console.WriteLine("  --hotkeys                  enable the clip hotkeys (F8 / F9 by default)");
-    Console.WriteLine("  --tray                     run in the tray (also --minimized)");
-    Console.WriteLine("  --encoder=NAME             h264_nvenc | h264_qsv | h264_amf; falls back to libx264");
-    Console.WriteLine("  --fps-mode=MODE            passthrough | vfr | cfr");
+    Console.WriteLine("  --tray                     show the tray icon (also --minimized)");
+    Console.WriteLine("  --encoder=NAME             h264_nvenc | h264_qsv | h264_amf; falls back to libx264 (Windows only)");
     Console.WriteLine("  --export-at=SECONDS        export a clip while still recording");
     Console.WriteLine("  --export-dur=SECONDS       its length in seconds");
     Console.WriteLine();
     Console.WriteLine("Diagnostics:");
-    Console.WriteLine("  --smoke                    end-to-end smoke test (Windows only)");
+    Console.WriteLine("  --smoke                    checks devices, tray, config, updates and sound; records nothing (Windows only)");
     Console.WriteLine("  --audio-probe              list audio devices and capture from one (Windows only)");
-    Console.WriteLine("  --test-update              update self-test (checks, zip extraction, download)");
+    Console.WriteLine("  --test-update              reach the release server: update check and download");
     Console.WriteLine("  --test-update-apply <url>  apply a local archive (file://) or URL through the real");
     Console.WriteLine("                             update path and restart into it; without a URL it only");
     Console.WriteLine("                             verifies the restarted process");
     Console.WriteLine("  --test-parsers             H.264 / AAC parser self-test");
     Console.WriteLine("  --test-ring                ring buffer self-test");
     Console.WriteLine("  --test-mp4                 MP4 writer self-test");
+    Console.WriteLine("  --test-audio-timeline      audio time stamps: gaps, losses, clock drift");
+    Console.WriteLine("  --test-card                notification card self-test");
+    Console.WriteLine("  --test-config              settings, tray menu, clips quota, logs and updater self-test");
+    Console.WriteLine("  --test-linux               what the Linux recorder does after a failure (Linux only)");
+    Console.WriteLine("  --test-windows             the part of --smoke that needs no device: sound, updates, exit (Windows only)");
     Console.WriteLine("  --test-nvenc-native       spike: can the native NVENC bridge encode a BGRA texture? (Windows only)");
-    Console.WriteLine("  --test-mft-audio          spike: can the system AAC encoder emit ADTS? (Windows only)");
-    Console.WriteLine("  --test-mft-video          spike: can a system H.264 MFT be driven at all? (Windows only)");
-    Console.WriteLine("  --test-mft-video-wgc      the same spike, with a live capture session running (Windows only)");
     Console.WriteLine();
     Console.WriteLine("Clip saving (Linux; bind to compositor shortcuts on KDE/Niri):");
     Console.WriteLine("  --save-short, --save      ask the running recorder to save the short clip");

@@ -24,8 +24,11 @@ internal sealed partial class LinuxDbus : IDisposable
 {
     private const int AfUnix = 1;
     private const int SockStream = 1;
-    private const int ErrnoAgain = 11;
+    private const int SockCloExec = 0x80000;
     private const int ErrnoIntr = 4;
+
+    /// <summary>For the whole handshake. A bus that is busy with a login can need more than a moment.</summary>
+    private const int HandshakeTimeoutMs = 5000;
 
     private const byte MessageTypeMethodCall = 1;
     private const byte MessageTypeMethodReturn = 2;
@@ -41,7 +44,7 @@ internal sealed partial class LinuxDbus : IDisposable
     private const byte FieldSender = 7;
     private const byte FieldSignature = 8;
 
-    private readonly int fd;
+    private int fd; // -1 once closed
     private uint serial;
     private readonly byte[] readBuffer = new byte[128 * 1024];
     private int readLength;
@@ -59,16 +62,18 @@ internal sealed partial class LinuxDbus : IDisposable
     public static LinuxDbus Connect()
     {
         var path = ResolveBusPath();
-        var fd = socket(AfUnix, SockStream, 0);
-        if (fd < 0)
-            throw new IOException($"D-Bus: socket() failed (errno {Marshal.GetLastWin32Error()}).");
-
         var address = new byte[110]; // sun_family (2) + sun_path (108), the sockaddr_un layout
         var pathBytes = Encoding.UTF8.GetBytes(path);
         if (pathBytes.Length > 107)
             throw new IOException($"D-Bus: socket path '{path}' is too long.");
         address[0] = AfUnix;
         pathBytes.CopyTo(address, 2);
+
+        // Not for child processes: a gst that outlives this process would keep the connection open, and
+        // the tray icon, the hotkeys and the capture session that live as long as it does.
+        var fd = socket(AfUnix, SockStream | SockCloExec, 0);
+        if (fd < 0)
+            throw new IOException($"D-Bus: socket() failed (errno {Marshal.GetLastWin32Error()}).");
 
         unsafe
         {
@@ -83,12 +88,16 @@ internal sealed partial class LinuxDbus : IDisposable
             }
         }
 
-        // A short receive timeout, so a hung bus turns into a retryable deadline inside every
-        // exact-size read below instead of a process that waits forever.
-        SetReceiveTimeout(fd, 250);
-
         var bus = new LinuxDbus(fd);
-        bus.Authenticate();
+        try
+        {
+            bus.Authenticate();
+        }
+        catch
+        {
+            bus.Dispose();
+            throw;
+        }
         return bus;
     }
 
@@ -99,9 +108,10 @@ internal sealed partial class LinuxDbus : IDisposable
         {
             foreach (var part in address.Split(';', StringSplitOptions.RemoveEmptyEntries))
             {
-                // "unix:path=/run/user/1000/bus" -- the only transport this program can ever see.
+                // "unix:path=/run/user/1000/bus" -- the only transport this program can ever see. A bus
+                // that was not started by systemd adds ",guid=...".
                 if (part.StartsWith("unix:path=", StringComparison.Ordinal))
-                    return part["unix:path=".Length..];
+                    return part["unix:path=".Length..].Split(',')[0];
             }
         }
 
@@ -111,6 +121,8 @@ internal sealed partial class LinuxDbus : IDisposable
     /// <summary>The SASL handshake, one line at a time, then the byte-stream switch.</summary>
     private void Authenticate()
     {
+        var deadline = Environment.TickCount64 + HandshakeTimeoutMs;
+
         // The protocol opens with a NUL from the client, then EXTERNAL auth: the identity is the
         // uid as a decimal string, hex-encoded byte by byte, per the spec.
         SendAll("\0"u8.ToArray());
@@ -119,14 +131,14 @@ internal sealed partial class LinuxDbus : IDisposable
         foreach (var c in uid)
             hex.Append(((int)c).ToString("X2", CultureInfo.InvariantCulture));
         SendAll(Encoding.ASCII.GetBytes($"AUTH EXTERNAL {hex}\r\n"));
-        var line = ReadLine();
+        var line = ReadLine(deadline);
         if (!line.StartsWith("OK", StringComparison.Ordinal))
             throw new IOException($"D-Bus: auth refused ({line.Trim()}).");
 
         // fd passing is a capability, not a default: without this negotiation the fd in the
         // OpenPipeWireRemote reply would be dropped on the floor.
         SendAll(Encoding.ASCII.GetBytes("NEGOTIATE_UNIX_FD\r\n"));
-        line = ReadLine();
+        line = ReadLine(deadline);
         if (!line.StartsWith("AGREE_UNIX_FD", StringComparison.Ordinal))
             throw new IOException($"D-Bus: unix-fd passing refused ({line.Trim()}).");
 
@@ -147,11 +159,12 @@ internal sealed partial class LinuxDbus : IDisposable
     /// A method call to <paramref name="destination"/>, waiting for the return or the error.
     /// Anything that is not the reply to this serial (stray signals) is skipped.
     /// </summary>
+    /// <param name="startService">False for a question that only a running service can answer.</param>
     public DbusReply Call(string destination, string path, string interfaceName, string member,
-        string? signature, Action<DbusWriter>? writeBody, int timeoutMs)
+        string? signature, Action<DbusWriter>? writeBody, int timeoutMs, bool startService = true)
     {
-        var call = WriteMessage(MessageTypeMethodCall, flags: 0, path, interfaceName, member,
-            destination, signature, writeBody);
+        var call = WriteMessage(MessageTypeMethodCall, flags: startService ? 0u : 2u /* NO_AUTO_START */,
+            path, interfaceName, member, destination, signature, writeBody);
         SendAll(call.Bytes);
 
         var deadline = Environment.TickCount64 + timeoutMs;
@@ -180,15 +193,11 @@ internal sealed partial class LinuxDbus : IDisposable
     /// <summary>
     /// Blocks until a signal on <paramref name="interfaceName"/> whose path equals
     /// <paramref name="signalPath"/> arrives -- the portal's Response for one request handle.
-    /// <paramref name="member"/> narrows it to one signal of an interface that has several on the
-    /// same path. <paramref name="keepOthers"/> false is for a loop that waits on one signal for the
-    /// whole run: nobody will ever ask for the rest, so keeping it would only grow the inbox.
     /// </summary>
-    public (uint Response, byte[] Body) WaitForSignal(string interfaceName, string signalPath, int timeoutMs,
-        string? member = null, bool keepOthers = true)
+    public (uint Response, byte[] Body) WaitForSignal(string interfaceName, string signalPath, int timeoutMs)
     {
-        bool Wanted(in ReceivedMessage m) => m.Type == MessageTypeSignal && m.Interface == interfaceName &&
-            m.Path == signalPath && (member is null || m.Member == member);
+        bool Wanted(in ReceivedMessage m) =>
+            m.Type == MessageTypeSignal && m.Interface == interfaceName && m.Path == signalPath;
 
         // Signals read while some Call was waiting for its reply are already in the inbox.
         for (var i = 0; i < inbox.Count; i++)
@@ -200,8 +209,6 @@ internal sealed partial class LinuxDbus : IDisposable
                 return (m.ResponseCode, m.Body);
             }
         }
-        if (!keepOthers)
-            inbox.Clear();
 
         var deadline = Environment.TickCount64 + timeoutMs;
         while (true)
@@ -209,8 +216,32 @@ internal sealed partial class LinuxDbus : IDisposable
             var message = ReceiveMessage(deadline);
             if (Wanted(message))
                 return (message.ResponseCode, message.Body);
-            if (message.Type == MessageTypeSignal && keepOthers)
+            if (message.Type == MessageTypeSignal)
                 inbox.Add(message);
+        }
+    }
+
+    /// <summary>
+    /// Blocks until the next signal of any kind, for a loop that sees them all and forgets the ones it
+    /// has no use for.
+    /// </summary>
+    public (string Member, string Path, byte[] Body) NextSignal(int timeoutMs)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (true)
+        {
+            ReceivedMessage message;
+            if (inbox.Count > 0)
+            {
+                message = inbox[0];
+                inbox.RemoveAt(0);
+            }
+            else
+            {
+                message = ReceiveMessage(deadline);
+            }
+            if (message.Type == MessageTypeSignal)
+                return ($"{message.Interface}.{message.Member}", message.Path, message.Body);
         }
     }
 
@@ -373,9 +404,8 @@ internal sealed partial class LinuxDbus : IDisposable
     }
 
     /// <summary>
-    /// Reads until <paramref name="count"/> bytes are buffered. A receive timeout inside this loop
-    /// only ends it when the caller's deadline has actually passed, because the partial state (the
-    /// bytes already in the buffer) must survive across retries.
+    /// Reads until <paramref name="count"/> bytes are buffered, or throws a TimeoutException at the
+    /// deadline. What has arrived by then stays in the buffer for the next attempt.
     /// </summary>
     private void ReadExact(int count, long deadline)
     {
@@ -392,21 +422,14 @@ internal sealed partial class LinuxDbus : IDisposable
             if (readLength >= readBuffer.Length)
                 throw new IOException("D-Bus: read buffer exhausted.");
 
-            var chunk = RecvWithFds(readBuffer.AsSpan(readLength, readBuffer.Length - readLength));
+            var chunk = RecvWithFds(readBuffer.AsSpan(readLength, readBuffer.Length - readLength), deadline);
             // Descriptors must be kept on EVERY receive that carries them: they ride along the
             // bytes of the message they belong to, and bytes > 0 is the normal case, not the
             // exception. (An if/else here silently dropped the fd whenever it arrived together
             // with the data -- which is how the portal's PipeWire descriptor got lost.)
             if (chunk.Fds.Count > 0)
                 pendingFds.AddRange(chunk.Fds);
-            if (chunk.Bytes > 0)
-            {
-                readLength += chunk.Bytes;
-            }
-            else if (chunk.Fds.Count == 0 && Environment.TickCount64 > deadline)
-            {
-                throw new TimeoutException("D-Bus: timed out waiting for a message.");
-            }
+            readLength += chunk.Bytes;
         }
     }
 
@@ -419,16 +442,15 @@ internal sealed partial class LinuxDbus : IDisposable
         return fds;
     }
 
-    private string ReadLine()
+    private string ReadLine(long deadline)
     {
         // Pre-auth framing is line-based and tiny; a 1-byte receive per character is fine there.
         Span<byte> one = stackalloc byte[1];
         var bytes = new List<byte>(64);
         while (true)
         {
-            var chunk = RecvWithFds(one);
-            if (chunk.Bytes <= 0)
-                throw new IOException("D-Bus: the connection closed during the handshake.");
+            if (RecvWithFds(one, deadline).Bytes == 0)
+                continue;
             if (one[0] == (byte)'\n')
                 return Encoding.ASCII.GetString(bytes.ToArray());
             if (one[0] != (byte)'\r')
@@ -456,8 +478,34 @@ internal sealed partial class LinuxDbus : IDisposable
         }
     }
 
-    private (int Bytes, List<int> Fds) RecvWithFds(Span<byte> target)
+    /// <summary>
+    /// Waits for data, and throws a TimeoutException when none has come by the deadline. A wait with a
+    /// far deadline costs nothing meanwhile, and <see cref="Dispose"/> ends it.
+    /// </summary>
+    private void WaitReadable(long deadline)
     {
+        while (true)
+        {
+            var request = new PollFd { fd = fd, events = 1 /* POLLIN */ };
+            if (request.fd < 0)
+                throw new IOException("D-Bus: the connection is closed.");
+            var ready = poll(ref request, 1, (int)Math.Clamp(deadline - Environment.TickCount64, 0, int.MaxValue));
+            if (ready > 0)
+                return;
+            // One wait takes 24 days at most, and a dispatch loop has no deadline to miss.
+            if (ready == 0 && Environment.TickCount64 >= deadline)
+                throw new TimeoutException("D-Bus: timed out waiting for a message.");
+            // EINTR: a signal, such as the SIGCHLD of a spawned pactl. Treating it as fatal silently
+            // killed the tray the first time the menu listed sinks.
+            if (ready < 0 && Marshal.GetLastWin32Error() is var errno && errno != ErrnoIntr)
+                throw new IOException($"D-Bus: poll failed (errno {errno}).");
+        }
+    }
+
+    /// <returns>No bytes when a signal interrupted the read; the caller tries again.</returns>
+    private (int Bytes, List<int> Fds) RecvWithFds(Span<byte> target, long deadline)
+    {
+        WaitReadable(deadline);
         unsafe
         {
             fixed (byte* targetPtr = target)
@@ -479,11 +527,7 @@ internal sealed partial class LinuxDbus : IDisposable
                     if (received < 0)
                     {
                         var errno = Marshal.GetLastWin32Error();
-                        // EAGAIN: the receive timeout. EINTR: a signal (a spawned pactl's SIGCHLD,
-                        // for one) interrupted the call -- retryable, and MANDATORY to retry here:
-                        // treating it as fatal silently killed the tray the first time the menu
-                        // listed sinks.
-                        if (errno == ErrnoAgain || errno == ErrnoIntr)
+                        if (errno == ErrnoIntr)
                             return (0, []);
                         throw new IOException($"D-Bus: recvmsg failed (errno {errno}).");
                     }
@@ -527,21 +571,6 @@ internal sealed partial class LinuxDbus : IDisposable
         return fds;
     }
 
-    private static void SetReceiveTimeout(int fd, int milliseconds)
-    {
-        // struct timeval { tv_sec; tv_usec } -- two 8-byte fields on linux-x64.
-        Span<byte> tv = stackalloc byte[16];
-        BitConverter.GetBytes((long)(milliseconds / 1000)).CopyTo(tv);
-        BitConverter.GetBytes((long)((milliseconds % 1000) * 1000)).CopyTo(tv[8..]);
-        unsafe
-        {
-            fixed (byte* p = tv)
-            {
-                setsockopt(fd, 1 /* SOL_SOCKET */, 20 /* SO_RCVTIMEO */, (nint)p, 16);
-            }
-        }
-    }
-
     [LibraryImport("libc", SetLastError = true)]
     private static partial int socket(int domain, int type, int protocol);
 
@@ -555,7 +584,10 @@ internal sealed partial class LinuxDbus : IDisposable
     private static partial nint recvmsg(int fd, ref MsgHdr message, int flags);
 
     [LibraryImport("libc", SetLastError = true)]
-    private static partial int setsockopt(int fd, int level, int option, nint value, nuint length);
+    private static partial int poll(ref PollFd request, nuint count, int timeoutMs);
+
+    [LibraryImport("libc", SetLastError = true)]
+    private static partial int shutdown(int fd, int how);
 
     [LibraryImport("libc", SetLastError = true)]
     internal static partial int close(int fd);
@@ -564,6 +596,14 @@ internal sealed partial class LinuxDbus : IDisposable
     private static partial uint getuid();
 
     private static uint GetUid() => getuid();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PollFd
+    {
+        public int fd;
+        public short events;
+        public short revents;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct IoVec
@@ -627,16 +667,12 @@ internal sealed partial class LinuxDbus : IDisposable
                 ReceivedMessage message;
                 try
                 {
-                    message = ReceiveMessage(Environment.TickCount64 + 1000);
-                }
-                catch (TimeoutException)
-                {
-                    continue;
+                    message = ReceiveMessage(long.MaxValue);
                 }
                 catch (Exception ex)
                 {
-                    // EBADF (9) is the NORMAL teardown path: Dispose closed the fd while this
-                    // thread sat in recvmsg. Only a bus failure while still serving is news.
+                    // A closed connection is the NORMAL teardown path: Dispose ended the wait. Only a
+                    // bus failure while still serving is news.
                     Console.WriteLine(dispatching
                         ? $"Tray: stopped serving ({ex.GetType().Name}: {ex.Message})."
                         : "Tray: shut down cleanly.");
@@ -837,14 +873,21 @@ internal sealed partial class LinuxDbus : IDisposable
 
     public void Dispose()
     {
-        // The flag first: the blocked recvmsg wakes with EBADF the moment the fd closes, and the
-        // dispatch loop must see "shutting down" rather than a bus failure.
+        // The flag first: the dispatch loop must see "shutting down" rather than a bus failure.
         dispatching = false;
-        if (fd >= 0)
+        // Ends the wait of whoever is reading, and only then is the descriptor closed: its number goes to
+        // the next file that is opened, and a reader still on its way would take the bytes meant for that.
+        shutdown(fd, 2 /* SHUT_RDWR */);
+        lock (receiveGate)
+        {
+            if (fd < 0)
+                return;
             close(fd);
-        foreach (var fd in pendingFds)
-            close(fd);
-        pendingFds.Clear();
+            fd = -1;
+            foreach (var pending in pendingFds)
+                close(pending);
+            pendingFds.Clear();
+        }
     }
 }
 
@@ -1151,7 +1194,7 @@ internal sealed class DbusReader : IDisposable
         };
     }
 
-    private List<(string Id, Dictionary<string, DbusValue> Props)> ReadShortcutList()
+    public List<(string Id, Dictionary<string, DbusValue> Props)> ReadShortcutList()
     {
         Align(4);
         var length = (int)ReadUInt32();

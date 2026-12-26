@@ -15,13 +15,21 @@ internal delegate void NalSpanHandler(ReadOnlySpan<byte> nal, bool isKeyframe, d
 /// </summary>
 internal sealed class AnnexBParser
 {
-    /// <summary>
-    /// True when the stream is HEVC and the two-byte NAL header applies. Left false for H.264,
-    /// which is every path except the NVENC bridge in HEVC mode.
-    /// </summary>
+    /// <summary>True when the stream is HEVC and the two-byte NAL header applies.</summary>
     private readonly bool hevc;
 
     public AnnexBParser(bool hevc = false) => this.hevc = hevc;
+
+    /// <summary>
+    /// True for the units that carry a picture. Everything else, such as parameter sets and SEI, travels
+    /// WITH the picture behind it: it takes no capture time and becomes no sample of its own.
+    /// </summary>
+    public static bool IsPicture(ReadOnlySpan<byte> nal, bool hevc)
+    {
+        if (nal.Length < 2)
+            return false; // too short to be anything
+        return hevc ? HevcNal.IsVcl(HevcNal.Type(nal)) : (nal[0] & 0x1F) is >= 1 and <= 5;
+    }
 
     private readonly record struct StartCode(int Index, int PayloadOffset);
 
@@ -36,6 +44,12 @@ internal sealed class AnnexBParser
     /// which silently swallows every NAL but the first.
     /// </summary>
     private int? pendingNalStart;
+
+    /// <summary>
+    /// When that NAL began to arrive. It is only known to be complete once the next one begins, and on a
+    /// still screen that can be a second later.
+    /// </summary>
+    private double pendingNalSeconds;
 
     /// <summary>
     /// Feeds a chunk of stdout bytes and emits every NAL that became complete directly as a ReadOnlySpan.
@@ -75,7 +89,7 @@ internal sealed class AnnexBParser
         }
         else
         {
-            EmitNal(startOffset.Value, pendingLength - startOffset.Value, emit, captureSeconds);
+            EmitNal(startOffset.Value, pendingLength - startOffset.Value, emit, pendingNalSeconds);
         }
 
         pendingLength = 0;
@@ -105,6 +119,7 @@ internal sealed class AnnexBParser
                 }
 
                 pendingNalStart = start.PayloadOffset;
+                pendingNalSeconds = captureSeconds;
             }
 
             var next = FindStartCode(pendingNalStart.Value);
@@ -114,7 +129,7 @@ internal sealed class AnnexBParser
             // The NAL ends where the next delimiter BEGINS, not where its payload begins: for the
             // 4-byte form those differ by the extra trailing zero, and using PayloadOffset here would
             // swallow the start code into the previous NAL.
-            EmitNal(pendingNalStart.Value, next.Index - pendingNalStart.Value, emit, captureSeconds);
+            EmitNal(pendingNalStart.Value, next.Index - pendingNalStart.Value, emit, pendingNalSeconds);
 
             // Re-anchor so the buffer begins with the next delimiter.
             var remaining = pendingLength - next.Index;

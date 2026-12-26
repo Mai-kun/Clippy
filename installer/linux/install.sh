@@ -16,13 +16,22 @@ if [ ! -x "$SRC_DIR/Clippy" ]; then
     exit 1
 fi
 
+# --help touches nothing, so this only shows whether the binary starts here at all: it does not on a
+# system with an older glibc. Asked before anything that works is replaced.
+if ! "$SRC_DIR/Clippy" --help >/dev/null; then
+    echo "error: Clippy does not run on this system (see the message above). Nothing was installed." >&2
+    exit 1
+fi
+
 mkdir -p "$APP_DIR" "$BIN_DIR"
 
 # The binary and the shipped files. User data (config.json, portal_token.txt,
 # clips/, logs/) is never touched: an update is a copy over it.
 install -m 755 "$SRC_DIR/Clippy" "$APP_DIR/Clippy"
 [ -f "$SRC_DIR/libclippy_linux.so" ] && install -m 755 "$SRC_DIR/libclippy_linux.so" "$APP_DIR/libclippy_linux.so" || true
-[ -f "$SRC_DIR/config.example.json" ] && install -m 644 "$SRC_DIR/config.example.json" "$APP_DIR/config.example.json" || true
+for file in config.example.json LICENSE THIRD-PARTY-NOTICES.md THIRD-PARTY-NOTICES-DOTNET.txt; do
+    [ -f "$SRC_DIR/$file" ] && install -m 644 "$SRC_DIR/$file" "$APP_DIR/$file" || true
+done
 [ -f "$SRC_DIR/uninstall.sh" ] && install -m 755 "$SRC_DIR/uninstall.sh" "$APP_DIR/uninstall.sh" || true
 
 # ~/.local/bin/clippy -- the form compositor shortcuts and terminal use.
@@ -55,6 +64,12 @@ DESKTOP
 SYSTEMD_STATE="$(systemctl --user is-system-running 2>/dev/null || true)"
 if [ "$SYSTEMD_STATE" = "running" ] || [ "$SYSTEMD_STATE" = "degraded" ]; then
     mkdir -p "$HOME/.config/systemd/user"
+    # default.target is reached at login, before the compositor. It is the only hook in a session that
+    # never reaches graphical-session.target, so it stays unless this session shows it is not needed.
+    WANTED_BY="graphical-session.target default.target"
+    if systemctl --user is-active --quiet graphical-session.target; then
+        WANTED_BY="graphical-session.target"
+    fi
     cat > "$HOME/.config/systemd/user/clippy.service" <<SERVICE
 [Unit]
 Description=Clippy Instant Replay Recorder
@@ -72,19 +87,23 @@ Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=graphical-session.target default.target
+WantedBy=$WANTED_BY
 SERVICE
     systemctl --user daemon-reload
+    # Not enable, which would leave the link that an earlier version made under default.target.
+    systemctl --user reenable clippy.service
     # A previous install on a session without systemd may have left an XDG autostart entry: with
     # the unit enabled too, the next login would launch two recorders -- the old entry goes.
     rm -f "$HOME/.config/autostart/clippy.desktop"
-    if pgrep -x Clippy >/dev/null 2>&1; then
-        # An instance is already running (an update over a live session): enable
-        # without --now, or two recorders would race for the portal.
-        systemctl --user enable clippy.service
+    if systemctl --user is-active --quiet clippy.service; then
+        systemctl --user restart clippy.service
+        echo "Autostart: systemd --user clippy.service enabled and restarted with the new version."
+    elif pgrep -x Clippy >/dev/null 2>&1; then
+        # Started by hand: the unit is not started now, or two recorders would race for the portal.
         echo "Clippy is already running -- autostart enabled without starting a second copy."
+        echo "The running copy is still the old version: quit it and start Clippy again."
     else
-        systemctl --user enable --now clippy.service
+        systemctl --user start clippy.service
         echo "Autostart: systemd --user clippy.service enabled and started."
     fi
 else
@@ -101,22 +120,29 @@ AUTOSTART
     echo "systemd --user is unavailable -- XDG autostart entry created instead."
 fi
 
-# Global hotkeys through evdev need the input group; without it the recorder
-# still works, just without direct F8/F9 capture. No argument to id: the calling
-# user is the default, and $USER is not guaranteed to exist (set -u makes a bare
-# reference an error -- seen as "USER: unbound variable" in a clean env).
+# The ways to the F8/F9 hotkeys, the one that costs nothing first. A member of the
+# input group has them already. No argument to id: the calling user is the default,
+# and $USER is not guaranteed to exist (set -u makes a bare reference an error --
+# seen as "USER: unbound variable" in a clean env).
 if ! id -nG | grep -qw input; then
     cat <<HINT
 
-NOTE: for the global F8/F9 hotkeys through evdev, add yourself to the input group:
-    sudo usermod -aG input \$USER
-...and log out and back in. Alternatively, bind your compositor shortcuts
-(KDE Plasma: System Settings > Shortcuts; Niri: config.kdl) to:
+NOTE on the F8/F9 hotkeys: KDE Plasma and other desktops with the global shortcuts
+portal ask about them when Clippy starts, and on X11 they just work. Anywhere else,
+bind these commands in the shortcut settings of your compositor (Niri: config.kdl):
     clippy --save-short
     clippy --save-long
+The last resort is the input group. Clippy then reads the keyboard directly, but so
+can every other program you run:
+    sudo usermod -aG input \$USER      (then log in again)
+    sudo gpasswd -d \$USER input       (to undo it)
 HINT
 fi
 
 echo
+echo "On Wayland your desktop asks once which screen Clippy may record. Nothing is recorded until"
+echo "you choose one; later that is 'Select Screen' in the tray menu."
+echo
 echo "Installed: $APP_DIR"
 echo "Launch:    'Clippy' from the application menu, or 'clippy' from a terminal."
+echo "Uninstall: $APP_DIR/uninstall.sh (keeps your clips and settings)"

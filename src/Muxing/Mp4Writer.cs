@@ -3,9 +3,9 @@ using System.Buffers.Binary;
 namespace Clippy;
 
 /// <summary>
-/// Minimal non-fragmented MP4 writer. One pass, everything in memory, so no fragmentation is
-/// needed: ftyp, then mdat with every sample back to back, then moov carrying explicit sample
-/// tables built from the capture clock of each packet.
+/// Minimal non-fragmented MP4 writer. Every sample is known before the first byte is written, so no
+/// fragmentation is needed: ftyp, then mdat with every sample back to back, then moov carrying
+/// explicit sample tables built from the capture clock of each packet.
 ///
 /// Explicit tables are the whole point. Wrapping a raw elementary stream in ffmpeg produced streams
 /// with no duration and silently dropped the audio (see the -shortest trap), because the input
@@ -17,7 +17,8 @@ internal sealed class Mp4Writer
 {
     private const uint Timescale = 1_000_000; // microseconds: matches the clock resolution directly
 
-    private readonly List<byte[]> samples = [];
+    /// <summary>The NAL units of each picture, still where the caller has them.</summary>
+    private readonly List<ReadOnlyMemory<byte>[]> samples = [];
     private readonly List<ulong> timesMicroseconds = [];
 
     /// <summary>1-based numbers of the video samples a decoder can start from, as stss stores them.</summary>
@@ -40,7 +41,6 @@ internal sealed class Mp4Writer
 
     public int AudioSampleRate => audioSampleRate;
 
-    public int AudioChannels => audioChannels;
     public int SampleCount => samples.Count + audioSamples.Count;
 
     /// <summary>
@@ -75,7 +75,8 @@ internal sealed class Mp4Writer
         audioSampleRate = SampleRateForIndex(frequencyIndex);
         audioChannels = channelConfig;
 
-        Store(audioSamples, audioTimes, adtsFrame[7..].ToArray(), captureSeconds);
+        audioSamples.Add(adtsFrame[7..].ToArray());
+        audioTimes.Add(Microseconds(captureSeconds));
     }
 
     /// <summary>Sample rate an ADTS frame declares in its header.</summary>
@@ -95,33 +96,21 @@ internal sealed class Mp4Writer
 
     private static int SampleRateForIndex(int index) => index < SampleRates.Length ? SampleRates[index] : 0;
 
-    /// <summary>Adds one video sample. NAL units are stored length-prefixed, as avc1 requires.</summary>
-    public void AddVideoSample(ReadOnlySpan<byte> nalUnits, double captureSeconds, bool isKeyframe)
-    {
-        StoreVideo(LengthPrefixed(nalUnits), captureSeconds, isKeyframe);
-    }
-
-    /// <summary>Appends several NAL units to one sample, each length-prefixed as avc1 requires.</summary>
+    /// <summary>
+    /// Adds the NAL units of one picture as one video sample. The bytes are not copied, because the
+    /// video of a clip can be gigabytes: they have to stay as they are until the file is built.
+    /// In an hvc1 track the parameter sets are in hvcC and nowhere else, so the copies an encoder puts in
+    /// front of its keyframes are left out.
+    /// </summary>
     public void AddVideoSample(IEnumerable<ReadOnlyMemory<byte>> nalUnits, double captureSeconds, bool isKeyframe)
     {
-        var payload = new List<byte>();
-        Span<byte> length = stackalloc byte[4];
-        foreach (var nal in nalUnits)
-        {
-            BinaryPrimitives.WriteInt32BigEndian(length, nal.Length);
-            payload.AddRange(length.ToArray());
-            payload.AddRange(nal.ToArray());
-        }
-        StoreVideo([.. payload], captureSeconds, isKeyframe);
+        samples.Add([.. nalUnits.Where(nal => !hevc || HevcNal.Type(nal.Span) is < HevcNal.Vps or > HevcNal.Pps)]);
+        timesMicroseconds.Add(Microseconds(captureSeconds));
+        if (isKeyframe)
+            keyframeNumbers.Add((uint)samples.Count);
     }
 
-    private static byte[] LengthPrefixed(ReadOnlySpan<byte> nal)
-    {
-        var payload = new byte[4 + nal.Length];
-        BinaryPrimitives.WriteInt32BigEndian(payload, nal.Length);
-        nal.CopyTo(payload.AsSpan(4));
-        return payload;
-    }
+    private static ulong Microseconds(double captureSeconds) => (ulong)Math.Round(captureSeconds * Timescale);
 
     /// <summary>Records the parameter sets used to build the avcC / hvcC box.</summary>
     /// <param name="sps">SPS, the sequence parameter set.</param>
@@ -152,19 +141,6 @@ internal sealed class Mp4Writer
         Height = height;
     }
 
-    private void StoreVideo(byte[] payload, double captureSeconds, bool isKeyframe)
-    {
-        Store(samples, timesMicroseconds, payload, captureSeconds);
-        if (isKeyframe)
-            keyframeNumbers.Add((uint)samples.Count);
-    }
-
-    private static void Store(List<byte[]> store, List<ulong> times, byte[] payload, double captureSeconds)
-    {
-        store.Add(payload);
-        times.Add((ulong)Math.Round(captureSeconds * Timescale));
-    }
-
     /// <summary>
     /// Serialises the file straight to disk: ftyp, then mdat with every video and audio sample back to
     /// back, then moov.
@@ -173,18 +149,30 @@ internal sealed class Mp4Writer
     /// and audio are captured independently and need not end on the same CaptureClockSeconds; players
     /// handle a shorter track by holding its last frame or silence. Truncating would silently throw
     /// away real recorded data, so the difference is preserved deliberately and reported by the caller.
-    /// <para>
-    /// This is the path the running app takes. It used to build the whole clip in a MemoryStream and
-    /// return ToArray(), which for a 3-minute clip allocated the payload twice -- once for the stream
-    /// buffer, which doubles as it grows, and again for the array -- so roughly 350 MB of large arrays
-    /// passed through the large object heap on every single export. Writing to the file as the samples
-    /// go means the peak is one 64 KB buffer instead.
-    /// </para>
-    /// </remarks>
+    /// </summary>
     public void BuildToFile(string outputPath)
     {
-        using var file = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
-        BuildTo(file);
+        var file = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
+        try
+        {
+            using (file)
+                BuildTo(file);
+        }
+        catch
+        {
+            // Without its moov, which is written last, no player opens the file, and it would count
+            // against the clips quota.
+            try
+            {
+                File.Delete(outputPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.WriteLine($"Export: could not delete the unfinished {outputPath} ({ex.Message}).");
+            }
+
+            throw;
+        }
     }
 
     /// <summary>
@@ -202,30 +190,24 @@ internal sealed class Mp4Writer
         if (samples.Count == 0 && audioSamples.Count == 0)
             throw new InvalidOperationException("Cannot build an MP4 with no samples.");
 
-        var mdatPayloadSize = (uint)(samples.Sum(s => (uint)s.Length) + audioSamples.Sum(s => (uint)s.Length));
-        var mdatOffset = (ulong)BuildFtyp().Length; // ftyp precedes mdat
+        // avc1 and hvc1 put the length of each NAL unit in front of it, in four bytes.
+        var videoSizes = samples.ConvertAll(nals => nals.Sum(nal => 4 + nal.Length));
+        var audioSizes = audioSamples.ConvertAll(frame => frame.Length);
 
-        var videoOffsets = new List<uint>(samples.Count);
-        var running = mdatOffset + 8; // mdat header
-        foreach (var sample in samples)
-        {
-            videoOffsets.Add((uint)running);
-            running += (uint)sample.Length;
-        }
+        // Each track is one chunk: all of the video, then all of the audio.
+        var ftyp = BuildFtyp();
+        var videoOffset = ftyp.Length + 8L; // behind the header of mdat
+        var audioOffset = videoOffset + videoSizes.Sum(size => (long)size);
+        var end = audioOffset + audioSizes.Sum(size => (long)size);
 
-        var audioOffsets = new List<uint>(audioSamples.Count);
-        foreach (var sample in audioSamples)
-        {
-            audioOffsets.Add((uint)running);
-            running += (uint)sample.Length;
-        }
+        // Offsets and durations have 32 bits in the boxes written here, which is 4 GB and 71 minutes.
+        // Beyond that they would wrap, and the file would be broken without anyone being told.
+        if (end > uint.MaxValue || Math.Max(DurationOf(timesMicroseconds), DurationOf(audioTimes)) > uint.MaxValue)
+            throw new InvalidOperationException("The clip is larger than 4 GB or longer than 70 minutes. Choose a shorter one or a lower bitrate.");
 
-        // No MemoryStream and no ToArray: every sample goes to the file as it is handed over. The mdat
-        // header is written first with its final size, because the size is the sum of the sample
-        // lengths computed above -- so there is nothing to seek back and patch afterwards.
-        output.Write(BuildFtyp());
-        WriteMdat(output, mdatPayloadSize, samples.Concat(audioSamples));
-        output.Write(BuildMoov(videoOffsets, audioOffsets));
+        output.Write(ftyp);
+        WriteMdat(output, (uint)(end - ftyp.Length));
+        output.Write(BuildMoov(videoSizes, (uint)videoOffset, audioSizes, (uint)audioOffset));
     }
 
     /// <summary>
@@ -282,26 +264,29 @@ internal sealed class Mp4Writer
         return ms.ToArray();
     }
 
-    private static void WriteMdat(Stream output, uint payloadSize, IEnumerable<byte[]> payloadSamples)
+    private void WriteMdat(Stream output, uint boxSize)
     {
-        Span<byte> header = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt32BigEndian(header, payloadSize + 8);
-        "mdat"u8.CopyTo(header[4..]);
-        output.Write(header);
+        W32(output, boxSize);
+        output.Write("mdat"u8);
+        foreach (var nals in samples)
+        {
+            foreach (var nal in nals)
+            {
+                W32(output, (uint)nal.Length);
+                output.Write(nal.Span);
+            }
+        }
 
-        // The sample bytes themselves go here, back to back, before the moov. Writing only the header
-        // produces a file with an empty mdat, which is why an early version had "moov atom not found".
-        foreach (var sample in payloadSamples)
-            output.Write(sample, 0, sample.Length);
+        foreach (var frame in audioSamples)
+            output.Write(frame);
     }
-
 
     private static readonly uint[] Matrix =
     [
         0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000,
     ];
 
-    private byte[] BuildMoov(List<uint> videoOffsets, List<uint> audioOffsets)
+    private byte[] BuildMoov(List<int> videoSizes, uint videoOffset, List<int> audioSizes, uint audioOffset)
     {
         var hasAudio = audioSamples.Count > 0;
         var videoDuration = DurationOf(timesMicroseconds);
@@ -331,13 +316,13 @@ internal sealed class Mp4Writer
             if (samples.Count > 0)
             {
                 body.Write(BuildTrak(1u, videoDuration, isVideo: true,
-                    BuildStbl(samples, timesMicroseconds, videoOffsets, BuildStsd, keyframeNumbers)));
+                    BuildStbl(videoSizes, timesMicroseconds, videoOffset, BuildStsd, keyframeNumbers)));
             }
 
             if (hasAudio)
             {
                 body.Write(BuildTrak(2u, audioDuration, isVideo: false,
-                    BuildStbl(audioSamples, audioTimes, audioOffsets, BuildAudioStsd)));
+                    BuildStbl(audioSizes, audioTimes, audioOffset, BuildAudioStsd)));
             }
         });
         return moov.ToArray();
@@ -362,8 +347,8 @@ internal sealed class Mp4Writer
             W16(tkhd, 0);              // reserved
             foreach (var m in Matrix)
                 W32(tkhd, m);
-            W32(tkhd, (uint)(Width << 16));
-            W32(tkhd, (uint)(Height << 16));
+            W32(tkhd, isVideo ? (uint)(Width << 16) : 0);
+            W32(tkhd, isVideo ? (uint)(Height << 16) : 0);
         });
 
         var mdhd = FullBox("mdhd", 0, 0, mdhd =>
@@ -438,13 +423,13 @@ internal sealed class Mp4Writer
         return trak.ToArray();
     }
 
-    private byte[] BuildStbl(List<byte[]> trackSamples, List<ulong> trackTimes, List<uint> sampleOffsets, Func<byte[]> stsd,
+    private byte[] BuildStbl(List<int> sampleSizes, List<ulong> trackTimes, uint chunkOffset, Func<byte[]> stsd,
         List<uint>? syncSamples = null)
     {
         // stts: durations come from the deltas between neighbouring capture times, so a variable
         // frame rate is stored exactly. Run-length encoded, as the format requires.
         var durations = new List<(uint Count, uint Delta)>();
-        for (var i = 0; i < trackSamples.Count; i++)
+        for (var i = 0; i < sampleSizes.Count; i++)
         {
             var next = i + 1 < trackTimes.Count ? trackTimes[i + 1] : trackTimes[i] + LastDelta(trackTimes);
             var delta = (uint)Math.Max(1, next - trackTimes[i]);
@@ -467,9 +452,9 @@ internal sealed class Mp4Writer
         var stsz = FullBox("stsz", 0, 0, stsz =>
         {
             W32(stsz, 0);            // sample_size 0: per-sample table
-            W32(stsz, (uint)trackSamples.Count);
-            foreach (var sample in trackSamples)
-                W32(stsz, (uint)sample.Length);
+            W32(stsz, (uint)sampleSizes.Count);
+            foreach (var size in sampleSizes)
+                W32(stsz, (uint)size);
         });
 
         // stsc: one entry describing the single chunk that holds every sample. samples_per_chunk must
@@ -479,14 +464,14 @@ internal sealed class Mp4Writer
         {
             W32(stsc, 1);
             W32(stsc, 1);                            // first_chunk
-            W32(stsc, (uint)trackSamples.Count);    // samples_per_chunk
+            W32(stsc, (uint)sampleSizes.Count);     // samples_per_chunk
             W32(stsc, 1);                            // sample_description_index
         });
 
         var stco = FullBox("stco", 0, 0, stco =>
         {
             W32(stco, 1);
-            W32(stco, sampleOffsets[0]);
+            W32(stco, chunkOffset);
         });
 
         using var stbl = new MemoryStream();
@@ -583,18 +568,18 @@ internal sealed class Mp4Writer
         avcC.WriteByte((byte)(pps.Length >> 8));
         avcC.WriteByte((byte)(pps.Length & 0xFF));
         avcC.Write(pps);
+        if (sps[1] == 100)
+            avcC.Write([0xFD, 0xF8, 0xF8, 0]);              // High profile: 4:2:0, 8 bits twice, no SPS extension
     }
 
     /// <summary>
     /// HEVCDecoderConfigurationRecord, ISO/IEC 14496-15 §8.3.3.1: 23 fixed bytes, then one array per
     /// parameter set, each tagged with its own nal_unit_type.
     ///
-    /// The profile and level are copied out of the SPS rather than invented. They sit at fixed
-    /// offsets inside the SPS's profile_tier_level -- counting the 2-byte NAL header, byte 3 carries
-    /// space/tier/idc, bytes 4-7 the compatibility flags, bytes 9-14 the constraint flags, byte 15
-    /// the level -- and a container advertising a level the stream does not carry is the first thing
-    /// a strict player checks. The short-SPS fallback exists only so malformed input cannot throw
-    /// halfway through an export.
+    /// Profile and level are twelve bytes of the SPS as they are: behind the two bytes of NAL header and
+    /// one with the ids come profile_space/tier/profile_idc, four bytes of compatibility flags, six of
+    /// constraint flags and the level. Most of them are zeros, so an SPS always has emulation prevention
+    /// in there, and the offsets only hold once that is taken out.
     /// </summary>
     private void WriteHvcC(Stream hvcC)
     {
@@ -602,29 +587,9 @@ internal sealed class Mp4Writer
         var sps = parameterSets[1];
         var pps = parameterSets[2];
 
-        // The first byte of profile_tier_level sits at a fixed offset: after the two-byte NAL header come
-        // sps_video_parameter_set_id, sps_max_sub_layers_minus1 and sps_temporal_id_nesting_flag --
-        // one byte in total -- and then the profile_space/tier/profile_idc byte itself. That one is
-        // worth carrying across, because it is what a player shows as "Main".
-        //
-        // The four compatibility flags, six constraint flags and general_level_idc after it are
-        // deliberately left UNSPECIFIED (zero) rather than copied at guessed offsets. A first version
-        // copied bytes 4-15 wholesale and produced a container advertising level 0x03 for a stream
-        // encoded at level 0x3C -- a small lie that no test caught until ffprobe was made the oracle.
-        // Every demuxer re-parses the SPS out of the arrays below, which are shipped byte for byte,
-        // so an honest "not stated here" costs nothing and cannot be wrong.
-        hvcC.WriteByte(1);                                                  // configurationVersion
-        hvcC.WriteByte(sps.Length >= 4 ? sps[3] : (byte)0);                 // profile_space/tier/idc
-        W32(hvcC, 0);                                                       // compatibility flags
-        hvcC.Write(new byte[6]);                                            // constraint flags
-        hvcC.WriteByte(0);                                                  // general_level_idc
-
-        // The 23 fixed bytes, counted from the spec rather than from habit: version 1, profile byte 1,
-// compatibility 4, constraint 6, level 1, min_spatial_segmentation_idc 2 (4 bits reserved +
-        // 12 bits value -- writing this one as a single byte shifts everything after it by one and
-        // lands numOfArrays on the first array's header), parallelismType 1, chromaFormat 1,
-        // bitDepthLuma 1, bitDepthChroma 1, avgFrameRate 2, the packed flags 1, numOfArrays 1.
-        hvcC.WriteByte(0xF0);       // reserved '1111' + min_spatial_segmentation_idc (high 8 bits)
+        hvcC.WriteByte(1);          // configurationVersion
+        hvcC.Write(WithoutEmulationPrevention(sps), 3, 12);
+        hvcC.WriteByte(0xF0);       // reserved '1111' + min_spatial_segmentation_idc (high 4 bits)
         hvcC.WriteByte(0x00);       // min_spatial_segmentation_idc (low 8 bits)
         hvcC.WriteByte(0xFC);       // 6 bits reserved + parallelismType
         hvcC.WriteByte(0xFD);       // 6 bits reserved + chromaFormat 1 (4:2:0)
@@ -637,7 +602,7 @@ internal sealed class Mp4Writer
 
         foreach (var (type, nal) in new[] { (HevcNal.Vps, vps), (HevcNal.Sps, sps), (HevcNal.Pps, pps) })
         {
-            hvcC.WriteByte((byte)type);   // array_completeness = 0, reserved = 0, NAL_unit_type
+            hvcC.WriteByte((byte)(0x80 | type)); // array_completeness = 1, reserved = 0, NAL_unit_type
             // numNalus is 16 bits, NOT one byte. Writing it as a single 0x01 makes a reader take the
             // first length byte as its high half, read 0x0100 = 256 NAL units, run off the record and
             // give up with "Invalid NAL unit size in extradata" -- which is precisely what ffprobe
@@ -647,6 +612,29 @@ internal sealed class Mp4Writer
             W16(hvcC, (ushort)nal.Length);
             hvcC.Write(nal);               // start code stripped, emulation prevention kept
         }
+    }
+
+    /// <summary>
+    /// A NAL unit without the 03 that follows every two zeros in it, there so that its content cannot
+    /// look like a start code.
+    /// </summary>
+    private static byte[] WithoutEmulationPrevention(byte[] nal)
+    {
+        var plain = new List<byte>(nal.Length);
+        var zeros = 0;
+        foreach (var value in nal)
+        {
+            if (zeros == 2 && value == 3)
+            {
+                zeros = 0;
+                continue;
+            }
+
+            plain.Add(value);
+            zeros = value == 0 ? zeros + 1 : 0;
+        }
+
+        return [.. plain];
     }
 
     /// <summary>

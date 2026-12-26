@@ -33,12 +33,13 @@ internal sealed class LinuxPortal : IDisposable
     private const string PortalPath = "/org/freedesktop/portal/desktop";
     private const string ScreenCastInterface = "org.freedesktop.portal.ScreenCast";
     private const string RequestInterface = "org.freedesktop.portal.Request";
+    private const string SessionInterface = "org.freedesktop.portal.Session";
 
     /// <summary>The persistent monitor choice. 2 = "remember permanently".</summary>
     private const uint PersistModePermanent = 2;
     /// <summary>Source types: 1 = MONITOR.</summary>
     private const uint SourceTypesMonitor = 1;
-    /// <summary>Cursor modes: 1 = hidden, 2 = embedded. Embedded matches the Windows capture, which includes the cursor.</summary>
+    /// <summary>Cursor modes: 1 = hidden (the default), 2 = embedded. Embedded matches the Windows capture, which includes the cursor.</summary>
     private const uint CursorModeEmbedded = 2;
 
     /// <summary>Long enough for a user to find the monitor picker on the first run.</summary>
@@ -48,6 +49,7 @@ internal sealed class LinuxPortal : IDisposable
     // Not readonly: the self-healing retry in StartSession reconnects after the portal restart.
     private LinuxDbus bus;
     private readonly string tokenFile;
+    private string sessionPath = "";
 
     private LinuxPortal(LinuxDbus bus, string tokenFile)
     {
@@ -173,6 +175,70 @@ internal sealed class LinuxPortal : IDisposable
         }
     }
 
+    /// <summary>
+    /// Waits until the desktop ends the session, at a lock screen or because the user has stopped the
+    /// sharing. The stream does not tell: its last picture is simply never followed by another one.
+    /// </summary>
+    /// <returns>
+    /// True when the portal has said so, false when the connection to it ended, which ends the session
+    /// as well. <see cref="Dispose"/> does that too.
+    /// </returns>
+    public bool WaitClosed()
+    {
+        while (true)
+        {
+            try
+            {
+                var (member, path, _) = bus.NextSignal(int.MaxValue);
+                if (member == SessionInterface + ".Closed" && path == sessionPath)
+                    return true;
+            }
+            catch (TimeoutException)
+            {
+                // The longest wait there is has passed, and the session is still open.
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether the lock screen is up, as far as the desktop answers that. It ends the capture session
+    /// on GNOME and refuses new ones until it is gone.
+    /// </summary>
+    public static bool IsScreenLocked()
+    {
+        try
+        {
+            using var bus = LinuxDbus.Connect();
+            bus.Hello();
+            foreach (var (name, path) in new[]
+                     {
+                         ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
+                         ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
+                         ("org.freedesktop.ScreenSaver", "/ScreenSaver"),
+                     })
+            {
+                try
+                {
+                    return bus.Call(name, path, name, "GetActive", null, null, 1000, startService: false)
+                        .Apply(body => new DbusReader(body).ReadBool());
+                }
+                catch (IOException)
+                {
+                    // Not on this desktop, or without that question.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException)
+        {
+            Console.WriteLine($"Portal: could not ask for the lock screen ({ex.Message}).");
+        }
+        return false;
+    }
+
     private Session RunSession(bool pickAgain)
     {
         var restoreToken = pickAgain ? null : ReadRestoreToken(tokenFile);
@@ -203,10 +269,12 @@ internal sealed class LinuxPortal : IDisposable
         // accepted the session, which is what the Response signal announces -- in its results, as
         // "session_handle".
         var createResults = WaitResponse(RequestPathFor(sessionToken), "CreateSession", StepTimeout);
-        var sessionPath = createResults.TryGetValue("session_handle", out var handle)
+        sessionPath = createResults.TryGetValue("session_handle", out var handle)
             ? handle.String
             : createRequestPath;
         Console.WriteLine($"Portal: session {sessionPath}");
+        bus.AddMatch($"type='signal',sender='{PortalDestination}',path='{sessionPath}'," +
+                     $"interface='{SessionInterface}',member='Closed'");
 
         // SelectSources: one monitor, remembered permanently. The response's restore_token is what
         // makes every later start silent.
@@ -216,6 +284,8 @@ internal sealed class LinuxPortal : IDisposable
         selectOptions["multiple"] = ("b", w => w.Bool(false));
         selectOptions["types"] = ("u", w => w.UInt32(SourceTypesMonitor));
         selectOptions["persist_mode"] = ("u", w => w.UInt32(PersistModePermanent));
+        if (HasEmbeddedCursor())
+            selectOptions["cursor_mode"] = ("u", w => w.UInt32(CursorModeEmbedded));
         if (!string.IsNullOrEmpty(restoreToken))
             selectOptions["restore_token"] = ("s", w => w.WriteString(restoreToken));
 
@@ -246,8 +316,9 @@ internal sealed class LinuxPortal : IDisposable
         {
             startResults = WaitResponse(RequestPathFor(startToken), "Start", StartTimeout);
         }
-        catch (TimeoutException) when (string.IsNullOrEmpty(restoreToken))
+        catch (TimeoutException)
         {
+            // With a token as well: the picker comes back when the monitor of the token is gone.
             throw new PickerClosedException("Portal: nobody answered the monitor picker.", dismissed: false);
         }
         SaveRestoreToken(startResults);
@@ -292,6 +363,27 @@ internal sealed class LinuxPortal : IDisposable
             LinuxDbus.close(extra);
 
         return new Session(node, fd, width, height);
+    }
+
+    /// <summary>A mode the desktop does not have would end the session, so it is asked first.</summary>
+    private bool HasEmbeddedCursor()
+    {
+        try
+        {
+            var modes = bus.Call(PortalDestination, PortalPath, "org.freedesktop.DBus.Properties", "Get", "ss",
+                w =>
+                {
+                    w.WriteString(ScreenCastInterface);
+                    w.WriteString("AvailableCursorModes");
+                }, (int)StepTimeout.TotalMilliseconds)
+                .Apply(body => new DbusReader(body).ReadVariant().UInt32);
+            return (modes & CursorModeEmbedded) != 0;
+        }
+        catch (IOException ex)
+        {
+            Console.WriteLine($"Portal: the desktop does not say how it records the mouse cursor ({ex.Message}).");
+            return false;
+        }
     }
 
     /// <summary>

@@ -30,9 +30,9 @@ namespace Clippy;
 /// ponytail: WASAPI delivers float32 and the MFT wants integer PCM, so there is a conversion here.
 /// A studio-format endpoint (e.g. 24-bit / 48 kHz) delivers 24-bit integer instead of float32 --
 /// packed into 3 bytes, or with 24 valid bits padded into a 32-bit container -- and ToInt16 takes
-/// the top 16 bits of every sample in either layout. There is no resampler -- the endpoint's own rate
-/// (48 kHz or 44.1 kHz, chosen per device at startup) is what the MFT is configured for. A device at
-/// any other rate is rejected loudly rather than silently pitch-shifted. Multichannel endpoints
+/// the top 16 bits of every sample in either layout. There is no resampler here -- the endpoint's own
+/// rate (48 kHz or 44.1 kHz, chosen per device at startup) is what the MFT is configured for, and
+/// <see cref="AudioCapture"/> converts a device this class does not accept. Multichannel endpoints
 /// (quad/5.1/7.1 on gaming headsets) are downmixed to stereo inside the same conversion, because the
 /// input type promises the MFT exactly 2 channels.
 /// </summary>
@@ -72,7 +72,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     private const int NotAccepting = unchecked((int)0xC00D36B5);            // MF_E_NOTACCEPTING
     private const int TransformNeedMoreInput = unchecked((int)0xC00D6D72);  // MF_E_TRANSFORM_NEED_MORE_INPUT
 
-    // ~50 s of audio at 100 ms packets. Overflow is counted, never silent: a dropped buffer is a hole
+    // ~5 s of audio at 10 ms packets. Overflow is counted, never silent: a dropped buffer is a hole
     // in the recording and pretending otherwise hides it in the sample accounting.
     private const int QueueLimit = 512;
     private const int MaxPooledBytes = 256 * 1024;
@@ -116,7 +116,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     private readonly byte[] carry = new byte[FrameBytes];
     private int carryLength;
     private byte[] conversionBuffer = new byte[65536];
-    private bool accepting = true;
+    private volatile bool broken;
 
     // Identical in method to FfmpegAudioEncoder: anchored to the shared-clock time of the first sample,
     // after which every frame's time comes from its ordinal. Never from when bytes came back out of an
@@ -164,6 +164,8 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     /// </summary>
     private int SourceBytesPerSample => sourceBytesPerSample;
 
+    public bool Failed => disposed || broken;
+
     /// <summary>The ring is where encoded frames go; nothing is encoded before this is set.</summary>
     public void StartDrain(RingBuffer target)
     {
@@ -172,12 +174,6 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             ring = target;
         }
     }
-
-    /// <summary>
-    /// In-process and already configured, so "ready" is true immediately. The ffmpeg path needed a
-    /// real wait because a process had to boot; waiting anyway would only add dead time to startup.
-    /// </summary>
-    public bool WaitForReady(TimeSpan timeout) => true;
 
     /// <summary>Queues one buffer. Never blocks: the WASAPI callback must not stall on a codec.</summary>
     public void Write(ReadOnlySpan<byte> samples, long qpcPosition)
@@ -235,7 +231,17 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             bufferPool.Push(buffer);
     }
 
-    public void Write(byte[] samples, long qpcPosition) => Write(samples.AsSpan(), qpcPosition);
+    /// <summary>
+    /// Whether this encoder can be fed the format as it is. The rate has to be one the system encoder
+    /// takes, because it would shift the pitch of any other without a word, and the sample layout one
+    /// that ToInt16 reads. The number of channels is no reason to refuse: ToInt16 mixes everything above
+    /// stereo down and plays mono on both sides.
+    /// </summary>
+    public static bool Accepts(PcmFormat format) =>
+        format.SampleRate is Rate48k or Rate44k
+        && (format.IsFloat
+            ? format.BitsPerSample == 32
+            : format.BitsPerSample is 16 or 24 || format is { BitsPerSample: 32, ValidBits: 24 });
 
     /// <summary>
     /// Finds, configures and returns a ready encoder. Throws with a specific reason when this machine
@@ -250,37 +256,10 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
         try
         {
-            // Refused rather than resampled: a rate the MFT is not configured for would be
-            // pitch-shifted by the encoder itself, and nobody would notice until playback. Both rates
-            // the system AAC encoder accepts natively are supported; the endpoint keeps its own.
-            if (format.SampleRate != Rate48k && format.SampleRate != Rate44k)
+            if (!Accepts(format))
                 throw new NotSupportedException(
-                    $"endpoint is {format.SampleRate} Hz; the MFT path supports {Rate48k} and {Rate44k} Hz only.");
-
-            // The sample layout decides which conversion ToInt16 applies. Everything outside this list
-            // used to be read as 16-bit integer silently -- samples shifted by a byte or two, the
-            // encoder fed garbage, the clip recorded with no sound. Refused outright instead; the
-            // caller falls back to ffmpeg and logs this reason.
-            if (format.IsFloat)
-            {
-                if (format.BitsPerSample != 32)
-                    throw new NotSupportedException(
-                        $"endpoint is {format.BitsPerSample}-bit float; the MFT path supports 32-bit float only.");
-            }
-            else if (format.BitsPerSample is not (16 or 24)
-                     && !(format.BitsPerSample == 32 && format.ValidBits == 24))
-            {
-                var valid = format.ValidBits;
-                throw new NotSupportedException(
-                    $"endpoint is {format.BitsPerSample}-bit integer" +
-                    (valid == format.BitsPerSample ? "" : $" with {valid} valid bits") +
-                    "; the MFT path supports 16-bit, 24-bit packed, and 24-bit in a 32-bit container.");
-            }
-
-            // Channel count is NOT a reason to refuse a device: anything above stereo is downmixed to
-            // stereo in ToInt16, and mono is duplicated to both sides, so the MFT always receives the
-            // 2-channel stream its input type promises. A 5.1/7.1 gaming headset used to end in
-            // silence because of the check that used to live here.
+                    $"it takes {Rate48k} or {Rate44k} Hz in 32-bit float, 16-bit or 24-bit samples, not {format} " +
+                    $"with {format.ValidBits} valid bits.");
 
             var candidates = MediaFactory.MFTEnumEx(
                 TransformCategoryGuids.AudioEncoder,
@@ -378,7 +357,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         {
             try
             {
-                if (accepting && !EncodePacket(item.Pcm.AsSpan(0, item.Length), item.Seconds, item.AfterLoss))
+                if (!broken && !EncodePacket(item.Pcm.AsSpan(0, item.Length), item.Seconds, item.AfterLoss))
                     StopAccepting("it stopped accepting input");
             }
             catch (SharpGenException ex)
@@ -389,7 +368,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             Recycle(item.Pcm);
         }
 
-        if (!accepting)
+        if (broken)
             return;
 
         // Drain the encoder's own look-ahead so its last frames are not stranded inside it.
@@ -400,8 +379,8 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
     private void StopAccepting(string reason)
     {
-        accepting = false;
-        UpdateService.LogDiagnostic($"Audio: the AAC encoder failed ({reason}); no sound is recorded until restart.");
+        broken = true;
+        UpdateService.LogDiagnostic($"Audio: the AAC encoder failed ({reason}).");
     }
 
     /// <summary>Encodes one packet, preceded by the silence that belongs between it and the last one.</summary>
@@ -779,7 +758,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         }
     }
 
-    public void PrintSampleAccounting()
+    private void PrintSampleAccounting()
     {
         var expectedFrames = (double)fedSamples / SamplesPerFrame;
         Console.WriteLine($"[audioacct] buffers={buffersWritten} queued={queuedSamples} fed={fedSamples} " +
@@ -789,9 +768,6 @@ internal sealed class MfAudioEncoder : IAudioEncoder
                           $"(one AAC frame is {SamplesPerFrame} samples)");
     }
 
-    /// <summary>Blocks until the worker has finished encoding everything queued.</summary>
-    public void WaitForDrain(TimeSpan timeout) => worker?.Join(timeout);
-
     public void Dispose()
     {
         if (disposed)
@@ -800,7 +776,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
         queue.CompleteAdding();
         worker?.Join(TimeSpan.FromSeconds(10));
-
+        PrintSampleAccounting();
 
         // The worker has already drained the look-ahead; this is the documented shutdown handshake.
         // MFShutdown while an MFT is still live is undefined, so the order here is not negotiable.

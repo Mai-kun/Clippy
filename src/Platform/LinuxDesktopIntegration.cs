@@ -109,7 +109,8 @@ internal static class LinuxDesktopIntegration
                     "Icon=clippy",
                     "Terminal=false",
                     "Categories=Utility;AudioVideo;Recorder;",
-                    "NoDisplay=true",
+                    // A copy run from some folder needs the entry for the portal, not in the menu.
+                    .. mayClaimEntry ? Array.Empty<string>() : ["NoDisplay=true"],
                 ]);
                 Console.WriteLine($"Desktop: {desktopPath} registered for {exePath} -- the portal can identify this app now.");
             }
@@ -227,7 +228,8 @@ internal static class LinuxDesktopIntegration
         }
     }
 
-    private static void RunSystemctl(string arguments)
+    /// <summary>True when the command ran and reported success.</summary>
+    private static bool RunSystemctl(string arguments)
     {
         try
         {
@@ -240,12 +242,13 @@ internal static class LinuxDesktopIntegration
             foreach (var part in arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 psi.ArgumentList.Add(part);
             using var process = Process.Start(psi);
-            process?.WaitForExit(5000);
+            return process is not null && process.WaitForExit(5000) && process.ExitCode == 0;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             // The toggle state is the file system; a failed systemctl call only means the unit
             // stays as-is and the next toggle reports the real state.
+            return false;
         }
     }
 
@@ -253,6 +256,11 @@ internal static class LinuxDesktopIntegration
     private static string ServiceUnitText(string exePath)
     {
         var appDir = Path.GetDirectoryName(exePath);
+        // default.target is reached at login, before the compositor. It is the only hook in a session
+        // that never reaches graphical-session.target, so it stays unless this session shows otherwise.
+        var wantedBy = RunSystemctl("is-active graphical-session.target")
+            ? "graphical-session.target"
+            : "graphical-session.target default.target";
         return $@"
 [Unit]
 Description=Clippy Instant Replay Recorder
@@ -271,7 +279,7 @@ Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=graphical-session.target default.target
+WantedBy={wantedBy}
 ";
     }
 

@@ -37,29 +37,32 @@ internal sealed class RingBuffer
         this.isVideo = isVideo;
     }
 
-    public int Count => packets.Count - head;
+    /// <summary>
+    /// The two encoders' drain threads push here while an export may be slicing at the same time,
+    /// so every access to the list is serialised, the one-line properties included: a trim moves the
+    /// list under them.
+    /// </summary>
+    private readonly object gate = new();
 
-    public double OldestSeconds => Count > 0 ? packets[head].CaptureClockSeconds : 0;
+    public int Count
+    {
+        get { lock (gate) return packets.Count - head; }
+    }
 
-    public double NewestSeconds => Count > 0 ? packets[^1].CaptureClockSeconds : 0;
+    public double OldestSeconds
+    {
+        get { lock (gate) return Count > 0 ? packets[head].CaptureClockSeconds : 0; }
+    }
+
+    public double NewestSeconds
+    {
+        get { lock (gate) return Count > 0 ? packets[^1].CaptureClockSeconds : 0; }
+    }
 
     public IReadOnlyList<StoredPacket> Packets
     {
-        get
-        {
-            var view = new List<StoredPacket>(Count);
-            for (var i = head; i < packets.Count; i++)
-                view.Add(packets[i]);
-            return view;
-        }
+        get { lock (gate) return packets.GetRange(head, Count); }
     }
-
-    /// <summary>
-    /// The two encoders' drain threads push here while an export may be slicing at the same time,
-    /// so every access to the list is serialised. Slice returns the ring's own StoredPacket objects
-    /// (callers must not release them), which is why the lock can only cover the list traversal.
-    /// </summary>
-    private readonly object gate = new();
 
     /// <summary>Copies data directly from a span into a pooled packet buffer.</summary>
     public void Push(ReadOnlySpan<byte> data, double captureClockSeconds, bool isKeyframe)
@@ -120,12 +123,10 @@ internal sealed class RingBuffer
     /// <summary>
     /// Packets whose capture time falls in [from, to], COPIED into fresh buffers.
     ///
-    /// Copies, not references, and that is deliberate. Trim() returns evicted buffers to the
-    /// ArrayPool, so a slice holding the ring's own packets can be invalidated by a concurrent Push
-    /// the moment the lock is released. Today ExportClip reads its slice synchronously, so this is
-    /// safe by accident -- but phase 6 calls ExportClip from a hotkey on another thread, where the
-    /// window is real. Copying a few hundred kilobytes once every few minutes is nothing; a
-    /// use-after-return from the pool corrupts a clip in a way nobody can reproduce.
+    /// Copies, not references, and that is deliberate. The encoders go on pushing while an export
+    /// writes its slice, and what Trim() evicts goes back to the pool sooner or later. A slice holding
+    /// the ring's own packets would be overwritten from the moment the lock is released, which corrupts
+    /// a clip in a way nobody can reproduce.
     /// </summary>
     public List<StoredPacket> Slice(double from, double to)
     {

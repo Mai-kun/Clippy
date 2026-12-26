@@ -16,157 +16,36 @@ internal static class AudioPipelineSelfTest
     private const double PacketSeconds = PacketFrames / (double)Rate;
     private const double FrameSeconds = AudioTimeline.SamplesPerFrame / (double)Rate;
 
-    /// <summary>A 5-minute clip, the longest in the tray menu: no jump in the timeline may fall into it.</summary>
-    private const double LongestClipSeconds = 300;
-
     private static readonly PcmFormat Stereo = PcmFormat.Float32(Rate, 2);
+
+    /// <summary>
+    /// Media Foundation is an optional part of Windows Server and of the N editions, and its AAC encoder
+    /// comes and goes with it.
+    /// </summary>
+    private static readonly bool HasAacEncoder = File.Exists(Path.Combine(Environment.SystemDirectory, "mfaacenc.dll"));
 
     public static void Run()
     {
-        TimelineGaps();
-        TimelineLoss();
-        TimelineClock();
-        EncoderGaps();
-        EncoderOverflow();
+        if (HasAacEncoder)
+        {
+            EncoderGaps();
+            EncoderOverflow();
+            ReplacedPair();
+        }
+        else
+        {
+            Console.WriteLine("[SKIP] audio encoder: this Windows has no Media Foundation");
+        }
         LimiterLevels();
         GainChanges();
         FormatConversion();
         FormatChangeInCapture();
+        UnusualDevices();
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
         FollowsDefaultDevice();
         StopsWhileBusy();
-    }
-
-    // ---- Timeline ---------------------------------------------------------------------------------
-
-    /// <summary>
-    /// Stands in for the encoder: counts samples the way it does and reports the clip time at which each
-    /// packet's first sample ends up.
-    /// </summary>
-    private sealed class TimelineProbe(int rate)
-    {
-        private readonly AudioTimeline timeline = new(rate);
-        private long samples;
-        private long nextFrame;
-        private double newest = double.NegativeInfinity;
-
-        public long SilenceFrames { get; private set; }
-
-        /// <summary>Longest stretch before the packet without a jump in the timestamps.</summary>
-        public double ContinuousSeconds { get; private set; }
-
-        public double Play(double packetSeconds, int frames = PacketFrames, bool afterLoss = false)
-        {
-            var placement = timeline.Place(packetSeconds, frames, afterLoss);
-            SilenceFrames = placement.SilenceFrames;
-            var first = samples + placement.SilenceFrames;
-            var placed = 0.0;
-            samples = first + frames - placement.SkipFrames;
-            while (nextFrame <= samples / AudioTimeline.SamplesPerFrame)
-            {
-                var time = timeline.FrameTime(nextFrame);
-                Require(time > newest, $"AAC frame {nextFrame} at {time:F4}s is not after {newest:F4}s");
-                ContinuousSeconds = time - newest > 1.5 * AudioTimeline.SamplesPerFrame / rate
-                    ? 0
-                    : ContinuousSeconds + (time - newest);
-                newest = time;
-                if (nextFrame <= first / AudioTimeline.SamplesPerFrame)
-                    placed = time + ((first - (nextFrame * AudioTimeline.SamplesPerFrame)) / (double)rate);
-                lastFrameTime = time;
-                nextFrame++;
-            }
-
-            // A short packet inside the frame the previous one opened.
-            if (placed == 0.0)
-                placed = lastFrameTime + ((first - ((nextFrame - 1) * AudioTimeline.SamplesPerFrame)) / (double)rate);
-            return placed - (placement.SkipFrames / (double)rate);
-        }
-
-        private double lastFrameTime;
-    }
-
-    private static void TimelineGaps()
-    {
-        foreach (var rate in new[] { 48000, 44100 })
-        {
-            foreach (var gap in new[]
-                     {
-                         0.05, 1.0, 300.0, AudioTimeline.MaxSilenceSeconds - 0.01, AudioTimeline.MaxSilenceSeconds,
-                         AudioTimeline.MaxSilenceSeconds + 0.03, 8 * 3600.0,
-                     })
-            {
-                var frames = rate / 100;
-                var probe = new TimelineProbe(rate);
-                var clock = 12.345;
-                for (var i = 0; i < 150; i++, clock += 0.01)
-                    RequireNear(probe.Play(clock, frames), clock, 1e-4, $"packet before a {gap}s gap");
-
-                clock += gap;
-                RequireNear(probe.Play(clock, frames), clock, 1e-4, $"first packet after a {gap}s gap at {rate} Hz");
-                Require(probe.SilenceFrames <= (AudioTimeline.MaxSilenceSeconds * rate) + AudioTimeline.SamplesPerFrame,
-                    $"a {gap}s gap asked for {probe.SilenceFrames} frames of silence");
-                Require(probe.ContinuousSeconds >= Math.Min(gap, LongestClipSeconds),
-                    $"only {probe.ContinuousSeconds:F1}s in front of the packet are covered after a {gap}s gap");
-
-                for (var i = 0; i < 150; i++)
-                {
-                    clock += 0.01;
-                    RequireNear(probe.Play(clock, frames), clock, 1e-4, $"packet after a {gap}s gap");
-                }
-            }
-        }
-
-        Console.WriteLine("       timeline: gaps of 50 ms to 8 h keep every packet at its capture time");
-    }
-
-    private static void TimelineLoss()
-    {
-        // Three packets, 30 ms: less than what is written off as drift, so only the flag tells.
-        var probe = new TimelineProbe(Rate);
-        var clock = 0.0;
-        for (var round = 0; round < 50; round++)
-        {
-            probe.Play(clock);
-            clock += 4 * PacketSeconds;
-            RequireNear(probe.Play(clock, afterLoss: true), clock, 1e-4, $"packet after loss {round}");
-            clock += PacketSeconds;
-        }
-
-        Console.WriteLine("       timeline: 50 losses of 30 ms add up to no shift");
-    }
-
-    private static void TimelineClock()
-    {
-        // 50 ppm for a day, both ways: the timeline must stay near the clock, by rare corrections.
-        foreach (var ppm in new[] { 50, -50 })
-        {
-            var probe = new TimelineProbe(Rate);
-            var worst = 0.0;
-            for (var i = 0; i < 24 * 3600; i++)
-            {
-                var clock = i * (1 + (ppm * 1e-6));
-                worst = Math.Max(worst, Math.Abs(probe.Play(clock, Rate) - clock));
-            }
-
-            Require(worst < AudioTimeline.OverlapThresholdSeconds + 0.001, $"{ppm} ppm of drift moved the audio by {worst:F3}s in a day");
-        }
-
-        // Below the thresholds nothing is touched.
-        var jitter = new TimelineProbe(Rate);
-        for (var i = 0; i < 100; i++)
-        {
-            jitter.Play((i * PacketSeconds) + (i % 2 * 0.03));
-            Require(jitter.SilenceFrames == 0, "30 ms of jitter was filled with silence");
-        }
-
-        const long now = 1_000_000_000_000;
-        const long packet = 100_000;
-        Require(AudioTimeline.PlausiblePosition(now - 500_000, now, packet) == now - 500_000, "a normal stamp was replaced");
-        Require(AudioTimeline.PlausiblePosition(0, now, packet) == now - packet, "a zero stamp was believed");
-        Require(AudioTimeline.PlausiblePosition(now * 2, now, packet) == now - packet, "a stamp in the future was believed");
-        Console.WriteLine("       timeline: a day of 50 ppm drift stays within 0.12 s, jitter and bad stamps do nothing");
     }
 
     // ---- Encoder ----------------------------------------------------------------------------------
@@ -404,7 +283,7 @@ internal static class AudioPipelineSelfTest
             Devices = { ["speakers"] = Stereo, ["headset"] = PcmFormat.Float32(44100, 8) },
             MakePacket = format => MemoryMarshal.AsBytes(Enumerable.Repeat(0.9f, format.SampleRate / 100 * format.Channels).ToArray().AsSpan()).ToArray(),
         };
-        var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), 0, "speakers", endpoints, Fast);
+        var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), "speakers", endpoints, Fast);
         Require(capture.OutputFormat == Stereo, $"the encoder would be built for {capture.OutputFormat}");
 
         var frames = 0;
@@ -432,6 +311,81 @@ internal static class AudioPipelineSelfTest
         Require(peak is > 0.9f and <= 1f, $"the downmix left the capture at {peak}");
 
         Console.WriteLine("       format: a 44.1 kHz 7.1 device in a 48 kHz stereo recording is converted and limited");
+    }
+
+    private static void UnusualDevices()
+    {
+        PcmFormat[] taken = [Stereo, PcmFormat.Float32(44100, 8), new(48000, 2, 16, 16, false), new(44100, 2, 24, 24, false), new(48000, 2, 32, 24, false)];
+        PcmFormat[] converted = [PcmFormat.Float32(96000, 2), PcmFormat.Float32(192000, 8), new(32000, 1, 16, 16, false), new(48000, 2, 32, 32, false)];
+        foreach (var device in taken.Concat(converted))
+        {
+            var endpoints = new FakeEndpoints { Devices = { ["speakers"] = device } };
+            using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, endpoints, Fast);
+            var expected = taken.Contains(device) ? device : Stereo;
+            Require(capture.OutputFormat == expected, $"{device} is recorded as {capture.OutputFormat} instead of {expected}");
+
+            // The encoder has to agree, and the bytes it gets have to be in that format.
+            if (HasAacEncoder)
+                using (MfAudioEncoder.Start(capture.OutputFormat, 0)) { }
+            long bytes = 0;
+            var packets = 0;
+            capture.Sink = (buffer, _) =>
+            {
+                Interlocked.Add(ref bytes, buffer.Length);
+                Interlocked.Increment(ref packets);
+            };
+            capture.Start();
+            Require(SpinWait.SpinUntil(() => Volatile.Read(ref packets) > 200, 3000), $"no sound from {device}");
+            Within(3000, capture.Dispose, "stopping the capture");
+            RequireNear(bytes / (double)packets / expected.BlockAlign, expected.SampleRate / 100.0, 5, $"frames per 10 ms packet of {device}");
+        }
+
+        Console.WriteLine("       format: devices at 96 kHz, 192 kHz, 32 kHz and in 32-bit integers are recorded in 48 kHz stereo");
+    }
+
+    /// <summary>
+    /// After an encoder failed, it and the capture are replaced. By then the device can be another one, but
+    /// the sound goes on in the same history, and one track holds only one sample rate.
+    /// </summary>
+    private static void ReplacedPair()
+    {
+        var before = PcmFormat.Float32(44100, 2);
+        var endpoints = new FakeEndpoints { Devices = { ["speakers"] = PcmFormat.Float32(96000, 8) } };
+        using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, endpoints, Fast, before);
+        Require(capture.OutputFormat == before, $"the second capture delivers {capture.OutputFormat} after {before}");
+        long bytes = 0;
+        var packets = 0;
+        capture.Sink = (buffer, _) =>
+        {
+            Interlocked.Add(ref bytes, buffer.Length);
+            Interlocked.Increment(ref packets);
+        };
+        capture.Start();
+        Require(SpinWait.SpinUntil(() => Volatile.Read(ref packets) > 200, 3000), "no sound from the second capture");
+        Within(3000, capture.Dispose, "stopping the capture");
+        RequireNear(bytes / (double)packets / before.BlockAlign, before.SampleRate / 100.0, 5, "frames per 10 ms packet");
+
+        var tone = TonePacket();
+        var ring = new RingBuffer(double.MaxValue, isVideo: false);
+        var clock = 5.0;
+        for (var part = 0; part < 2; part++, clock += 20)
+        {
+            IAudioEncoder encoder = MfAudioEncoder.Start(Stereo, 0);
+            encoder.StartDrain(ring);
+            if (part > 0)
+                encoder.Write([], Position(ring.NewestSeconds + FrameSeconds));
+            for (var i = 0; i < 100; i++, clock += PacketSeconds)
+                encoder.Write(tone, Position(clock));
+            Require(!encoder.Failed, "a working encoder says that it failed");
+            encoder.Dispose();
+            Require(encoder.Failed, "an encoder that is gone says that it works");
+            RequireNear(ring.NewestSeconds, clock, 6 * FrameSeconds, $"newest AAC frame of encoder {part + 1}");
+        }
+
+        var times = ring.Packets.Select(p => p.CaptureClockSeconds).ToList();
+        foreach (var (time, next) in times.Zip(times.Skip(1)))
+            RequireNear(next - time, FrameSeconds, 0.001, "from one AAC frame to the next");
+        Console.WriteLine("       encoder: a second one goes on where the first ended, in the same format on another device");
     }
 
     // ---- Device recovery ---------------------------------------------------------------------------

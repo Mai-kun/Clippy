@@ -24,6 +24,10 @@ internal static class ClipsQuota
 {
     /// <summary>
     /// Enforces the ceiling. Returns how many files were deleted, for the log and the toast.
+    ///
+    /// Called after every save and when a recorder starts. Startup is the half that matters: nobody is
+    /// recording yet, so that is the time to work off last week's backlog. Only the process that records
+    /// may call it, and on a click only after the user agreed to what <see cref="Excess"/> names.
     /// </summary>
     public static int Enforce(string folder, int maxSizeGB) =>
         maxSizeGB <= 0 ? 0 : TrimTo(folder, (long)maxSizeGB * 1024 * 1024 * 1024);
@@ -32,7 +36,7 @@ internal static class ClipsQuota
     /// True for the names this app has given its clips, and for nothing else.
     /// </summary>
     /// <remarks>
-    /// clip_yyyy-MM-dd_HH-mm-ss[-N].mp4 is what ScreenCapture.ClipPath and PlatformClipPath write.
+    /// clip_yyyy-MM-dd_HH-mm-ss[-N].mp4 is what PlatformClipPath writes.
     /// Releases before v1.3.8 wrote clip-HHmmssfff.mp4 for an export and clip-yyyyMMdd-HHmmss.mp4 for
     /// a --record run; those are still counted, or the clips of a long-time user would never be
     /// trimmed. Nine bare digits are also what a downloaded clip's numeric id looks like, so that
@@ -81,20 +85,47 @@ internal static class ClipsQuota
     private static bool IsStamp(ReadOnlySpan<char> text, string format, out DateTime when) =>
         DateTime.TryParseExact(text, format, CultureInfo.InvariantCulture, DateTimeStyles.None, out when);
 
-    /// <summary>The same, with the ceiling in bytes, so a test does not need gigabytes of files.</summary>
+    /// <summary>
+    /// What <see cref="Enforce"/> would delete right now, so that the user can be asked first. Nothing at
+    /// all when the folder cannot be read.
+    /// </summary>
+    public static (int Count, long Bytes) Excess(string folder, int maxSizeGB) =>
+        maxSizeGB <= 0 ? (0, 0) : ExcessOver(folder, (long)maxSizeGB * 1024 * 1024 * 1024);
+
+    internal static (int Count, long Bytes) ExcessOver(string folder, long limit)
+    {
+        try
+        {
+            var clips = OwnClips(folder);
+            long total = clips.Sum(f => f.Length);
+            int count = 0;
+            long bytes = 0;
+            while (total - bytes > limit)
+                bytes += clips[count++].Length;
+            return (count, bytes);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Quota: check failed ({ex.GetType().Name}: {ex.Message}).");
+            return (0, 0);
+        }
+    }
+
+    /// <summary>The clips that count, oldest first, which is the order they are deleted in.</summary>
+    private static List<FileInfo> OwnClips(string folder) =>
+        !Directory.Exists(folder)
+            ? []
+            : [.. new DirectoryInfo(folder)
+                .GetFiles("*.mp4", SearchOption.TopDirectoryOnly)
+                .Where(f => IsOwnClip(f.Name, f.LastWriteTime))
+                .OrderBy(f => f.CreationTimeUtc)];
+
+    /// <summary>The same as <see cref="Enforce"/>, with the ceiling in bytes, so a test does not need gigabytes of files.</summary>
     internal static int TrimTo(string folder, long limit)
     {
         try
         {
-            if (!Directory.Exists(folder))
-                return 0;
-
-            var clips = new DirectoryInfo(folder)
-                .GetFiles("*.mp4", SearchOption.TopDirectoryOnly)
-                .Where(f => IsOwnClip(f.Name, f.LastWriteTime))
-                .OrderBy(f => f.CreationTimeUtc)
-                .ToList();
-
+            var clips = OwnClips(folder);
             long total = clips.Sum(f => f.Length);
             if (total <= limit)
                 return 0;

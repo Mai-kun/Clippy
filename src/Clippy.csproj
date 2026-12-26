@@ -25,8 +25,9 @@
     <!-- The Windows app has always shipped win-x64; the portable target leaves the RID to the
          caller (-r linux-x64) so it can run anywhere dotnet can. -->
     <RuntimeIdentifier Condition="'$(IsWindowsTarget)' == 'true'">win-x64</RuntimeIdentifier>
-    <!-- Reflection-based JSON and any other trimmed-away metadata should fail the build loudly in
-         CI rather than throwing at runtime on a user's machine. -->
+    <!-- Trims only the assemblies that declare themselves trimmable. Reflection that trimming breaks
+         does not fail the build, it throws on the user's machine; JSON therefore goes through a
+         source-generated context. -->
     <TrimMode>partial</TrimMode>
     <!-- The Linux release lands in dist/ at the repository root: one known place for the built
          binary, next to the install scripts that want it. The Windows CI keeps its default
@@ -66,16 +67,23 @@
     <PackageReference Include="Vortice.DirectX" Version="3.8.3" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
     <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
-    <PackageReference Include="Vortice.Win32.Graphics.Imaging" Version="2.5.0" />
   </ItemGroup>
 
   <!-- On the portable target the Windows capture, encoder and UI stack is not compiled at all:
-       the sources stay on disk untouched, they just do not take part in the build. The Windows
-       backend is excluded for the same reason in reverse: it is the only file that may reach
-       those classes. -->
+       the sources stay on disk untouched, they just do not take part in the build. Everything else
+       that belongs to one system says so itself, with #if WINDOWS or #if LINUX around the file. -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
     <Compile Remove="Capture\ScreenCapture.cs" />
+    <Compile Remove="Capture\CaptureInterop.cs" />
+    <Compile Remove="Capture\PngWriter.cs" />
     <Compile Remove="Capture\AudioCapture.cs" />
+    <Compile Remove="Capture\AudioLevels.cs" />
+    <Compile Remove="Capture\AudioTimeline.cs" />
+    <Compile Remove="Capture\PcmFormat.cs" />
+    <Compile Remove="Encoders\EncoderInterfaces.cs" />
+    <Compile Remove="Encoders\FfmpegAudioEncoder.cs" />
+    <Compile Remove="Encoders\FfmpegProcess.cs" />
+    <Compile Remove="Encoders\FfmpegVideoEncoder.cs" />
     <Compile Remove="Encoders\MfAudioEncoder.cs" />
     <Compile Remove="Encoders\NvencDirectVideoEncoder.cs" />
     <Compile Remove="Encoders\NvencNative.cs" />
@@ -84,33 +92,25 @@
     <Compile Remove="UI\HotkeyService.cs" />
     <Compile Remove="UI\FolderPicker.cs" />
     <Compile Remove="UI\ExportNotification.cs" />
-    <Compile Remove="Tests\MfAudioPrototype.cs" />
-    <Compile Remove="Tests\MfVideoPrototype.cs" />
     <Compile Remove="Tests\SmokeTest.cs" />
     <Compile Remove="Platform\WindowsPlatformBackend.cs" />
     <Compile Remove="Platform\WindowsSingleInstance.cs" />
   </ItemGroup>
 
+  <!-- Has its #if LINUX like the others, but the systemd unit in it has lines that start with '#', and
+       the compiler reads those as directives even in a block it skips. -->
   <ItemGroup Condition="'$(TargetFramework)' != 'net10.0'">
-    <Compile Remove="Platform\LinuxPlatformBackend.cs" />
-    <Compile Remove="Platform\LinuxNativeBridge.cs" />
-    <Compile Remove="Platform\LinuxDbus.cs" />
-    <Compile Remove="Platform\LinuxPortal.cs" />
-    <Compile Remove="Platform\LinuxVideoPipeline.cs" />
-    <Compile Remove="Platform\LinuxAudioPipeline.cs" />
-    <Compile Remove="Platform\LinuxNotifications.cs" />
-    <Compile Remove="Platform\LinuxHotkeyService.cs" />
     <Compile Remove="Platform\LinuxDesktopIntegration.cs" />
-    <Compile Remove="Platform\LinuxTrayIcon.cs" />
   </ItemGroup>
 
-  <!-- The default notification sound, compiled INTO the exe so a portable install ships one file
-       and an empty CustomSoundPath still plays something. LogicalName pins the manifest name to
-       DefaultSound.wav (no namespace prefix); that string is hard-coded in
-       ExportNotification.LoadEmbeddedSound, so renaming either side silently degrades to
-       MessageBeep, and the "embedded default sound" smoke check is what catches it. -->
+  <!-- The notification sounds, compiled INTO the exe so a portable install ships one file and an
+       empty CustomSoundPath still plays something. LogicalName pins the manifest names (no
+       namespace prefix); they are hard-coded in ExportNotification and LinuxNotifications, so
+       renaming either side silently degrades to a beep or to silence, and the sounds check of
+       the card self-test is what catches it. -->
   <ItemGroup>
     <EmbeddedResource Include="assets\sounds\sound.wav" LogicalName="DefaultSound.wav" />
+    <EmbeddedResource Include="assets\sounds\not-saved.wav" LogicalName="NotSavedSound.wav" />
     <!-- The tray pixmap and the Linux hicolor icon come from the same app.ico the Windows
          build uses for its executable: LinuxIconAssets extracts its frames at runtime. -->
     <EmbeddedResource Include="assets\app.ico" LogicalName="app.ico" />
@@ -122,6 +122,8 @@
     <None Include="ffmpeg.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
           Condition="Exists('ffmpeg.exe')" />
     <None Include="..\config.example.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- The licences ask to go with every copy. -->
+    <None Include="..\LICENSE;..\THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <!-- A real capture, committed deliberately. Mp4WriterSelfTest parses REAL SPS/PPS and compares
          real PTS against ffprobe; invented codec parameters would not exercise the paths that matter.
          These land in $(OutDir) on every build, so the local test-mp4 selftest works off a plain dotnet
@@ -165,6 +167,13 @@
     <Copy SourceFiles="$(MSBuildProjectDirectory)\native-linux\target\release\libclippy_linux.so"
           DestinationFolder="$(PublishDir)"
           Condition="Exists('$(MSBuildProjectDirectory)\native-linux\target\release\libclippy_linux.so') AND '$(PublishDir)' != ''" />
+  </Target>
+  <!-- Native AOT links zlib, brotli and other parts of .NET into the program, and they ask for their
+       notices to go with it. The package of the AOT compiler carries them. -->
+  <Target Name="CopyDotNetNotices" AfterTargets="Build;Publish"
+          Condition="'$(PublishAot)' == 'true' AND '$(PublishDir)' != ''">
+    <Copy SourceFiles="@(ResolvedILCompilerPack->'%(PackageDirectory)/THIRD-PARTY-NOTICES.TXT')"
+          DestinationFiles="$(PublishDir)THIRD-PARTY-NOTICES-DOTNET.txt" />
   </Target>
   <!-- Peel-off debug copy from StripSymbols (see the property group above): released, never
        shipped. Deleting it here means every publish lands clean, not only the CI one. -->

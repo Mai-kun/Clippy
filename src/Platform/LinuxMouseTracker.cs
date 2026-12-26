@@ -28,11 +28,10 @@ namespace Clippy;
 /// </summary>
 internal static partial class LinuxMouseTracker
 {
+    // Guards the estimate. Never held across an X call: with the X server gone, a thread does not come
+    // back from one.
     private static readonly object gate = new();
-    private static bool started;
     private static int readers;                 // live per-device threads
-    private static nint display;                // own X connection: geometry and the seed only
-    private static int screen;
     private static double cursorX, cursorY;     // the running estimate, in X root coordinates
     private static bool positioned;             // the estimate was seeded at least once
 
@@ -44,32 +43,14 @@ internal static partial class LinuxMouseTracker
     private const int GeometryRefreshMs = 5_000; // hotplugged monitors show up on the next ask
 
     /// <summary>
-    /// Scans /dev/input/event* for pointer devices once and starts one reader thread per device.
-    /// Safe to call repeatedly (the overlay's SetUp is the only caller today); without an X
-    /// connection there is neither a seed nor a screen union to clamp to, so it stands down.
+    /// Scans /dev/input/event* for pointer devices and starts one reader thread per device. Called on
+    /// the overlay's thread, with the overlay's display, and again for a new overlay: the readers go on.
     /// </summary>
-    public static void Start()
+    public static void Start(nint display, int screen)
     {
-        lock (gate)
-        {
-            if (started)
-                return;
-            started = true;
-        }
+        if (positioned)
+            return;
 
-        try
-        {
-            display = XOpenDisplay(null);
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
-        {
-            Console.WriteLine($"MouseTracker: libX11 unavailable ({ex.GetType().Name}); cursor tracking is off.");
-            display = 0;
-        }
-        if (display == 0)
-            return; // no X11 at all: the overlay is off too, nobody will ask for a position
-
-        screen = XDefaultScreen(display);
         // Seed BEFORE any reader starts: deltas landing on an unseeded position would be thrown
         // away by the seed, and the seed is exactly right for a cursor that has not moved yet.
         if (XQueryPointer(display, XDefaultRootWindow(display),
@@ -81,9 +62,8 @@ internal static partial class LinuxMouseTracker
             Console.WriteLine($"MouseTracker: seeded the cursor estimate at ({seedX}, {seedY}).");
         }
 
-        RefreshGeometry();
+        RefreshGeometry(display, screen);
         var opened = WatchNewDevices();
-        readers = opened;
         if (opened == 0)
         {
             Console.WriteLine("MouseTracker: no readable pointer device; the overlay falls back to XQueryPointer " +
@@ -117,7 +97,7 @@ internal static partial class LinuxMouseTracker
                     continue;
                 try
                 {
-                    var fd = open(path, OReadOnly);
+                    var fd = open(path, OReadOnly | OCloExec);
                     if (fd < 0)
                         continue;
                     if (!TryGetAxisBounds(fd, out var kind, out var minX, out var minY, out var maxX, out var maxY))
@@ -126,7 +106,6 @@ internal static partial class LinuxMouseTracker
                         continue; // keyboards, audio jacks, power buttons: not our business
                     }
                     watched[i] = true;
-                    openedFds.Add(fd);
                     readers++; // the estimate goes live with the first tracked device
                     var index = i;
                     var thread = new Thread(() => PointerLoop(index, fd, kind, minX, minY, maxX, maxY))
@@ -153,15 +132,18 @@ internal static partial class LinuxMouseTracker
     /// union of the Xinerama monitors (re-queried every few seconds, so a hotplug is picked up);
     /// the caller still hit-tests the point against its own monitor list and falls back on a miss.
     /// </summary>
-    public static bool TryGetCursor(out int x, out int y)
+    public static bool TryGetCursor(nint display, int screen, out int x, out int y)
     {
+        x = 0;
+        y = 0;
+        if (!positioned)
+            return false;
+        // Before the readers are counted: this is also what finds the only mouse when it has come back.
+        RefreshGeometryIfStale(display, screen);
         lock (gate)
         {
-            x = 0;
-            y = 0;
-            if (!positioned || readers == 0)
+            if (readers == 0)
                 return false;
-            RefreshGeometryIfStale();
             x = Clamp(Math.Round(cursorX), boundsMinX, boundsMaxX);
             y = Clamp(Math.Round(cursorY), boundsMinY, boundsMaxY);
             return true;
@@ -343,6 +325,7 @@ internal static partial class LinuxMouseTracker
                     readers--;
                 }
             }
+            close(fd);
         }
     }
 
@@ -357,16 +340,16 @@ internal static partial class LinuxMouseTracker
         if (cursorY > boundsMaxY) cursorY = boundsMaxY;
     }
 
-    private static void RefreshGeometryIfStale()
+    private static void RefreshGeometryIfStale(nint display, int screen)
     {
         if (Environment.TickCount64 - lastGeometryTicks < GeometryRefreshMs)
             return;
-        RefreshGeometry();
+        RefreshGeometry(display, screen);
         WatchNewDevices(); // the same cadence picks up a mouse plugged in since startup
     }
 
     /// <summary>The union rectangle of every connected monitor, in X root coordinates.</summary>
-    private static void RefreshGeometry()
+    private static void RefreshGeometry(nint display, int screen)
     {
         try
         {
@@ -398,10 +381,13 @@ internal static partial class LinuxMouseTracker
                 maxX = XDisplayWidth(display, screen) - 1;
                 maxY = XDisplayHeight(display, screen) - 1;
             }
-            boundsMinX = minX;
-            boundsMinY = minY;
-            boundsMaxX = maxX;
-            boundsMaxY = maxY;
+            lock (gate)
+            {
+                boundsMinX = minX;
+                boundsMinY = minY;
+                boundsMaxX = maxX;
+                boundsMaxY = maxY;
+            }
             lastGeometryTicks = Environment.TickCount64;
         }
         catch (Exception)
@@ -414,6 +400,7 @@ internal static partial class LinuxMouseTracker
     // --- libc and Xlib ---
 
     private const int OReadOnly = 0;
+    private const int OCloExec = 0x80000;
     private const int ErrnoAgain = 11;
 
     // EVIOCGBIT(ev, len) = _IOC(_IOC_READ=2, 'E', 0x20 + ev, len); EVIOCGABS(code) adds 0x40.
@@ -452,12 +439,6 @@ internal static partial class LinuxMouseTracker
         public short height;
     }
 
-    [LibraryImport("libX11.so.6", StringMarshalling = StringMarshalling.Utf8)]
-    private static partial nint XOpenDisplay(string? name);
-
-    [LibraryImport("libX11.so.6")]
-    private static partial int XDefaultScreen(nint display);
-
     [LibraryImport("libX11.so.6")]
     private static partial nint XDefaultRootWindow(nint display);
 
@@ -477,7 +458,5 @@ internal static partial class LinuxMouseTracker
 
     [LibraryImport("libX11.so.6")]
     private static partial int XFree(nint data);
-
-    private static readonly List<int> openedFds = []; // fds stay open for the process lifetime
 }
 #endif

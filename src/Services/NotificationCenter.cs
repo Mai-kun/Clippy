@@ -31,12 +31,6 @@ internal static class NotificationCenter
     internal const byte AccentR = 34, AccentG = 197, AccentB = 94;          // #22C55E
     internal const byte TrackR = 61, TrackG = 61, TrackB = 61;              // #3D3D3D
 
-    /// <summary>The progress strip's design metrics: 6 px tall pill, its own 16 px zone.</summary>
-    internal const int BarZoneDesignPx = 16;
-    internal const int BarHeightDesignPx = 6;
-    internal const int BarGapDesignPx = 5;      // below the subtitle line
-    internal const int BarBottomInsetDesignPx = 5;
-
     // --- The announcements, in the words both platforms share ---
 
     /// <summary>
@@ -44,7 +38,8 @@ internal static class NotificationCenter
     /// pw-play on Linux) and stays at the export site, which already knows the config. The text is
     /// what the player wants -- length and disk cost -- not a path.
     /// </summary>
-    public static void ClipSaved(double clipSeconds, double megabytes)
+    /// <param name="soundIsDown">Sound is wanted and cannot be recorded, which nobody would hear before the next clip.</param>
+    public static void ClipSaved(double clipSeconds, double megabytes, bool soundIsDown = false)
     {
         // Rounded, not truncated: a 30 s clip that the encoder closed at 29.96 s is 30 s to the
         // player, and "0:29" reads as a clip that came up a second short -- i.e. as a recorder
@@ -54,19 +49,41 @@ internal static class NotificationCenter
         {
             Kind = NotificationKind.ClipSaved,
             Title = "Clip Saved",
-            Subtitle = $"{ClipStamp(total)} · {megabytes:F1} MB",
+            Subtitle = $"{ClipStamp(total)} · {megabytes:F1} MB{(soundIsDown ? " · no sound" : "")}",
         });
     }
 
     /// <summary>
-    /// A hotkey that saved nothing. Shown even in Sound Only mode: there the missing sound is the only
-    /// other clue, and the player finds out hours later that the moment is gone.
+    /// The recorder does something else than the settings ask for, or nothing at all. In that case no key
+    /// will save a clip, and it is shown in Sound Only mode as well.
+    /// </summary>
+    public static void RecorderNotice(string title, string reason, bool notRecording) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = title,
+        Subtitle = reason,
+        ForceVisual = notRecording,
+        HoldMs = 4500,
+    });
+
+    /// <summary>
+    /// A hotkey that saved nothing. Shown even in Sound Only mode: a sound cannot give the reason, and it
+    /// can be turned off. The player would find out hours later that the moment is gone.
     /// </summary>
     public static void ClipNotSaved(string reason) => Dispatch(new NotificationPayload
     {
         Kind = NotificationKind.Info,
         Title = "Clip Not Saved",
         Subtitle = reason,
+        ForceVisual = true,
+    });
+
+    /// <summary>Shown in every mode: a key that does nothing would only be noticed when a clip is missing.</summary>
+    public static void HotkeysOff() => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Hotkeys Are Off",
+        Subtitle = "Windows refused them. Save clips from the tray menu.",
         ForceVisual = true,
     });
 
@@ -167,20 +184,29 @@ internal static class NotificationCenter
     });
 
     /// <summary>
-    /// The --updated announcement, from the one-shot marker the apply wrote before restarting: WHAT
-    /// changed in the system plus the release's own summary line. The marker is deleted on read, so
-    /// a later plain restart does not re-announce an old update; with no marker (an update from a
-    /// build older than the marker's introduction, or a wiped logs dir) the card still shows the
+    /// The --updated announcement, from the one-shot marker the apply wrote before restarting: the
+    /// release's own summary line, or, when it has none, what the apply did. The marker is deleted on
+    /// read, so a later plain restart does not re-announce an old update; with no marker (an update from
+    /// a build older than the marker's introduction, or a wiped logs dir) the card still shows the
     /// version, just with the generic text.
+    ///
+    /// The builds without a marker, up to v1.7.0, have an updater that replaces only Clippy.exe in a
+    /// portable copy. Its clippy_nvenc.dll is still the one it was first unpacked with, and nothing else
+    /// will ever say so.
     /// </summary>
     public static void UpdateCompletedFromMarker(string fallbackVersion)
     {
         if (UpdateService.ReadUpdateSummaryMarker() is { } marker)
         {
-            var subtitle = marker.WhatChanged;
-            if (marker.ReleaseNotes.Length > 0)
-                subtitle = subtitle.Length > 0 ? $"{subtitle} — {marker.ReleaseNotes}" : marker.ReleaseNotes;
-            UpdateCompleted(marker.Version, subtitle);
+            // Builds up to 1.9.0 wrote the first line of the release notes as it was, which is a list of
+            // downloads in raw Markdown. A summary made by this build has no Markdown left in it.
+            var hasSummary = marker.ReleaseNotes.Length > 0 && !marker.ReleaseNotes.Contains("**");
+            UpdateCompleted(marker.Version, hasSummary ? marker.ReleaseNotes : marker.WhatChanged);
+        }
+        else if (OperatingSystem.IsWindows() && !UpdateService.IsInstalled)
+        {
+            UpdateCompleted(fallbackVersion,
+                "The old updater replaced only Clippy.exe. Please unpack the whole zip over this folder once.");
         }
         else
         {
@@ -188,12 +214,38 @@ internal static class NotificationCenter
         }
     }
 
-    /// <summary>Ordinary information (an update is available; a setting changed). Not forced.</summary>
-    public static void Info(string title, string subtitle) => Dispatch(new NotificationPayload
+    /// <summary>
+    /// Clippy.exe is new and the DLL next to it is not. Recording may go on, but with faults that were
+    /// fixed long ago, and only the user can put it right.
+    /// </summary>
+    public static void UpdateIncomplete() => Dispatch(new NotificationPayload
     {
         Kind = NotificationKind.Info,
-        Title = title,
-        Subtitle = subtitle,
+        Title = "Update Not Complete",
+        Subtitle = "clippy_nvenc.dll is old. Please unpack the whole zip over this folder once.",
+        ForceVisual = true,
+    });
+
+    /// <summary>Not forced: nobody asked, and the tray menu goes on offering it.</summary>
+    public static void UpdateAvailable(string version) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Clippy Update",
+        Subtitle = $"{version} is available. Choose Update to {version} in the tray menu.",
+        HoldMs = 4500,
+    });
+
+    /// <summary>
+    /// The answer to something the user just did. Shown in Sound Only mode as well, where a click that
+    /// has no visible effect would look like a broken menu.
+    /// </summary>
+    public static void Reply(string text, int holdMs = 4500) => Dispatch(new NotificationPayload
+    {
+        Kind = NotificationKind.Info,
+        Title = "Clippy",
+        Subtitle = text,
+        ForceVisual = true,
+        HoldMs = holdMs,
     });
 
     /// <summary>The live preview the tray menu fires when a notification mode is picked.</summary>
