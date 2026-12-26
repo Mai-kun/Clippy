@@ -25,6 +25,7 @@ internal static class RingBufferSelfTest
         failures += Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
         failures += Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
         failures += Check("replay: repeated snapshots survive capture resets in both modes", ReplaySnapshotsAcrossResets);
+        failures += Check("replay: rapid snapshots during a video-only restart", ReplayDuringRestart);
         failures += Check("replay: one memory budget, VBR spikes and oversized packets", ReplayBudget);
         failures += Check("replay: concurrent capture cannot overwrite snapshots", ReplayConcurrency);
         failures += Check("spool: cleanup keeps clips and unrelated files", SpoolCleanup);
@@ -173,6 +174,84 @@ internal static class RingBufferSelfTest
                     }
                     video.Clear();
                     audio.Clear();
+                }
+            }
+            finally { TryDelete(dir); }
+        }
+        return null;
+    }
+
+    private static string? ReplayDuringRestart()
+    {
+        foreach (var mode in new[] { "ram_only", "hybrid" })
+        {
+            var dir = TestSpoolDirectory();
+            try
+            {
+                var config = new ClippyConfig { BufferStorageMode = mode };
+                var (video, audio, vs, ads) = RingBuffer.CreateReplay(config, null, 32, directory: dir);
+                using var videoSpool = vs;
+                using var audioSpool = ads;
+
+                void Capture(int from, int to)
+                {
+                    for (int i = from; i <= to; i++)
+                    {
+                        video.Push(BitConverter.GetBytes(i), i, i % 2 == 0);
+                        audio.Push(BitConverter.GetBytes(~i), i, true);
+                    }
+                }
+
+                Capture(0, 199);
+                var saved = new List<(List<StoredPacket> Video, List<StoredPacket> Audio)>
+                {
+                    ClipBuilder.SliceReplay(video, audio, vs, ads, 19, 199)
+                };
+                // Match RestartVideoPipeline: reset only video, spool before ring.
+                // Keep the old audio window available until all readers have returned.
+                using var start = new Barrier(2);
+                void Ready()
+                {
+                    if (!start.SignalAndWait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                }
+                Parallel.Invoke(
+                    () =>
+                    {
+                        Ready();
+                        vs?.Reset(video.NewestSeconds);
+                        video.Clear();
+                        Capture(200, 203);
+                    },
+                    () =>
+                    {
+                        Ready();
+                        for (var i = 0; i < 32; i++)
+                            saved.Add(ClipBuilder.SliceReplay(video, audio, vs, ads, i % 2 == 0 ? 169 : 19, 199));
+                    });
+
+                // Reuse returned arrays before inspecting any snapshot. A racing
+                // request can miss video altogether, or lose just the Hybrid tail.
+                Capture(204, 399);
+                saved.Add(ClipBuilder.SliceReplay(video, audio, vs, ads, 219, 399));
+                video.Clear();
+                audio.Clear();
+                for (var i = 0; i < saved.Count; i++)
+                {
+                    var (v, a) = saved[i];
+                    var end = i == saved.Count - 1 ? 399 : 199;
+                    var racing = i > 0 && i < saved.Count - 1;
+                    var expected = racing && i % 2 == 1 ? 32 : 182;
+                    var interrupted = racing && (v.Count == 0 || (vs is not null && v.Count == 32));
+                    if (v.Count != a.Count || (v.Count != expected && !interrupted))
+                        return $"{mode} request {i} returned {v.Count} pictures and {a.Count} audio packets";
+                    for (var j = 0; j < v.Count; j++)
+                    {
+                        var time = end + 1 - v.Count + j;
+                        if (v[j].CaptureClockSeconds != time || a[j].CaptureClockSeconds != time ||
+                            v[j].IsKeyframe != (time % 2 == 0) || BitConverter.ToInt32(v[j].Span) != time ||
+                            BitConverter.ToInt32(a[j].Span) != ~time)
+                            return $"{mode} request {i} has a missing or overwritten packet at {time}";
+                    }
                 }
             }
             finally { TryDelete(dir); }
