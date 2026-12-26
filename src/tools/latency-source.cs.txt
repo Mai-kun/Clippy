@@ -1,5 +1,5 @@
 // Standalone Windows workload. Keep outside Clippy's **/*.cs compilation glob.
-// C:/Users/Admin/AppData/Local/BuildMgr/buildmgr.exe run --agent codex C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe /nologo /target:winexe /platform:x64 /optimize+ /out:$env:TEMP/source.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll src/tools/latency-source.cs.txt
+// C:/Users/Admin/AppData/Local/BuildMgr/buildmgr.exe run --agent codex C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:x64 /optimize+ /out:$env:TEMP\source.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll src\tools\latency-source.cs.txt
 // & "$env:TEMP/source.exe" animated 370 "$env:TEMP/source.csv" markers
 //   animated | fast | static   seconds   new-log-path   [markers] [fullscreen]
 // Top-right 640x360 by default. Use fullscreen only on a dedicated desktop.
