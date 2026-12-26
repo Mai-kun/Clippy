@@ -156,7 +156,7 @@ internal sealed partial class ScreenCapture : IDisposable
         if (!ReferenceEquals(source, current) && current?.Format?.SameAs(format) != true)
         {
             Console.WriteLine("Export: the video pipeline restarted during the export; its packets do not match.");
-            ReleaseExportMemory();
+            PacketBufferPool.Trim();
             return Refuse("The display changed, try again");
         }
 
@@ -169,7 +169,7 @@ internal sealed partial class ScreenCapture : IDisposable
             (audio is null ? "audio capture is OFF" : audio.TakeLevelReport()));
         if (clip is null)
         {
-            ReleaseExportMemory();
+            PacketBufferPool.Trim();
             return Refuse("Nothing has been recorded yet");
         }
 
@@ -181,15 +181,10 @@ internal sealed partial class ScreenCapture : IDisposable
         if (ReplayProfile.Enabled) ExportMark("file", durationSeconds);
         Console.WriteLine($"Export: wrote {path} ({clip.Writer.SampleCount} samples)");
 
-        // Read before the collection below: a clip that is still used after it stays in memory whole.
         var clipSeconds = clip.Seconds;
 
-        // The clip bytes are on disk and nothing points at them any more, but the GC does not hand the
-        // pages back to Windows on its own: the heap stays reserved and the task manager keeps showing
-        // every earlier export still resident. Collecting and trimming here is what stops the working
-        // set from climbing one clip's worth at a time. It costs a short pause once per export, which
-        // is the right place to pay it.
-        ReleaseExportMemory();
+        // Snapshot arrays belong to the GC. Leave live capture pages resident.
+        PacketBufferPool.Trim();
         if (ReplayProfile.Enabled) ExportMark("trim", durationSeconds);
 
         // Only after the bytes are on disk: a beep before this point would tell the player the clip
@@ -262,10 +257,7 @@ internal sealed partial class ScreenCapture : IDisposable
             Console.WriteLine($"Export failed: {ex.GetType().Name}: {ex.Message}");
             CrashLog.Write($"EXPORT: {ex}");
 
-            // A throw can happen with a whole clip's worth of slices still referenced by the frames
-            // that are unwinding right now. Without this the recorder keeps those buffers until the
-            // next export, so a failed F9 is exactly when the memory spike is least welcome.
-            ReleaseExportMemory();
+            PacketBufferPool.Trim();
             return Refuse(ex.Message);
         }
     }
@@ -308,24 +300,6 @@ internal sealed partial class ScreenCapture : IDisposable
     // A 3-minute clip runs to a few hundred MB, and a half-written mp4 is worse than no clip.
     private const long MinFreeSpaceBytes = 300L * 1024 * 1024;
 
-    /// <summary>
-    /// Hands back everything an export allocated, on EVERY path out of it.
-    ///
-    /// A 3-minute export is the largest allocation the recorder makes outside the ring itself: the
-    /// disk tail and the RAM head arrive as fresh arrays, the muxer holds them until mdat is written,
-    /// and only then does the work become garbage. Collecting on the success path alone left the two
-    /// refusal paths -- an empty slice and "no keyframe in the requested window" -- sitting on a whole
-    /// clip's worth of buffers until the next export happened to run, which is exactly the kind of
-    /// memory that only shows up when someone opens the task manager right after a failed F9.
-    /// </summary>
-    private static void ReleaseExportMemory()
-    {
-        PacketBufferPool.Trim();
-        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        GC.WaitForPendingFinalizers();
-        TrimWorkingSet();
-    }
-
     private void BackgroundMemoryTrim()
     {
         // An export cleans up after itself, and in the middle of one there is nothing to win.
@@ -341,36 +315,6 @@ internal sealed partial class ScreenCapture : IDisposable
     private double? exportAtSeconds;
     private double? exportDurationSeconds;
 
-
-    /// <summary>
-    /// Asks Windows to drop this process's resident pages, so the task manager stops showing memory
-    /// the process is not currently using.
-    /// </summary>
-    /// <remarks>
-    /// EmptyWorkingSet decommits the pages rather than freeing them: they are faulted back in on the
-    /// next access. That makes it a reporting fix as much as a real one -- the heap is still reserved,
-    /// and the pages cost a fault each time they come back. It is called once per export, after the
-    /// bytes are already on disk and while the ring is refilling anyway, so there is nothing hot to
-    /// fault back in. Failure is ignored on purpose: it is an optimisation, and a recorder that
-    /// refuses to save a clip because the trim failed would be a worse outcome than a larger task
-    /// manager number.
-    /// </remarks>
-    private static void TrimWorkingSet()
-    {
-        try
-        {
-            using var self = System.Diagnostics.Process.GetCurrentProcess();
-            EmptyWorkingSet(self.Handle);
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"Export: could not trim the working set ({ex.GetType().Name}); the clip is saved regardless.");
-        }
-    }
-
-    [System.Runtime.InteropServices.LibraryImport("psapi.dll")]
-    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-    private static partial bool EmptyWorkingSet(nint hProcess);
 
     private TimeSpan lastFrameTime;
     private TimeSpan lastFpsLogTime;

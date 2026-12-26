@@ -809,9 +809,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         // A quiet desktop is recorded as silence, so a clip without a single frame means a dead capture.
         var soundIsDown = options.WithAudio && clip.Writer.AudioSampleRate == 0;
 
-        // The heap keeps a whole clip's worth of buffers until the next collection otherwise; the
-        // Windows path pays the same once-per-export pause, and malloc_trim is glibc's half of the
-        // working-set trim EmptyWorkingSet does there.
+        // Linux also asks glibc to return unused native heap pages after the export.
         ReleaseExportMemory();
 
         try
@@ -851,9 +849,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     }
 
     /// <summary>
-    /// Hands back everything an export allocated, on every path out of it. GC.Collect is the same
-    /// call the Windows path makes; malloc_trim returns the freed pages to the OS, which is the
-    /// half EmptyWorkingSet does on Windows.
+    /// Request managed collection and a glibc heap trim after a Linux export.
     /// </summary>
     private static void ReleaseExportMemory()
     {
