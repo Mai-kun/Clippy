@@ -1,0 +1,211 @@
+// Standalone Windows workload. Keep outside Clippy's **/*.cs compilation glob.
+// C:/Users/Admin/AppData/Local/BuildMgr/buildmgr.exe run --agent codex C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe /nologo /target:winexe /platform:x64 /optimize+ /out:$env:TEMP/source.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll src/tools/latency-source.cs.txt
+// & "$env:TEMP/source.exe" animated 370 "$env:TEMP/source.csv" markers
+//   animated | fast | static   seconds   new-log-path   [markers] [fullscreen]
+// Top-right 640x360 by default. Use fullscreen only on a dedicated desktop.
+// Capture the same physical display at the same refresh in each trial. Compare
+// source frame numbers, clock readings and flush times to spot missed updates.
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+sealed class Source : Form
+{
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("gdi32.dll")] static extern int GetDeviceCaps(IntPtr dc, int index);
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
+
+    readonly string mode;
+    readonly Bitmap field;
+    readonly Font counter = new Font(FontFamily.GenericMonospace, 22, GraphicsUnit.Pixel);
+    int frame;
+    bool flash;
+
+    // Click through the layered window. Never activate or register hotkeys.
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get {
+            CreateParams p = base.CreateParams;
+            p.ExStyle |= 0x08000000 | 0x20; // WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
+            return p;
+        }
+    }
+
+    Source(string mode, bool fullscreen)
+    {
+        this.mode = mode;
+        DoubleBuffered = true;
+        TopMost = true;
+        ShowInTaskbar = false;
+        Opacity = 0.998;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        Rectangle screen = Screen.PrimaryScreen.Bounds;
+        Bounds = fullscreen ? screen : new Rectangle(screen.Right - 640, screen.Top, 640, 360);
+        field = new Bitmap(Width, Height);
+        Random seed = new Random(1130);
+        int size = mode == "fast" ? 12 : 60;
+        using (Graphics g = Graphics.FromImage(field))
+        using (SolidBrush brush = new SolidBrush(Color.Black)) {
+            for (int y = 0; y < Height; y += size)
+                for (int x = 0; x < Width; x += size) {
+                    brush.Color = Color.FromArgb(seed.Next(192), seed.Next(192), seed.Next(192));
+                    g.FillRectangle(brush, x, y, size, size);
+                }
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (field == null) return;
+        int offset = (frame * (mode == "fast" ? 37 : 4)) % field.Width;
+        Graphics g = e.Graphics;
+        g.DrawImageUnscaled(field, offset, 0);
+        if (offset > 0) g.DrawImageUnscaled(field, offset - field.Width, 0);
+        g.FillRectangle(Brushes.Black, 0, 0, 270, 36);
+        g.DrawString(mode + "  " + frame.ToString("D7"), counter, Brushes.White, 4, 4);
+        g.FillRectangle(flash ? Brushes.White : Brushes.Black, Width / 2 - 80, Height / 2 - 45, 160, 90);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { field.Dispose(); counter.Dispose(); }
+        base.Dispose(disposing);
+    }
+
+    void Run(int seconds, StreamWriter log, bool markers)
+    {
+        Show();
+        Application.DoEvents();
+        int hz;
+        using (Graphics g = CreateGraphics()) {
+            IntPtr dc = g.GetHdc();
+            hz = GetDeviceCaps(dc, 116); // VREFRESH
+            g.ReleaseHdc(dc);
+        }
+        log.WriteLine("utc,mode,hz,x,y,w,h,frame,flash,clock_ms,draw_ms,flush_ms");
+        using (Tone tone = new Tone()) {
+            if (markers) tone.Start(seconds);
+            Stopwatch wall = Stopwatch.StartNew();
+            int previous = -1;
+            while (Visible && wall.Elapsed.TotalSeconds < seconds) {
+                Application.DoEvents();
+                if (!Visible) break;
+                double clock = markers ? tone.Milliseconds() : wall.Elapsed.TotalMilliseconds;
+                int next = mode == "static" ? 0 : (int)(clock * 60 / 1000);
+                if (next < previous) throw new InvalidOperationException("Source clock went backwards");
+                if (previous != next) {
+                    frame = previous = next;
+                    flash = markers && frame % 300 >= 120 && frame % 300 < 132;
+                    Refresh();
+                    double drawn = wall.Elapsed.TotalMilliseconds;
+                    Marshal.ThrowExceptionForHR(DwmFlush());
+                    double flushed = wall.Elapsed.TotalMilliseconds;
+                    log.WriteLine("{0:o},{1},{2},{3},{4},{5},{6},{7},{8},{9:F3},{10:F3},{11:F3}",
+                        DateTime.UtcNow, mode, hz, Left, Top, Width, Height, frame, flash ? 1 : 0,
+                        clock, drawn, flushed);
+                    if (frame % 60 == 0) log.Flush();
+                } else if (mode == "static") Thread.Sleep(50);
+                else Marshal.ThrowExceptionForHR(DwmFlush());
+            }
+        }
+    }
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+        int seconds;
+        bool markers = Array.IndexOf(args, "markers", Math.Min(3, args.Length)) >= 0;
+        bool full = Array.IndexOf(args, "fullscreen", Math.Min(3, args.Length)) >= 0;
+        if (args.Length != 3 + (markers ? 1 : 0) + (full ? 1 : 0)
+            || (args[0] != "animated" && args[0] != "fast" && args[0] != "static")
+            || (markers && args[0] == "static")
+            || !int.TryParse(args[1], out seconds) || seconds < 1 || seconds > 7200) return 2;
+        SetProcessDPIAware();
+        try {
+            using (StreamWriter log = new StreamWriter(File.Open(args[2], FileMode.CreateNew, FileAccess.Write, FileShare.Read))) {
+                try {
+                    using (Source source = new Source(args[0], full)) source.Run(seconds, log, markers);
+                } catch (Exception ex) { log.WriteLine("ERROR " + ex); return 1; }
+            }
+        } catch (IOException) { return 3; }
+        return 0;
+    }
+}
+
+// The same sample grid drives both markers. waveOutGetPosition measures driver
+// progress, not the sound at a speaker. DwmFlush is a compositor barrier, not
+// a measurement of scan-out. Keep those uncertainties in any A/V result.
+sealed class Tone : IDisposable
+{
+    [StructLayout(LayoutKind.Sequential, Pack = 2)]
+    struct Format { public ushort tag, channels; public int rate, bytes; public ushort align, bits, extra; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Header {
+        public IntPtr data;
+        public int length, recorded;
+        public IntPtr user;
+        public int flags, loops;
+        public IntPtr next, reserved;
+    }
+    [StructLayout(LayoutKind.Sequential, Size = 12)]
+    struct Position { public uint type, value; }
+    [DllImport("winmm.dll")] static extern int waveOutOpen(out IntPtr device, int id, ref Format format, IntPtr callback, IntPtr user, int flags);
+    [DllImport("winmm.dll")] static extern int waveOutPrepareHeader(IntPtr device, IntPtr header, int size);
+    [DllImport("winmm.dll")] static extern int waveOutWrite(IntPtr device, IntPtr header, int size);
+    [DllImport("winmm.dll")] static extern int waveOutGetPosition(IntPtr device, ref Position position, int size);
+    [DllImport("winmm.dll")] static extern int waveOutReset(IntPtr device);
+    [DllImport("winmm.dll")] static extern int waveOutUnprepareHeader(IntPtr device, IntPtr header, int size);
+    [DllImport("winmm.dll")] static extern int waveOutClose(IntPtr device);
+    IntPtr device, header;
+    readonly int size = Marshal.SizeOf(typeof(Header));
+    GCHandle samples;
+
+    static void Check(int result)
+    {
+        if (result != 0) throw new InvalidOperationException("waveOut error " + result);
+    }
+
+    public void Start(int seconds)
+    {
+        short[] pcm = new short[5 * 48000];
+        for (int i = 0; i < 4800; ++i)
+            pcm[2 * 48000 + i] = (short)(1000 * Math.Sin(2 * Math.PI * i / 48));
+        samples = GCHandle.Alloc(pcm, GCHandleType.Pinned);
+        Format format = new Format { tag = 1, channels = 1, rate = 48000, bytes = 96000, align = 2, bits = 16 };
+        Check(waveOutOpen(out device, -1, ref format, IntPtr.Zero, IntPtr.Zero, 0));
+        header = Marshal.AllocHGlobal(size);
+        Header h = new Header { data = samples.AddrOfPinnedObject(), length = pcm.Length * 2,
+            flags = 4 | 8, loops = seconds / 5 + 2 }; // WHDR_BEGINLOOP | WHDR_ENDLOOP
+        Marshal.StructureToPtr(h, header, false);
+        Check(waveOutPrepareHeader(device, header, size));
+        Check(waveOutWrite(device, header, size));
+    }
+
+    public double Milliseconds()
+    {
+        Position p = new Position { type = 2 }; // TIME_SAMPLES
+        Check(waveOutGetPosition(device, ref p, 12));
+        if (p.type == 2) return p.value / 48.0;
+        if (p.type == 4) return p.value / 96.0;
+        if (p.type == 1) return p.value;
+        throw new InvalidOperationException("Unsupported waveOut clock");
+    }
+
+    public void Dispose()
+    {
+        if (device != IntPtr.Zero) {
+            Check(waveOutReset(device));
+            if (header != IntPtr.Zero) Check(waveOutUnprepareHeader(device, header, size));
+            Check(waveOutClose(device));
+        }
+        if (header != IntPtr.Zero) Marshal.FreeHGlobal(header);
+        if (samples.IsAllocated) samples.Free();
+    }
+}
