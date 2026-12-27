@@ -89,7 +89,7 @@ def summarize(run, meta):
 
 
 def worst_gaps(run, trace):
-    # Keep the largest stall in each phase and every stall above 250 ms.
+    # Keep the largest stall in each phase and every stall above 100 ms.
     # Counters are for the containing external sample, not the gap itself.
     source = run / "whole" if (run / "whole/stalls.csv").exists() else run
     stalls = read(source / "stalls.csv")
@@ -98,7 +98,7 @@ def worst_gaps(run, trace):
         warm = float(s["end_s"]) < 200
         if warm not in worst or float(s["gap_ms"]) > float(worst[warm]["gap_ms"]):
             worst[warm] = s
-    selected = [s for s in stalls if s in worst.values() or float(s["gap_ms"]) > 250]
+    selected = [s for s in stalls if s in worst.values() or float(s["gap_ms"]) > 100]
     monitor = read(run / "monitor.csv")
     origin = (trace["utc_ticks"] - 621355968000000000) / 10**7
     for s in selected:
