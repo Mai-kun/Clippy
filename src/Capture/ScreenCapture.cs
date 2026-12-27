@@ -319,6 +319,9 @@ internal sealed partial class ScreenCapture : IDisposable
     private TimeSpan lastFrameTime;
     private TimeSpan lastFpsLogTime;
     private int framesSinceFpsLog;
+    // One slot under sync. A slow diagnostic reader can miss reports without
+    // blocking frame delivery or building up a queue of messages.
+    private (double Fps, double IntervalMs)? pendingFps;
     private int frameCount;
     private bool disposed;
 
@@ -889,12 +892,15 @@ internal sealed partial class ScreenCapture : IDisposable
         if (Interlocked.Exchange(ref healthCheckRunning, 1) != 0)
             return; // the previous check is still waiting for a display
 
+        (double Fps, double IntervalMs)? fps = null;
         try
         {
             using (new CaptureSync(sync, SyncOperation.Health))
             {
                 if (disposed || stopped.IsSet)
                     return;
+                fps = pendingFps;
+                pendingFps = null;
 
                 if (recovery.Observe(videoRing?.NewestSeconds ?? lastFrameTime.TotalSeconds))
                 {
@@ -961,12 +967,18 @@ internal sealed partial class ScreenCapture : IDisposable
                 : problem is { } reason ? $"Clippy - not recording: {reason}"
                 : "Clippy - recording");
             long sample = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
-            if (ReplayProfile.Enabled) SampleReplay();
-            else if (ReplayProfile.Isolated && lastProfileSecond == 0 && stopwatch.Elapsed.TotalSeconds >= 200)
+            try
             {
-                lastProfileSecond = 200;
-                AllocationMark();
+                if (fps is { } report)
+                    Console.WriteLine($"Capture FPS: {report.Fps:F1}; last interval: {report.IntervalMs:F1} ms.");
+                if (ReplayProfile.Enabled) SampleReplay();
+                else if (ReplayProfile.Isolated && lastProfileSecond == 0 && stopwatch.Elapsed.TotalSeconds >= 200)
+                {
+                    lastProfileSecond = 200;
+                    AllocationMark();
+                }
             }
+            catch (IOException) { } // A closed diagnostic pipe must not kill a timer callback.
             if (sample != 0)
             {
                 CaptureTrace.Write(17, sample, Stopwatch.GetTimestamp());
@@ -1115,7 +1127,7 @@ internal sealed partial class ScreenCapture : IDisposable
             var elapsedSinceLog = now - lastFpsLogTime;
             if (elapsedSinceLog >= TimeSpan.FromSeconds(1))
             {
-                Console.WriteLine($"Capture FPS: {framesSinceFpsLog / elapsedSinceLog.TotalSeconds:F1}; last interval: {interval.TotalMilliseconds:F1} ms.");
+                pendingFps = (framesSinceFpsLog / elapsedSinceLog.TotalSeconds, interval.TotalMilliseconds);
                 framesSinceFpsLog = 0;
                 lastFpsLogTime = now;
             }

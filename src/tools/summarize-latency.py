@@ -7,6 +7,7 @@ The older native-return histograms have 1 ms buckets and a 1000 ms overflow.
 import csv
 import json
 import math
+import runpy
 import statistics
 import sys
 from collections import Counter
@@ -120,6 +121,33 @@ def worst_gaps(run, trace):
     return [dict(run=run.name, **s) for s in selected]
 
 
+def pipe_probe(path, trace):
+    """Keep global stalls separate from the longest health output interval."""
+    run = path.parent
+    with (run / "capture.bin").open("rb") as stream:
+        stats, gaps, _ = trace["analyze"](stream, 0)
+        if stats["lost"]:
+            raise ValueError(f"{run}: incomplete trace")
+        first, last = max(((e[2], e[3]) for e in trace["records"](stream) if e[0] == 17),
+                          key=lambda times: times[1]-times[0])
+        frames = [e[3] for e in trace["records"](stream) if e[0] == 15 and first <= e[3] <= last]
+    hz, zero = stats["frequency"], stats["zero_qpc"]
+    stages = stats["stage_ms"]
+    edges = [first, *frames, last]
+    row = dict(run=run.name, **json.loads(path.read_text()), lost=stats["lost"], fps=stats["fps"],
+               gap_max=stats["gap_ms"]["max"], over_1000=stats["gap_ms"]["gt_ms"][1000],
+               wgc_max=stats["locks"]["Wgc"]["hold_ms"]["max"], log_max=stages["LogFrameTiming"]["max"],
+               sample_max=stages["SampleReplay"]["max"], drain_max=stages["Drain"]["max"],
+               sample_start_s=(first-zero)/hz, sample_end_s=(last-zero)/hz, frames_inside=len(frames),
+               longest_quiet_ms=1000*max(b-a for a, b in zip(edges, edges[1:]))/hz)
+    if gaps:
+        worst = max(gaps, key=lambda g: g["gap_ms"])
+        for key in ("begin_s", "end_s", "log_ms", "sample_ms", "sync_hold_ms", "sync_owner",
+                    "encode_ms", "lock_ms", "gc_ms", "repeat_busy", "repeat_checks"):
+            row["at_max_" + key] = worst[key]
+    return row
+
+
 def main(root):
     runs, calls, detail, exports, rare = [], [], [], [], []
     for path in sorted(root.glob("*/run.json")):
@@ -153,6 +181,8 @@ def main(root):
             append(stage, stats)
     for name, rows in (("runs", runs), ("calls", calls), ("detail", detail), ("exports", exports), ("rare", rare)):
         write(root / (name + ".csv"), rows)
+    trace = runpy.run_path(str(Path(__file__).with_name("capture-latency.py")))
+    write(root / "pipe.csv", [pipe_probe(p, trace) for p in sorted(root.glob("*/probe.json"))])
 
 
 if __name__ == "__main__":
