@@ -1,7 +1,8 @@
 """Audit one analyze-markers.py JSONL per run against the retained file manifest.
 
-python3 summarize-markers.py RUN [RUN ...] > markers.csv
+python3 summarize-markers.py [--coherent] RUN [RUN ...] > markers.csv
 """
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -9,14 +10,17 @@ import statistics
 import sys
 
 
-def clips(run):
+def clips(run, coherent):
     meta = json.loads((run / "run.json").read_text(encoding="utf-8-sig"))
-    records = (run / "markers.jsonl").read_text(encoding="utf-8-sig").splitlines()
+    report = "coherent.jsonl" if coherent else "markers.jsonl"
+    records = (run / report).read_text(encoding="utf-8-sig").splitlines()
     files = sorted((run / "clips").glob("*.mp4"))
     if not files or [p.stat().st_size for p in files] != meta["mp4_bytes"]:
         raise ValueError(f"{run}: file manifest mismatch")
     for i, (path, line) in enumerate(zip(files, records, strict=True)):
         data = json.loads(line)
+        if data.get("coherent", False) != coherent:
+            raise ValueError(f"{path}: wrong detector")
         video, audio = data["video_track"], data["audio_track"]
         if (Path(data["path"]).name != path.name or video["codec_name"] != meta["codec"]
                 or audio["codec_name"] != "aac"):
@@ -47,9 +51,11 @@ def clips(run):
 
 
 if __name__ == "__main__":
-    rows = [row for arg in sys.argv[1:] for row in clips(Path(arg))]
-    if not rows:
-        sys.exit("Specify completed marker runs")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--coherent", action="store_true")
+    parser.add_argument("runs", type=Path, nargs="+")
+    args = parser.parse_args()
+    rows = [row for run in args.runs for row in clips(run, args.coherent)]
     writer = csv.DictWriter(sys.stdout, rows[0], lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)

@@ -87,7 +87,38 @@ def tones(samples, rate):
             start = None
 
 
-def audio(path):
+def coherent_tones(samples, rate):
+    """Matched 100 ms bursts for loopback mixed with other desktop audio.
+
+    At 1 kHz each 10 ms block spans ten cycles. An uninterrupted marker
+    has the same complex phase across all ten blocks. Require a local peak,
+    consistent phase and much weaker projections on BOTH sides of the burst.
+    No flash positions or knowledge of the pairing result enter this test.
+    """
+    n = rate // 100
+    phase = [2 * math.pi * 1000 * i / rate for i in range(n)]
+    sine, cosine = list(map(math.sin, phase)), list(map(math.cos, phase))
+    bins = []
+    for i in range(0, len(samples)-n+1, n):
+        w = samples[i:i+n]
+        bins.append(complex(sum(map(mul, cosine, w)), sum(map(mul, sine, w))) * 2 / n)
+    peaks = []
+    for i in range(5, len(bins)-14):
+        window = bins[i:i+10]
+        amplitude = abs(sum(window)) / 10
+        if amplitude < 8 or amplitude**2 < .7 * sum(abs(x)**2 for x in window) / 10:
+            continue
+        if max(abs(sum(bins[i-5:i])), abs(sum(bins[i+10:i+15]))) / 5 > amplitude / 3:
+            continue
+        if peaks and i - peaks[-1][0] < 15:
+            if peaks[-1][1] >= amplitude:
+                continue
+            peaks.pop()
+        peaks.append((i, amplitude))
+    return [i*n for i, _ in peaks]
+
+
+def audio(path, coherent=False):
     info = probe(path, "a:0", "packet=pts_time,dts_time")
     packets(info)
     frames = probe(path, "a:0", "frame=pts_time,nb_samples")["frames"]
@@ -104,7 +135,7 @@ def audio(path):
         raise ValueError("Audio decode and frame sample counts disagree")
     # Account for non-zero starts and discontinuities in the AAC timeline.
     beeps = []
-    for onset in tones(samples, rate):
+    for onset in (coherent_tones if coherent else tones)(samples, rate):
         index = bisect.bisect_right(starts, onset) - 1
         beeps.append(round(pts[index] + 1000 * (onset - starts[index]) / rate, 3))
     return beeps, round(1024000 / rate, 3), info["streams"][0]
@@ -145,6 +176,10 @@ def self_test():
 
     pcm = silence + signal(1000) + silence + signal(1500) + silence
     assert list(tones(pcm, rate)) == [480]
+    mixed = [x + 3*y for x, y in zip(signal(1000), signal(1500))]
+    assert coherent_tones(silence*10 + mixed + silence*10, rate) == [4800]
+    assert not coherent_tones(signal(1000)*5, rate)
+    assert not coherent_tones(silence*10 + signal(1500) + silence*10, rate)
     result = report([0, 20, 200, 220, 5200, 10200, 15200], [2, 4, 5, 6],
                     16000, [250, 10190, 10220, 15210])
     assert result["thirds_median"] == [50, None, 10]
@@ -159,6 +194,7 @@ def self_test():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fullscreen", action="store_true")
+    parser.add_argument("--coherent", action="store_true", help="Check phase across the full 100 ms tone")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("paths", nargs="*", type=Path)
     args = parser.parse_args()
@@ -169,7 +205,7 @@ def main():
         parser.error("Provide at least one clip")
     incomplete = False
     for path in paths:
-        beeps, aac, sound = audio(path)
+        beeps, aac, sound = audio(path, args.coherent)
         pts, flashes, picture = video(path, args.fullscreen)
         duration = 1000 * float(picture["duration"])
         start = 1000 * (float(picture["start_time"]) - float(sound["start_time"]))
@@ -178,7 +214,7 @@ def main():
         distribution = {str(p): round(gaps[math.ceil(p * len(gaps)/100)-1], 3)
                         for p in (50, 95, 99, 99.9, 100)} if gaps else {}
         result = report(pts, flashes, round(duration, 3), beeps)
-        print(json.dumps(dict(path=str(path), aac_packet=aac, video_track=picture, audio_track=sound,
+        print(json.dumps(dict(path=str(path), coherent=args.coherent, aac_packet=aac, video_track=picture, audio_track=sound,
                               start_ms=round(start, 3), end_ms=round(end, 3), frames=len(pts),
                               pts_delta_ms=distribution, **result)), flush=True)
         incomplete |= None in result["thirds_median"]
