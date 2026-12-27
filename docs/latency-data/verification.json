@@ -1,0 +1,99 @@
+{
+  "baseline": "83f9e1f",
+  "windows_native_aot": true,
+  "windows_builds": {
+    "A": {
+      "logic_revision": "83f9e1f",
+      "exe_sha256": "DD6D8F811417604E6243A7B1BADB591CF79F1278B861CD4D9A7E5B6F6C236553",
+      "bridge_sha256": "4C6A5DB29426F2B53CCBE6D13738E42C9A56C8A203D04F67A96B4EFA301E129B"
+    },
+    "B": {
+      "logic_revision": "c802bc9",
+      "exe_sha256": "134C2D5A03D93CD89330375373667481CFD5EBC9A103A5DBA745FD4287D80E07",
+      "bridge_sha256": "3AEEDA2DFFD3E6E9157CA7966AFA9FC280CCAB7BF0AD361B2C6C6142089DF761"
+    },
+    "C": {
+      "logic_revision": "c72b16d",
+      "exe_sha256": "F05F786A325608362AB3E3F41179903622315E4FB6D20211DB417EC4C2862022",
+      "bridge_sha256": "3AEEDA2DFFD3E6E9157CA7966AFA9FC280CCAB7BF0AD361B2C6C6142089DF761"
+    },
+    "D": {
+      "logic_revision": "37a2345",
+      "exe_sha256": "46B28B3C49E469BCB74F98BD432B06D799EC8141A119972EFEB8A9A1A2110AA3",
+      "bridge_sha256": "3AEEDA2DFFD3E6E9157CA7966AFA9FC280CCAB7BF0AD361B2C6C6142089DF761"
+    }
+  },
+  "windows_exit_0": [
+    "parsers",
+    "audio-timeline",
+    "card",
+    "config",
+    "mp4",
+    "ring",
+    "windows",
+    "smoke",
+    "nvenc-native"
+  ],
+  "native_frames": {
+    "h264_720p": 30,
+    "hevc_720p": 30,
+    "hevc_2160p": 30
+  },
+  "linux_native_aot": true,
+  "linux_binary_sha256": "25c43fd91ffcf9aef34cf58e156da6a634611977983f5f2458d5c1624b0bb221",
+  "linux_shared_code": "C",
+  "linux_exit_0": [
+    "parsers",
+    "audio-timeline",
+    "card",
+    "config",
+    "mp4",
+    "ring",
+    "linux",
+    "overlay-lifecycle"
+  ],
+  "linux_native_bridge_rebuilt": false,
+  "linux_pipewire_hardware": false,
+  "marker_selftest_exit": 0,
+  "trace_tests_passed": 4,
+  "reader_stress_verify": {
+    "pipeD1": 0,
+    "pipeD2": 1,
+    "pipeD3": 0
+  },
+  "reader_stress_limit_ms": 1000,
+  "decoded_mp4": 84,
+  "monotonic_pts_dts": 84,
+  "mp4_by_codec": {
+    "hevc": 66,
+    "h264": 18
+  },
+  "marker_coverage": {
+    "markers": {
+      "files": 78,
+      "complete": 66
+    },
+    "coherent": {
+      "files": 42,
+      "complete": 42
+    }
+  },
+  "soak": {
+    "duration_requested_s": 3600,
+    "mode": "ram_only",
+    "codec": "hevc",
+    "exports": 0,
+    "lost": 0,
+    "counts": {
+      "received": 420161,
+      "admitted": 206215,
+      "retries": 0,
+      "completed": 212344,
+      "skipped": 213946
+    },
+    "window_s": 3601.1130371
+  },
+  "installed_pid_at_soak_start": 24792,
+  "remaining_pids_at_soak_end": [],
+  "installed_config_sha256_before_and_after": "6742A8D97D6E1B0807FDCA5E2E992BBDA6F9136D595CADB74237DDE0DB3A0FCC"
+}

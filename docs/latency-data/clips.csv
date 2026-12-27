@@ -1,0 +1,7 @@
+case,export,seconds,codec,width,height,duration,video_packets,audio_packets,start_skew_ms,end_skew_ms,codec_and_pts_dts_ok,decode_ok
+desktopA2,1,30,hevc,1920,1080,30.061413,1805,1406,0.0,103.83,True,True
+desktopA2,2,180,hevc,1920,1080,180.972377,10797,8480,0.0,92.474,True,True
+desktopA2,3,30,hevc,1920,1080,30.922499,1851,1447,0.0,89.792,True,True
+desktopA2,4,180,hevc,1920,1080,180.243639,10786,8446,0.0,82.322,True,True
+desktopA2,5,30,hevc,1920,1080,30.741977,1838,1439,0.0,64.655,True,True
+desktopA2,6,180,hevc,1920,1080,180.139462,10778,8441,0.0,76.557,True,True
