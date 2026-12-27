@@ -26,6 +26,7 @@ internal static class RingBufferSelfTest
         failures += Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
         failures += Check("replay: repeated snapshots survive capture resets in both modes", ReplaySnapshotsAcrossResets);
         failures += Check("replay: eviction and reset cannot recycle a snapshot during copy", CopyDuringEviction);
+        failures += Check("replay: equal-time packets survive cross-track budget eviction", CopyDuringBudgetEviction);
         failures += Check("replay: rapid snapshots during a video-only restart", ReplayDuringRestart);
         failures += Check("replay: one memory budget, VBR spikes and oversized packets", ReplayBudget);
         failures += Check("replay: concurrent capture cannot overwrite snapshots", ReplayConcurrency);
@@ -223,6 +224,42 @@ internal static class RingBufferSelfTest
         video.Clear();
         audio.Clear();
         return PacketBufferPool.CachedBytes == 0 ? "failed copy disabled pool returns" : null;
+    }
+
+    private static string? CopyDuringBudgetEviction()
+    {
+        const int mib = 1024 * 1024;
+        var (video, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig { MaxBufferMemoryMB = 1 }, null, 32);
+        video.Push([1], 0, true);
+        video.Push([2], 1, false); // Same timestamp, but before the selected keyframe.
+        video.Push([3], 1, true);
+        video.Push([4], 1, false);
+        video.Push([5], 2, false);
+        audio.Push([6], 0.5, true);
+        audio.Push([7], 1, true);
+        audio.Push([8], 1, true);
+        audio.Push([9], 2, true);
+
+        var saved = video.TryCopyReplay(audio, 1, 1, () =>
+        {
+            // A single audio allocation consumes the entire shared budget before either track is copied.
+            PacketBufferPool.Trim();
+            audio.Push(Rented(mib), 1, 3, true);
+            if (video.Count != 0 || video.RetainedBytes != 0 || audio.Count != 1 || audio.RetainedBytes != mib)
+                throw new InvalidOperationException("the active snapshot prevented budget eviction");
+            if (PacketBufferPool.CachedBytes != 0)
+                throw new InvalidOperationException("evicted packets returned to the pool during copy");
+        });
+        audio.Clear();
+        if (PacketBufferPool.CachedBytes != mib)
+            return "the surviving audio buffer was not returned exactly once after copy";
+        if (saved is not { } pair || pair.Video.Count != 2 || pair.Audio.Count != 2 || !pair.Video[0].IsKeyframe)
+            return "incorrect selection at the shared timestamp";
+        for (int i = 0; i < 2; i++)
+            if (pair.Video[i].Data.Length != 1 || pair.Audio[i].Data.Length != 1 ||
+                pair.Video[i].Span[0] != 3 + i || pair.Audio[i].Span[0] != 7 + i)
+                return "snapshot included padding or lost packet order";
+        return null;
     }
 
     private static string? ReplayDuringRestart()
