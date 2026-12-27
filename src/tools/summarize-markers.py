@@ -30,6 +30,14 @@ def clips(run, coherent):
         complete = None not in (start, middle, end)
         if not complete:
             print(f"{path}: incomplete marker coverage", file=sys.stderr)
+        # Compare both tracks to the same whole number of source periods.
+        # A clipped or missed onset must not count as a 5 s drift.
+        span_error = {}
+        if complete:
+            first, last = data["pairs"][0], data["pairs"][-1]
+            grid = 5000 * round((last["video"] - first["video"]) / 5000)
+            for track in ("video", "audio"):
+                span_error[track] = round(last[track] - first[track] - grid, 3)
         # Compare the immediately adjacent marker pair on either side of a
         # presentation gap. Count a marker interval once even with many gaps.
         across = [abs(b["offset"] - a["offset"]) for a, b in zip(data["pairs"], data["pairs"][1:])
@@ -43,6 +51,7 @@ def clips(run, coherent):
                    median_ms=round(statistics.median(offsets), 3) if offsets else None,
                    min_ms=min(offsets, default=None), max_ms=max(offsets, default=None),
                    complete=complete, endpoint_delta_ms=data["last_minus_first"] if complete else None,
+                   video_grid_error_ms=span_error.get("video"), audio_grid_error_ms=span_error.get("audio"),
                    thirds_delta_ms=round(end-start, 3) if complete else None, across_gap_intervals=len(across),
                    max_across_gap_ms=round(max(across), 3) if across else None,
                    unpaired_video=len(data["unpaired_video"]), unpaired_audio=len(data["unpaired_audio"]),
