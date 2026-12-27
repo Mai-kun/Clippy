@@ -150,6 +150,7 @@ def pipe_probe(path, trace):
 
 def main(root):
     runs, calls, detail, exports, rare = [], [], [], [], []
+    waits = []
     for path in sorted(root.glob("*/run.json")):
         run = path.parent
         meta = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -166,6 +167,10 @@ def main(root):
         if trace["lost"] or "Lock" not in trace["stage_ms"]:
             raise ValueError(f"{run}: incomplete trace or incompatible bridge")
         rare.extend(worst_gaps(run, trace))
+        for wait in read(run / "waits.csv"):
+            if wait["operation"] == "VideoPush" or float(wait["wait_ms"]) > 50:
+                waits.append(dict(run=run.name, after=trace["after_s"], hz=trace["frequency"],
+                                  zero_qpc=trace["zero_qpc"], **wait))
         def append(name, stats):
             row = dict(run=run.name, after=trace["after_s"], seconds=trace["window_s"], stage=name)
             row.update({k: v for k, v in stats.items() if not isinstance(v, dict)})
@@ -179,7 +184,8 @@ def main(root):
             append(op + "Hold", stats["hold_ms"])
         for stage, stats in trace["stage_ms"].items():
             append(stage, stats)
-    for name, rows in (("runs", runs), ("calls", calls), ("detail", detail), ("exports", exports), ("rare", rare)):
+    for name, rows in (("runs", runs), ("calls", calls), ("detail", detail), ("exports", exports),
+                       ("rare", rare), ("waits", waits)):
         write(root / (name + ".csv"), rows)
     trace = runpy.run_path(str(Path(__file__).with_name("capture-latency.py")))
     write(root / "pipe.csv", [pipe_probe(p, trace) for p in sorted(root.glob("*/probe.json"))])
