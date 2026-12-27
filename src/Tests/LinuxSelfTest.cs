@@ -477,8 +477,20 @@ internal static partial class LinuxSelfTest
         return PressAndCount("a press on the new server", 50, false, 7);
     }
 
+    private static bool IsOverlayThread(string task)
+    {
+        // A sender can leave /proc after the task list was read, even after Join.
+        try { return File.ReadAllText(Path.Combine(task, "comm")).Trim() == "clippy-overlay"; }
+        catch (DirectoryNotFoundException) { return false; }
+        catch (FileNotFoundException) { return false; }
+    }
+
     private static string? OverlayCard()
     {
+        // TID 0 cannot belong to this process. Exercise a stale entry even without X11.
+        if (IsOverlayThread("/proc/self/task/0"))
+            return "a missing task counted as a card";
+
         using var display = PrivateDisplay.Start();
         if (display is null)
             return null;
@@ -500,8 +512,7 @@ internal static partial class LinuxSelfTest
                 shared.ShowOrUpdate(new NotificationPayload { Title = "Test", Subtitle = "card", HoldMs = 500 }))).ToList();
             senders.ForEach(sender => sender.Start());
             senders.ForEach(sender => sender.Join());
-            var cards = Directory.GetDirectories("/proc/self/task")
-                .Count(task => File.ReadAllText(Path.Combine(task, "comm")).Trim() == "clippy-overlay");
+            var cards = Directory.GetDirectories("/proc/self/task").Count(IsOverlayThread);
             if (cards != 1)
                 return $"{cards} cards instead of 1 for four threads";
         }
