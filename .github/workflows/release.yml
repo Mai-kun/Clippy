@@ -386,10 +386,14 @@ jobs:
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
           name: Clippy ${{ github.ref_name }}
           body: |
-            ### Replay storage
-            **Only RAM** is the default on Windows and Linux, including upgrades without a storage preference. Clippy keeps replay packets in memory and copies only the clip you save, starting at a keyframe.
+            ### Recording stability
 
-            Audio and video share a 1,024 MiB budget by default. When it fills, Clippy trims the oldest footage and warns once per session. To keep older footage on disk, choose **Buffer Storage → Hybrid (RAM + SSD)** in the tray, then **Restart**. Restart clears unsaved history.
+            - Windows skips forced garbage collection and working set trimming after saving a clip.
+            - Only RAM selects audio and video together, then copies the clip outside the shared lock. This reduces the time capture waits for an export.
+            - Windows sends regular FPS messages after releasing the capture lock.
+            - Developers can opt in to profiling and run replay regression checks.
+
+            Only RAM remains the default. Hybrid (RAM + SSD) is still available in the tray.
 
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
