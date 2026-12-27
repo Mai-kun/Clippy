@@ -25,7 +25,7 @@ from struct import Struct
 ENTRY = Struct("<ii6q")
 OPS = ("", "Wgc", "Repeat", "Health", "RecoverClose", "RecoverOpen", "Audio",
        "Shutdown", "VideoPush", "AudioPush", "Snapshot")
-STAGES = {12: "TryGetNextFrame", 14: "Texture", 15: "PushTexture", 16: "LogFrameTiming",
+STAGES = {12: "FetchAndHoldFrame", 14: "Texture", 15: "PushTexture", 16: "LogFrameTiming",
           17: "SampleReplay", 18: "ExportMark", 19: "RestartPipeline", 23: "Drain"}
 EXPORT = ("Slice", "Build", "Write", "Cleanup")
 THRESHOLDS = (1, 5, 16, 50, 100, 250, 500, 1000)
@@ -82,7 +82,7 @@ def stall(previous, current, zero, hz, cutoff):
                 begin_s=(begin-zero)/hz, end_s=(end-zero)/hz, gap_ms=(end-begin)*1000/hz,
                 gc_ms=(pause-last_pause)/10000, gen0=g0-last0, gen1=g1-last1, gen2=g2-last2,
                 wgc_callbacks=0, received=0, admitted=0, skipped=0, input="", output="", source_age_ms="",
-                repeat_checks=0, repeat_busy=0, sync_wait_ms=0, sync_waiter="", sync_hold_ms=0,
+                max_fetch_hold_ms=0, repeat_checks=0, repeat_busy=0, sync_wait_ms=0, sync_waiter="", sync_hold_ms=0,
                 sync_owner="", video_wait_ms=0, snapshot_hold_ms=0, copy_ms=0, texture_ms=0,
                 push_ms=(end-start)*1000/hz, after_native_ms="", encode_ms=0, lock_ms=0,
                 lock_cycles="", attempts=0, register_ms=0, map_ms=0, unlock_ms=0, unmap_ms=0,
@@ -124,6 +124,9 @@ def correlate(row, event, hz):
         row[field + "_ms"] += (min(end, right)-max(start, left)) * ms
     elif end <= right:
         if kind == 12:
+            # A successful fetch includes disposing the preceding held frame.
+            # A subsequent limiter skip must not erase a slower fetch.
+            row["max_fetch_hold_ms"] = max(row["max_fetch_hold_ms"], (end - max(start, left)) * ms)
             row["received"] += 1
             row["source_age_ms"] = (end - a * hz / 10_000_000) * ms
         elif kind == 13:

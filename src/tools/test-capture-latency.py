@@ -57,7 +57,7 @@ class Latency(unittest.TestCase):
                          [("Wgc", "Repeat", 110), ("VideoPush", "Snapshot", 25)])
         for field, expected in dict(output="Wgc", tid=4, source_age_ms=32, input="admitted",
                                     gc_ms=15, gen1=1, lock_ms=23, lock_cycles=100, attempts=1,
-                                    after_native_ms=59, sync_wait_ms=110, copy_ms=78,
+                                    after_native_ms=59, sync_wait_ms=110, copy_ms=78, max_fetch_hold_ms=1,
                                     export="180s/Slice", repeat_busy=1).items():
             self.assertEqual(gaps[0][field], expected, field)
 
@@ -69,6 +69,16 @@ class Latency(unittest.TestCase):
         self.assertEqual(summary["counts"]["skipped"], 1)
         self.assertEqual([g["input"] for g in gaps], ["limiter_skip", "no_callback_observed"])
         self.assertFalse(waits)
+
+    def test_slow_fetch_and_disposal_before_a_limiter_skip(self):
+        trace = BytesIO(HEADER + event(15, 1, 1001, 1002) +
+                        event(12, 1, 1010, 1111) + event(13, 1, 1111, 1111, 0) +
+                        event(12, 1, 1112, 1113) + event(13, 1, 1113, 1113, 1) +
+                        event(15, 1, 1114, 1118) + FOOTER)
+        summary, gaps, _ = analyze(trace, 0)
+        self.assertEqual(summary["stage_ms"]["FetchAndHoldFrame"]["max"], 101)
+        self.assertEqual(gaps[0]["max_fetch_hold_ms"], 101)
+        self.assertEqual(gaps[0]["skipped"], 1)
 
     def test_invalid_or_lost(self):
         for data in (HEADER + FOOTER[:-1], HEADER, HEADER + event(1, 3, 1100, 1111, 999) + FOOTER):
