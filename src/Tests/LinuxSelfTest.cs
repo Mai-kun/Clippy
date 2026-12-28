@@ -31,6 +31,7 @@ internal static partial class LinuxSelfTest
         failures += Check("video: the encoders on the CPU give a picture back at once", SoftwareEncodersKeepUp);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
         failures += Check("video: a resolution change during a Hybrid read invalidates the snapshot", SnapshotDuringRecovery);
+        failures += Check("shutdown: no final write while an export is still running", BusyExport);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
         return failures;
@@ -91,6 +92,20 @@ internal static partial class LinuxSelfTest
             ring.Clear();
             dir.Delete();
         }
+    }
+
+    private static string? BusyExport()
+    {
+        if (!UpdateService.ExportSlot.Wait(0)) return "the test slot was unavailable";
+        try
+        {
+            if (UpdateService.ReserveFinalExport(TimeSpan.Zero))
+                return "two exports acquired the same slot";
+        }
+        finally { UpdateService.ExportSlot.Release(); }
+        if (!UpdateService.ReserveFinalExport(TimeSpan.Zero)) return "the slot stayed busy";
+        UpdateService.ExportSlot.Release();
+        return null;
     }
 
     private static string? FailedFirstBuildIsRetried()

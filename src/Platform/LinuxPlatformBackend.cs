@@ -261,7 +261,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
             // A clip that is being written gets finished, and no other one begins: what an export reads
             // is about to be taken down. Never given back.
-            UpdateService.ExportSlot.Wait(UpdateService.ExportWait);
+            if (!UpdateService.ReserveFinalExport(UpdateService.ExportWait))
+                return 1;
 
             audio?.PrintSampleAccounting();
 

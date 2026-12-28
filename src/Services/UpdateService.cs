@@ -76,6 +76,15 @@ internal static class UpdateService
     /// <summary>A long clip is written in seconds; an export that takes this long is not going to finish.</summary>
     internal static readonly TimeSpan ExportWait = TimeSpan.FromSeconds(60);
 
+    internal static bool ReserveFinalExport(TimeSpan timeout)
+    {
+        if (ExportSlot.Wait(timeout))
+            return true;
+
+        Console.WriteLine("Shutdown: another clip is still being written. Skipping the final export.");
+        return false;
+    }
+
     /// <summary>
     /// How long a download may go without a single byte. There is deliberately no limit on the whole:
     /// a slow line that keeps moving gets there in the end.
