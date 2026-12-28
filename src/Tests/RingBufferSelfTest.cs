@@ -41,6 +41,11 @@ internal static class RingBufferSelfTest
         failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
         failures += Check("spool: distinct NAL units can share a timestamp across tiers", SpoolEqualTimes);
         failures += Check("spool: the files are out of reach and go away by themselves", SpoolLeavesNothingBehind);
+        failures += Check("spool: later writes cannot extend the flush", SpoolDeadlineSelfTest.Watermark);
+        failures += Check("spool: timeout leaves writer ownership intact", SpoolDeadlineSelfTest.WriteTimeout);
+        failures += Check("spool: a stalled read returns the RAM snapshot", SpoolDeadlineSelfTest.ReadTimeout);
+        failures += Check("spool: reset invalidates a stalled read", SpoolDeadlineSelfTest.Reset);
+        failures += Check("spool: timed-out shutdown retains writer ownership", SpoolShutdownSelfTest.StalledWriter);
         failures += Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
         failures += Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
         failures += Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);

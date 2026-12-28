@@ -17,8 +17,8 @@ namespace Clippy;
 ///  1. Eviction is synchronous with removal. <see cref="Evict"/> is called by the ring while the
 ///     ring's own lock is held, so by the time a Slice returns, every packet no longer visible in
 ///     RAM has a sequence number. If admission failed, only packets after that gap can be exported.
-///  2. <see cref="Flush"/> waits for the queue to be fully written before a read, so ReadRange
-///     never misses a packet at the tail it is about to stitch onto the RAM head.
+///  2. A read enters the FIFO at that sequence under the same ring lock. Its deadline
+///     covers both the writes ahead of it and the disk read itself.
 ///
 /// A segment is a file this process keeps open and no other one can open, and the system deletes it
 /// together with the handle. That holds for a crash, a kill and a logoff too, where no code of ours
@@ -53,14 +53,11 @@ internal sealed class DiskSpooler : IDisposable
     // Also bound the overhead of many small NAL units.
     private const int MaxPendingPackets = 4096;
     private readonly int maxPendingBytes;
-    private readonly BlockingCollection<(long Sequence, StoredPacket Packet)> queue = new(MaxPendingPackets);
+    private readonly BlockingCollection<(long Sequence, StoredPacket? Packet, Request? Read)> queue = new(MaxPendingPackets + 1);
     private long enqueued, droppedThrough;
     private double lastEvicted = double.NegativeInfinity;
 
-    /// <summary>Guards the segments and the discard boundary.</summary>
-    private readonly object gate = new();
-
-    /// <summary><c>pending</c> = packets accepted but not yet written; <see cref="Flush"/> waits on it.</summary>
+    // Admission and completion only. Never held across disk access.
     private readonly object pendingGate = new();
     private int pending;
     private long queuedBytes, peakQueuedBytes, writtenBytes, writes;
@@ -170,21 +167,37 @@ internal sealed class DiskSpooler : IDisposable
         }
     }
 
-    /// <summary>
-    /// Receives a packet the RAM head just trimmed. Called by <see cref="RingBuffer"/> under the
-    /// ring's lock, so it must stay cheap and must not do I/O: bump the pending counter, enqueue,
-    /// and let the writer thread own the disk. If this spooler is shutting down the packet is
-    /// released here instead, so no rented buffer leaks.
-    /// </summary>
+    internal enum FlushResult { Complete, Failed, TimedOut }
+
+    // One FIFO fence is also the read request. Only the writer touches the
+    // segments, including Open, Read and Close. A stalled syscall can outlive
+    // the caller, but cannot tie up a ring lock or spawn a second worker.
+    private sealed class Request(long generation, double from, double to, long deadline)
+    {
+        public readonly long Generation = generation;
+        public readonly double From = from, To = to;
+        public readonly long Deadline = deadline;
+        public FlushResult? Status;
+        public List<StoredPacket>? Packets;
+    }
+
+    internal const int ExportWaitMs = 5000;
+    private long generation;
+    private Request? active;
+    private bool degraded;
+    private double lostUntil = double.NegativeInfinity;
+    internal bool Degraded { get { lock (pendingGate) return degraded; } }
+    internal double LostUntil { get { lock (pendingGate) return lostUntil; } }
+
     public void Evict(StoredPacket packet)
     {
         lock (pendingGate)
         {
-            lastEvicted = packet.CaptureClockSeconds;
             long sequence = ++enqueued;
+            lastEvicted = packet.CaptureClockSeconds;
             int bytes = packet.Data.Length;
-            if (!disposed && pending < MaxPendingPackets && bytes <= maxPendingBytes - queuedBytes &&
-                queue.TryAdd((sequence, packet)))
+            if (!disposed && lastEvicted > discardUpTo && pending < MaxPendingPackets &&
+                bytes <= maxPendingBytes - queuedBytes && queue.TryAdd((sequence, packet, null)))
             {
                 pending++;
                 queuedBytes += bytes;
@@ -192,79 +205,219 @@ internal sealed class DiskSpooler : IDisposable
                 return;
             }
 
-            droppedThrough = sequence;
+            if (!disposed)
+                Invalidate(degraded || lastEvicted > discardUpTo);
         }
         packet.Release();
     }
 
-    /// <summary>Blocks until every queued packet is in its segment. Export reads only after this.</summary>
-    public void Flush()
+    // Under pendingGate. Only the suffix after the last lost packet can be
+    // joined to RAM. An in-flight write cannot undo a newer reset.
+    private void Invalidate(bool failure)
+    {
+        droppedThrough = enqueued;
+        generation++;
+        if (failure)
+        {
+            degraded = true;
+            lostUntil = Math.Max(lostUntil, lastEvicted);
+        }
+        if (active != null) Monitor.PulseAll(pendingGate);
+    }
+
+    public void Reset(double discardBeforeTimestamp)
     {
         lock (pendingGate)
         {
-            while (pending > 0)
-                Monitor.Wait(pendingGate);
+            discardUpTo = Math.Max(discardUpTo, discardBeforeTimestamp);
+            Invalidate(false);
         }
     }
 
-    /// <summary>
-    /// Packets with capture time in [from, to], read back from the segments in time order.
-    /// Returns plain GC-owned arrays -- the same contract as <see cref="RingBuffer.Slice"/>: callers
-    /// must not release them, and nothing here returns buffers to the pool.
-    /// </summary>
-    public List<StoredPacket> ReadRange(double from, double to, long through = long.MaxValue)
+    // The marker follows precisely 'enqueued'. Packets after it belong to
+    // the RAM snapshot and never extend the wait. Reserve one queue slot
+    // for this marker even if the packet budget is exhausted.
+    private Request? BeginRead(double from, double to, long deadline)
     {
-        lock (gate)
-        {
-            long after;
-            lock (pendingGate) after = droppedThrough;
-            var result = new List<StoredPacket>(capacity: segments.Sum(s => s.Packets.Count));
-            foreach (var segment in segments)
-            {
-                if (segment.End < from || segment.Start > to)
-                    continue;
+        if (disposed || active != null) return null;
+        var request = new Request(generation, from, to, deadline);
+        if (!queue.TryAdd((enqueued, null, request))) return null;
+        return active = request;
+    }
 
+    private FlushResult Wait(Request? request)
+    {
+        if (request == null) return FlushResult.Failed;
+        lock (pendingGate)
+        {
+            while (active == request && !disposed && generation == request.Generation)
+            {
+                long left = request.Deadline - Environment.TickCount64;
+                if (left <= 0)
+                {
+                    degraded = true;
+                    return FlushResult.TimedOut;
+                }
+                Monitor.Wait(pendingGate, (int)Math.Min(int.MaxValue, left));
+            }
+            return disposed || request.Generation != generation ? FlushResult.Failed : request.Status ?? FlushResult.Failed;
+        }
+    }
+
+    internal FlushResult Flush(int timeoutMs = ExportWaitMs)
+    {
+        Request? request;
+        lock (pendingGate)
+            request = BeginRead(double.PositiveInfinity, double.NegativeInfinity, Environment.TickCount64 + timeoutMs);
+        return Wait(request);
+    }
+
+    internal List<StoredPacket> ReadRange(double from, double to)
+    {
+        Request? request;
+        lock (pendingGate)
+            request = BeginRead(from, to, Environment.TickCount64 + ExportWaitMs);
+        return Wait(request) == FlushResult.Complete ? request!.Packets! : [];
+    }
+
+    public static List<StoredPacket> SliceHybrid(RingBuffer ring, DiskSpooler? spool, double from, double to) =>
+        SliceHybrid(ring, spool, from, to, Environment.TickCount64 + ExportWaitMs, out _);
+
+    internal static List<StoredPacket> SliceHybrid(RingBuffer ring, DiskSpooler? spool, double from, double to,
+        long deadline, out FlushResult status)
+    {
+        status = FlushResult.Complete;
+        if (spool is null) return ring.Slice(from, to);
+
+        Request? request;
+        List<StoredPacket> head;
+        using (new RingBuffer.SnapshotGate(ring))
+        {
+            head = ring.Slice(from, to);
+            lock (spool.pendingGate)
+            {
+                if (spool.lastEvicted < from) return head;
+                request = spool.BeginRead(from, to, deadline);
+            }
+        }
+
+        status = spool.Wait(request);
+        if (status != FlushResult.Complete) return head;
+        var tail = request!.Packets!;
+        tail.AddRange(head);
+        return tail;
+    }
+
+    private void WriteLoop()
+    {
+        try
+        {
+            long discarded = 0;
+            foreach (var (sequence, packet, request) in queue.GetConsumingEnumerable())
+            {
                 try
                 {
-                    Read(segment, from, to, after, through, result);
+                    long after;
+                    lock (pendingGate)
+                    {
+                        if (disposed) continue;
+                        after = droppedThrough;
+                    }
+                    if (discarded != after)
+                    {
+                        DropSegments();
+                        discarded = after;
+                    }
+                    if (request != null)
+                    {
+                        Serve(request, sequence, after);
+                    }
+                    else if (sequence > after)
+                    {
+                        Write(sequence, packet!);
+                        lock (pendingGate)
+                        {
+                            if (sequence > droppedThrough)
+                                degraded = writeErrorLogged = false;
+                        }
+                    }
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                catch (Exception ex)
                 {
-                    // A clip has to run on without a hole up to now, so what lies before the one that
-                    // just appeared is of no use either.
-                    Console.WriteLine($"Spool [{streamName}]: disk read failed ({ex.GetType().Name}: {ex.Message}).");
-                    result.Clear();
+                    lock (pendingGate)
+                    {
+                        if (!disposed && sequence > droppedThrough)
+                        {
+                            discardUpTo = Math.Max(discardUpTo, (packet?.CaptureClockSeconds ?? lastEvicted) + RetrySeconds);
+                            Invalidate(true);
+                        }
+                    }
+                    DropSegments();
+                    if (!writeErrorLogged)
+                    {
+                        writeErrorLogged = true;
+                        UpdateService.LogDiagnostic($"Spool [{streamName}]: disk I/O failed ({ex.GetType().Name}: {ex.Message}). " +
+                            "Clips may be shorter until the disk takes data again.");
+                    }
+                }
+                finally
+                {
+                    packet?.Release();
+                    lock (pendingGate)
+                    {
+                        if (packet != null)
+                        {
+                            pending--;
+                            queuedBytes -= packet.Data.Length;
+                        }
+                        else
+                        {
+                            request!.Status ??= FlushResult.Failed;
+                            active = null;
+                            Monitor.PulseAll(pendingGate);
+                        }
+                    }
                 }
             }
-
-            return result;
+        }
+        finally
+        {
+            DropSegments();
+            lock (pendingGate) queue.Dispose();
         }
     }
 
-    /// <summary>
-    /// Drops the entire tail. Used when the video pipeline restarts after a resolution change:
-    /// packets encoded at the old size cannot be muxed into a clip written with the new SPS/PPS,
-    /// exactly why the ring itself is cleared there. Packets up to
-    /// <paramref name="discardBeforeTimestamp"/> are discarded even if they arrive only later.
-    /// </summary>
-    public void Reset(double discardBeforeTimestamp)
+    internal Action? BeforeReadForTest { get; set; }
+
+    private void Serve(Request request, long through, long after)
     {
-        lock (gate)
+        if (through != 0 && through <= after) return;
+        lock (pendingGate)
+            if (request.Generation != generation) return;
+
+        List<StoredPacket> result = [];
+        if (request.From <= request.To)
         {
-            discardUpTo = Math.Max(discardUpTo, discardBeforeTimestamp);
-
-            while (queue.TryTake(out var stale))
+            foreach (var segment in segments)
             {
-                stale.Packet.Release();
-                lock (pendingGate)
-                {
-                    pending--;
-                    queuedBytes -= stale.Packet.Data.Length;
-                    Monitor.PulseAll(pendingGate);
-                }
+                if (segment.End < request.From || segment.Start > request.To) continue;
+                if (Environment.TickCount64 >= request.Deadline) break;
+                BeforeReadForTest?.Invoke();
+                Read(segment, request, through, result);
             }
+        }
 
-            DropSegments();
+        lock (pendingGate)
+        {
+            if (disposed || request.Generation != generation) return;
+            if (Environment.TickCount64 >= request.Deadline)
+            {
+                degraded = true;
+                request.Status = FlushResult.TimedOut;
+                return;
+            }
+            request.Packets = result;
+            request.Status = FlushResult.Complete;
         }
     }
 
@@ -275,100 +428,28 @@ internal sealed class DiskSpooler : IDisposable
         segments.Clear();
     }
 
-    /// <summary>
-    /// Capture the last eviction number under the same lock as the RAM snapshot. Packets
-    /// evicted afterwards are already in that copy, even if the writer beats us to the disk.
-    /// Different NAL units can have identical timestamps, lengths and keyframe flags.
-    /// </summary>
-    public static List<StoredPacket> SliceHybrid(RingBuffer ring, DiskSpooler? spool, double from, double to)
-    {
-        if (spool is null)
-            return ring.Slice(from, to);
-
-        List<StoredPacket> head;
-        long through;
-        using (new RingBuffer.SnapshotGate(ring))
-        {
-            head = ring.Slice(from, to);
-            lock (spool.pendingGate)
-            {
-                if (spool.lastEvicted < from)
-                    return head;
-                through = spool.enqueued;
-            }
-        }
-
-        spool.Flush();
-        var tail = spool.ReadRange(from, to, through);
-        tail.AddRange(head);
-        return tail;
-    }
-
-    private void WriteLoop()
-    {
-        foreach (var (sequence, packet) in queue.GetConsumingEnumerable())
-        {
-            try
-            {
-                Write(sequence, packet);
-            }
-            catch (Exception ex)
-            {
-                // Mostly a full disk. A packet is missing now, and a clip across the hole would show
-                // one frozen picture for as long as it is. So the tail starts over: clips are shorter
-                // for a while, but whole, and a full disk gets its space back.
-                Reset(packet.CaptureClockSeconds + RetrySeconds);
-                if (!writeErrorLogged)
-                {
-                    writeErrorLogged = true;
-                    UpdateService.LogDiagnostic(
-                        $"Spool [{streamName}]: disk write failed ({ex.GetType().Name}: {ex.Message}); " +
-                        "clips reach back only as far as the memory does until the disk takes data again.");
-                }
-            }
-            finally
-            {
-                packet.Release();
-                lock (pendingGate)
-                {
-                    pending--;
-                    queuedBytes -= packet.Data.Length;
-                    Monitor.PulseAll(pendingGate);
-                }
-            }
-        }
-    }
-
     private void Write(long sequence, StoredPacket packet)
     {
-        lock (gate)
+        var t = packet.CaptureClockSeconds;
+        if (segments.Count == 0 || t - segments[^1].Start >= segmentSeconds)
+            segments.Add(new Segment(OpenFile(), t));
+        var segment = segments[^1];
+        RandomAccess.Write(segment.File, packet.Span, segment.Length);
+        segment.Packets.Add((t, packet.Length, packet.IsKeyframe, sequence));
+        segment.Length += packet.Length;
+        if (ReplayProfile.Enabled)
         {
-            var t = packet.CaptureClockSeconds;
-            if (t <= discardUpTo)
-                return; // a pipeline that no longer exists, or a disk that just failed
-
-            if (segments.Count == 0 || t - segments[^1].Start >= segmentSeconds)
-                segments.Add(new Segment(OpenFile(), t));
-
-            var segment = segments[^1];
-            RandomAccess.Write(segment.File, packet.Span, segment.Length);
-            segment.Packets.Add((t, packet.Length, packet.IsKeyframe, sequence));
-            segment.Length += packet.Length;
-            if (ReplayProfile.Enabled)
-            {
-                Interlocked.Add(ref writtenBytes, packet.Length);
-                Interlocked.Increment(ref writes);
-            }
-
-            // Whole segments that fell out of the combined RAM + disk history go, except the one being
-            // written. Keeping a little extra only costs temp space; cutting a segment would mean
-            // rewriting it.
-            var cutoff = t - maxHistorySeconds();
-            while (segments.Count > 1 && segments[0].End < cutoff)
-            {
-                segments[0].File.Dispose();
-                segments.RemoveAt(0);
-            }
+            Interlocked.Add(ref writtenBytes, packet.Length);
+            Interlocked.Increment(ref writes);
+        }
+        // Whole segments that fell out of the combined RAM + disk history go, except the one being
+        // written. Keeping a little extra only costs temp space; cutting a segment would mean
+        // rewriting it.
+        var cutoff = t - maxHistorySeconds();
+        while (segments.Count > 1 && segments[0].End < cutoff)
+        {
+            segments[0].File.Dispose();
+            segments.RemoveAt(0);
         }
     }
 
@@ -380,19 +461,27 @@ internal sealed class DiskSpooler : IDisposable
 
         // Only Windows deletes with the handle whatever happens; elsewhere .NET does it itself, and only
         // on Dispose. But there a file can lose its name while it is open.
-        if (!OperatingSystem.IsWindows())
-            File.Delete(path);
-        return file;
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+                File.Delete(path);
+            return file;
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
     }
 
-    private static void Read(Segment segment, double from, double to, long after, long through, List<StoredPacket> result)
+    private static void Read(Segment segment, Request request, long through, List<StoredPacket> result)
     {
         var offset = 0L;
         foreach (var (time, length, isKeyframe, sequence) in segment.Packets)
         {
-            if (sequence > through)
+            if (sequence > through || Environment.TickCount64 >= request.Deadline)
                 break;
-            if (sequence > after && time >= from && time <= to)
+            if (time >= request.From && time <= request.To)
             {
                 var payload = new byte[length];
                 if (RandomAccess.Read(segment.File, payload, offset) < length)
@@ -404,23 +493,26 @@ internal sealed class DiskSpooler : IDisposable
         }
     }
 
-    public void Dispose()
+    internal bool Stop(TimeSpan timeout)
     {
         lock (pendingGate)
         {
-            if (disposed)
-                return;
-            disposed = true;
-            queue.CompleteAdding();
+            if (!disposed)
+            {
+                disposed = true;
+                queue.CompleteAdding();
+                Monitor.PulseAll(pendingGate);
+            }
         }
-        writerThread.Join(TimeSpan.FromSeconds(10));
+        // A timeout cannot cancel synchronous I/O. The background writer
+        // still owns its packet, queue and handles until its finally runs.
+        return writerThread.Join(timeout);
+    }
 
-        lock (gate)
-        {
-            DropSegments();
-        }
-
-        queue.Dispose();
+    public void Dispose()
+    {
+        lock (pendingGate)
+            if (disposed) return;
+        Stop(TimeSpan.FromSeconds(1));
     }
 }
-
