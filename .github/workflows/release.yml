@@ -388,9 +388,9 @@ jobs:
           body: |
             - Reduced CPU work when measuring peak audio levels on Windows using SIMD where available.
             - Added regression checks for silence, clipping-range peaks and partial blocks.
-            - Recording settings, audio timing, Direct NVENC idle pacing and Linux capture remain unchanged.
+            - Preserved recording settings, audio timing, Direct NVENC idle pacing and Linux capture behavior.
 
-            On a Ryzen 5 2600, the peak calculation alone ran about four times as fast in isolated tests. Overall recorder CPU usage varied with system load.
+            On a Ryzen 5 2600, the peak calculation alone ran approximately four times as fast in isolated tests. Overall recorder CPU usage varies with system load.
 
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
