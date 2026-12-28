@@ -16,7 +16,7 @@ namespace Clippy;
 ///
 ///  1. Eviction is synchronous with removal. <see cref="Evict"/> is called by the ring while the
 ///     ring's own lock is held, so by the time a Slice returns, every packet no longer visible in
-///     RAM is already in this spooler's queue. A packet can therefore never be in neither tier.
+///     RAM has a sequence number. If admission failed, only packets after that gap can be exported.
 ///  2. <see cref="Flush"/> waits for the queue to be fully written before a read, so ReadRange
 ///     never misses a packet at the tail it is about to stitch onto the RAM head.
 ///
@@ -48,9 +48,13 @@ internal sealed class DiskSpooler : IDisposable
     private readonly Func<double> maxHistorySeconds;
     private readonly double segmentSeconds;
 
-    /// <summary>Evicted packets awaiting disk. Ownership travels with the packet.</summary>
-    private readonly BlockingCollection<(long Sequence, StoredPacket Packet)> queue = new();
-    private long enqueued;
+    // At 50 Mbps the video allowance covers about 2.7 s of payload. Reserve
+    // audio separately so the two writers together retain at most 17 MiB.
+    // Also bound the overhead of many small NAL units.
+    private const int MaxPendingPackets = 4096;
+    private readonly int maxPendingBytes;
+    private readonly BlockingCollection<(long Sequence, StoredPacket Packet)> queue = new(MaxPendingPackets);
+    private long enqueued, droppedThrough;
     private double lastEvicted = double.NegativeInfinity;
 
     /// <summary>Guards the segments and the discard boundary.</summary>
@@ -69,7 +73,7 @@ internal sealed class DiskSpooler : IDisposable
     private readonly List<Segment> segments = [];
     private double discardUpTo = double.NegativeInfinity;
     private bool writeErrorLogged;
-    private volatile bool disposed;
+    private bool disposed;
 
     private readonly Thread writerThread;
 
@@ -115,6 +119,7 @@ internal sealed class DiskSpooler : IDisposable
         double segmentSeconds = SegmentSeconds)
     {
         this.streamName = streamName;
+        maxPendingBytes = (streamName == "audio" ? 1 : 16) * 1024 * 1024;
         this.maxHistorySeconds = maxHistorySeconds;
         this.segmentSeconds = segmentSeconds;
         this.directory = directory ?? RootDirectory;
@@ -173,39 +178,23 @@ internal sealed class DiskSpooler : IDisposable
     /// </summary>
     public void Evict(StoredPacket packet)
     {
-        if (disposed)
-        {
-            packet.Release();
-            return;
-        }
-
         lock (pendingGate)
         {
-            pending++;
-            if (ReplayProfile.Enabled)
-            {
-                queuedBytes += packet.Data.LongLength;
-                peakQueuedBytes = Math.Max(peakQueuedBytes, queuedBytes);
-            }
-        }
-
-        try
-        {
             lastEvicted = packet.CaptureClockSeconds;
-            queue.Add((++enqueued, packet));
-        }
-        catch (InvalidOperationException)
-        {
-            // CompleteAdding won the race: the recorder is shutting down and the tail is no longer
-            // needed. Return the buffer rather than leaking it.
-            packet.Release();
-            lock (pendingGate)
+            long sequence = ++enqueued;
+            int bytes = packet.Data.Length;
+            if (!disposed && pending < MaxPendingPackets && bytes <= maxPendingBytes - queuedBytes &&
+                queue.TryAdd((sequence, packet)))
             {
-                pending--;
-                if (ReplayProfile.Enabled) queuedBytes -= packet.Data.LongLength;
-                Monitor.PulseAll(pendingGate);
+                pending++;
+                queuedBytes += bytes;
+                peakQueuedBytes = Math.Max(peakQueuedBytes, queuedBytes);
+                return;
             }
+
+            droppedThrough = sequence;
         }
+        packet.Release();
     }
 
     /// <summary>Blocks until every queued packet is in its segment. Export reads only after this.</summary>
@@ -227,6 +216,8 @@ internal sealed class DiskSpooler : IDisposable
     {
         lock (gate)
         {
+            long after;
+            lock (pendingGate) after = droppedThrough;
             var result = new List<StoredPacket>(capacity: segments.Sum(s => s.Packets.Count));
             foreach (var segment in segments)
             {
@@ -235,7 +226,7 @@ internal sealed class DiskSpooler : IDisposable
 
                 try
                 {
-                    Read(segment, from, to, through, result);
+                    Read(segment, from, to, after, through, result);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -268,7 +259,7 @@ internal sealed class DiskSpooler : IDisposable
                 lock (pendingGate)
                 {
                     pending--;
-                    if (ReplayProfile.Enabled) queuedBytes -= stale.Packet.Data.LongLength;
+                    queuedBytes -= stale.Packet.Data.Length;
                     Monitor.PulseAll(pendingGate);
                 }
             }
@@ -299,9 +290,12 @@ internal sealed class DiskSpooler : IDisposable
         using (new RingBuffer.SnapshotGate(ring))
         {
             head = ring.Slice(from, to);
-            if (spool.lastEvicted < from)
-                return head;
-            through = spool.enqueued;
+            lock (spool.pendingGate)
+            {
+                if (spool.lastEvicted < from)
+                    return head;
+                through = spool.enqueued;
+            }
         }
 
         spool.Flush();
@@ -338,7 +332,7 @@ internal sealed class DiskSpooler : IDisposable
                 lock (pendingGate)
                 {
                     pending--;
-                    if (ReplayProfile.Enabled) queuedBytes -= packet.Data.LongLength;
+                    queuedBytes -= packet.Data.Length;
                     Monitor.PulseAll(pendingGate);
                 }
             }
@@ -391,14 +385,14 @@ internal sealed class DiskSpooler : IDisposable
         return file;
     }
 
-    private static void Read(Segment segment, double from, double to, long through, List<StoredPacket> result)
+    private static void Read(Segment segment, double from, double to, long after, long through, List<StoredPacket> result)
     {
         var offset = 0L;
         foreach (var (time, length, isKeyframe, sequence) in segment.Packets)
         {
             if (sequence > through)
                 break;
-            if (time >= from && time <= to)
+            if (sequence > after && time >= from && time <= to)
             {
                 var payload = new byte[length];
                 if (RandomAccess.Read(segment.File, payload, offset) < length)
@@ -412,11 +406,13 @@ internal sealed class DiskSpooler : IDisposable
 
     public void Dispose()
     {
-        if (disposed)
-            return;
-
-        disposed = true;
-        queue.CompleteAdding();
+        lock (pendingGate)
+        {
+            if (disposed)
+                return;
+            disposed = true;
+            queue.CompleteAdding();
+        }
         writerThread.Join(TimeSpan.FromSeconds(10));
 
         lock (gate)

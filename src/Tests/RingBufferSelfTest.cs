@@ -31,6 +31,7 @@ internal static class RingBufferSelfTest
         failures += Check("replay: one memory budget, VBR spikes and oversized packets", ReplayBudget);
         failures += Check("replay: concurrent capture cannot overwrite snapshots", ReplayConcurrency);
         failures += Check("spool: cleanup keeps clips and unrelated files", SpoolCleanup);
+        failures += Check("spool: stalled writes, oversized packets and overflow bound the continuous tail", SpoolQueueLimits);
         failures += Check("buffer: oldest and newest time read during pushes", ConcurrentPushAndTimes);
         failures += Check("pool: fine-grained buckets minimize slack and reuse buffers", PacketBufferPoolReuseAndSlack);
         failures += Check("pool: trim drops cached buffers", PacketBufferPoolTrim);
@@ -899,6 +900,65 @@ internal static class RingBufferSelfTest
                 return "pool padding leaked past Length into the slice";
         }
 
+        return null;
+    }
+
+    private static string? SpoolQueueLimits()
+    {
+        const int mib = 1024 * 1024;
+        foreach (var (track, count, size) in new[] { ("audio", 2, mib / 2), ("video", 2, 8 * mib), ("video", 4096, 512) })
+        {
+            var dir = TestSpoolDirectory();
+            using var entered = new ManualResetEventSlim();
+            using var resume = new ManualResetEventSlim();
+            PacketBufferPool.Trim();
+            try
+            {
+                using var spool = new DiskSpooler(track, () =>
+                {
+                    entered.Set();
+                    resume.Wait(TimeSpan.FromSeconds(5));
+                    return 190;
+                }, dir);
+                try
+                {
+                    if (track == "audio")
+                    {
+                        var oversized = Rented(mib + 1);
+                        spool.Evict(new StoredPacket(oversized, 1, 0, true));
+                        if (spool.Profile.Peak != 0 || !ReferenceEquals(oversized, Rented(mib + 1)))
+                            return "oversized packet queued or leaked";
+                    }
+
+                    // A single payload byte in each array. The first array is in flight.
+                    spool.Evict(new StoredPacket(Rented(size), 1, 1, true));
+                    if (!entered.Wait(TimeSpan.FromSeconds(5))) return "writer did not start";
+                    for (int i = 1; i < count; i++)
+                        spool.Evict(new StoredPacket(Rented(size), 1, 1, true));
+                    var rejected = Rented(64);
+                    spool.Evict(new StoredPacket(rejected, 1, 1, true));
+                    var profile = spool.Profile;
+                    if (profile.Pending != count * size || profile.Peak != profile.Pending)
+                        return $"{track}: pending {profile.Pending}, peak {profile.Peak}, expected {count * size}";
+                    if (!ReferenceEquals(rejected, Rented(64)) || ReferenceEquals(rejected, Rented(64)))
+                        return $"{track}: rejected packet was not returned exactly once";
+                }
+                finally { resume.Set(); }
+
+                spool.Flush();
+                if (spool.Profile.Pending != 0 || spool.ReadRange(0, 100).Count != 0)
+                    return $"{track}: stale history or queued bytes after overflow";
+                spool.Evict(new StoredPacket(Rented(64), 1, 1, true));
+                spool.Flush();
+                if (spool.ReadRange(0, 100).Count != 1)
+                    return $"{track}: expected only the packet after the gap, despite identical timestamps";
+            }
+            finally
+            {
+                TryDelete(dir);
+                PacketBufferPool.Trim();
+            }
+        }
         return null;
     }
 
