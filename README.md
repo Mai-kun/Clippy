@@ -20,6 +20,7 @@ Most modern game recorders (Medal, Outplayed) are built on Electron: 300–500 M
 
 * 🚀 **Direct NVENC on Windows** — Clippy passes the desktop texture from `Windows.Graphics.Capture` to NVENC in GPU memory.
 * **Idle recording on Windows** — Direct NVENC targets 30 repeats per second after one second without new desktop frames. The first new frame restores normal pacing. [Measurements and limitations](docs/idle-v1.15.0.md)
+* **Audio levels on Windows** — Clippy uses SIMD when available to measure peak levels without modifying the audio samples. [CPU, audio and memory measurements](docs/cpu-audio-memory-optimization.md)
 * 📦 **Tiny footprint (~8 MB):** a fully native executable (Native AOT) with no .NET Runtime requirement. The release archive weighs about 4 MB.
 * 🧠 **Only RAM by default.** Clippy keeps replay history in memory without writing temporary video or audio files. Choose **Hybrid (RAM + SSD)** in the tray to use less RAM.
 * 🎬 **Hardware HEVC (H.265) out of the box:** a three-minute clip weighs 110–140 MB at the default 6 Mbps, and about half of that at 3 Mbps.
