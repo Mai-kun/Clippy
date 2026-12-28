@@ -29,16 +29,40 @@ internal static class ClipBuilder
             if (video.TryCopyReplay(audio, from, to) is { } saved)
                 return saved;
             using (new RingBuffer.SnapshotGate(video))
-                return Snapshot();
+                return Ram();
         }
-        return Snapshot();
 
-        (List<StoredPacket>, List<StoredPacket>) Snapshot()
+        // A failed read on either track invalidates the pair. In particular,
+        // never pad a long video with minutes of silence when only AAC failed.
+        if (videoSpool?.Degraded == true || audioSpool?.Degraded == true)
+            return Ram();
+        long deadline = Environment.TickCount64 + DiskSpooler.ExportWaitMs;
+        var pictures = SliceFromKeyframe(video, videoSpool, from, to, deadline);
+        if (pictures is null) return Ram();
+        if (pictures.Count == 0) return ([], []);
+        var sound = DiskSpooler.SliceHybrid(audio, audioSpool, pictures[0].CaptureClockSeconds, to, deadline, out var status);
+        return status == DiskSpooler.FlushResult.Complete ? Align(pictures, sound) : Ram();
+
+        (List<StoredPacket>, List<StoredPacket>) Ram()
         {
-            var pictures = SliceFromKeyframe(video, videoSpool, from, to);
-            if (pictures.Count == 0)
-                return (pictures, []);
-            return (pictures, DiskSpooler.SliceHybrid(audio, audioSpool, pictures[0].CaptureClockSeconds, to));
+            var head = video.SliceFromKeyframe(from, to, allowShorter: true);
+            return head.Count == 0 ? ([], []) : Align(head, audio.Slice(head[0].CaptureClockSeconds, to));
+        }
+
+        (List<StoredPacket>, List<StoredPacket>) Align(List<StoredPacket> v, List<StoredPacket> a)
+        {
+            // After recovery both writers may be healthy but have different
+            // histories. Keep only a decodable suffix beyond the latest gap.
+            var lost = Math.Max(videoSpool?.LostUntil ?? double.NegativeInfinity,
+                                audioSpool?.LostUntil ?? double.NegativeInfinity);
+            if (v[0].CaptureClockSeconds <= lost)
+            {
+                var start = v.FindIndex(p => p.IsKeyframe && p.CaptureClockSeconds > lost);
+                if (start < 0) return ([], []);
+                v.RemoveRange(0, start);
+                a.RemoveAll(p => p.CaptureClockSeconds < v[0].CaptureClockSeconds);
+            }
+            return (v, a);
         }
     }
 
@@ -47,7 +71,7 @@ internal static class ClipBuilder
     /// keyframe up to then, as nothing behind one can be decoded without it. A clip is that much longer
     /// than asked for, and only shorter when the history is.
     /// </summary>
-    public static List<StoredPacket> SliceFromKeyframe(RingBuffer ring, DiskSpooler? spool, double from, double to)
+    private static List<StoredPacket>? SliceFromKeyframe(RingBuffer ring, DiskSpooler? spool, double from, double to, long deadline)
     {
         var head = ring.SliceFromKeyframe(from, to, allowShorter: spool is null);
         if (spool is null || head.Count > 0)
@@ -57,14 +81,19 @@ internal static class ClipBuilder
         // on a still screen.
         for (var reach = 2.0; ; reach *= 5)
         {
-            var packets = DiskSpooler.SliceHybrid(ring, spool, from - reach, to);
+            if (Environment.TickCount64 >= deadline) return null;
+            var packets = DiskSpooler.SliceHybrid(ring, spool, from - reach, to, deadline, out var status);
+            if (status != DiskSpooler.FlushResult.Complete) return null;
             var start = packets.FindLastIndex(p => p.IsKeyframe && p.CaptureClockSeconds <= from);
-            if (start > 0)
-                packets.RemoveRange(0, start);
-
-            // No picture at all in front of the start means that the history begins later.
-            if (start >= 0 || packets.Count == 0 || packets[0].CaptureClockSeconds > from || reach > from)
-                return packets;
+            if (start < 0)
+            {
+                if (packets.Count > 0 && packets[0].CaptureClockSeconds <= from && reach <= from)
+                    continue;
+                start = packets.FindIndex(p => p.IsKeyframe);
+                if (start < 0) return [];
+            }
+            if (start > 0) packets.RemoveRange(0, start);
+            return packets;
         }
     }
 

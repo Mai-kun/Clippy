@@ -25,6 +25,7 @@ internal static class ClipBuilderSelfTest
         failures += Check("clip: never shorter than asked for while the history holds more", NeverTooShort);
         failures += Check("clip: starts with a keyframe, and loses nothing behind it", StartsWithKeyframe);
         failures += Check("clip: Only RAM preserves equal-time NAL order and audio alignment", ReplaySnapshot);
+        failures += Check("clip: failed audio reads shorten both tracks through recovery", HybridReadFailure);
         failures += Check("clip: HEVC pictures are told from the other units", HevcPictures);
         failures += Check("clip: sound from before the first picture is dropped", EarlySound);
         failures += Check("clip: a late start of the sound is filled with silence", LateSound);
@@ -50,12 +51,13 @@ internal static class ClipBuilderSelfTest
             {
                 using var spool = new DiskSpooler("clip", maxHistorySeconds: 190, directory: directory);
                 var ring = new RingBuffer(maxSeconds: 32, isVideo: true) { OnEvicted = spool.Evict };
+                var audio = new RingBuffer(maxSeconds: 32, isVideo: false);
                 for (var i = 0; i < 1500; i++)
                     ring.Push([(byte)(i % keyframeEvery == 0 ? 0x65 : 0x41), (byte)i], 100 + (i / 10.0), i % keyframeEvery == 0);
 
                 foreach (var seconds in (int[])[5, 30, 31, 60, 120, 149, 200])
                 {
-                    var clip = ClipBuilder.SliceFromKeyframe(ring, spool, 249.95 - seconds, 250);
+                    var clip = ClipBuilder.SliceReplay(ring, audio, spool, null, 249.95 - seconds, 250).Video;
                     var first = Math.Max(0, 1499 - (10 * seconds)) / keyframeEvery * keyframeEvery;
                     if (clip.Count != 1500 - first || !clip[0].IsKeyframe || Math.Abs(clip[0].CaptureClockSeconds - 100 - (first / 10.0)) > 1e-9)
                         return $"{seconds} s with a keyframe every {keyframeEvery} pictures: {clip.Count} pictures from " +
@@ -66,12 +68,69 @@ internal static class ClipBuilderSelfTest
             }
 
             var empty = new RingBuffer(maxSeconds: 32, isVideo: true);
-            return ClipBuilder.SliceFromKeyframe(empty, null, 100, 130).Count == 0 ? null : "packets out of nowhere";
+            return ClipBuilder.SliceReplay(empty, new RingBuffer(32, false), null, null, 100, 130).Video.Count == 0
+                ? null : "packets out of nowhere";
         }
         finally
         {
             if (Directory.Exists(directory))
                 Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static string? HybridReadFailure()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-hybrid-");
+        var logs = LogPaths.LogsDirectory;
+        try
+        {
+            LogPaths.LogsDirectory = folder.FullName;
+            var config = new ClippyConfig { BufferStorageMode = "hybrid" };
+            var (video, audio, vs, ads) = RingBuffer.CreateReplay(config, null, 3, directory: folder.FullName);
+            using var videoSpool = vs!;
+            using var audioSpool = ads!;
+
+            void Capture(int first, int last, bool keys = true)
+            {
+                for (int i = first; i <= last; i++)
+                {
+                    video.Push([(byte)i], i, keys && i % 2 == 0);
+                    audio.Push([(byte)i], i, true);
+                }
+            }
+
+            bool Aligned(int first, int last)
+            {
+                var (v, a) = ClipBuilder.SliceReplay(video, audio, vs, ads, 0, last);
+                var expected = Enumerable.Range(first, last - first + 1);
+                return v.Count > 0 && v[0].IsKeyframe && v.Select(p => (int)p.Span[0]).SequenceEqual(expected)
+                    && a.Select(p => (int)p.Span[0]).SequenceEqual(expected);
+            }
+
+            Capture(0, 12);
+            audioSpool.BeforeReadForTest = () => throw new UnauthorizedAccessException("injected read failure");
+            if (!Aligned(10, 12) || !audioSpool.Degraded || videoSpool.Degraded)
+                return "video history from disk was mixed with the audio RAM head";
+
+            audioSpool.BeforeReadForTest = null;
+            Capture(13, 16, keys: false);
+            var unavailable = ClipBuilder.SliceReplay(video, audio, vs, ads, 0, 16);
+            if (unavailable.Video.Count != 0 || unavailable.Audio.Count != 0)
+                return "a degraded clip without a keyframe was accepted";
+
+            // At 12 s the newest evicted AAC packet was at 8 s. The retry
+            // starts after 38 s and the first usable keyframe is at 40 s.
+            Capture(17, 45);
+            if (!SpinWait.SpinUntil(() => !audioSpool.Degraded, 5000) || !Aligned(40, 45))
+                return "recovery did not retain the common continuous suffix";
+            video.Clear();
+            audio.Clear();
+            return null;
+        }
+        finally
+        {
+            LogPaths.LogsDirectory = logs;
+            folder.Delete(recursive: true);
         }
     }
 
