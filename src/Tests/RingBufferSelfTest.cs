@@ -46,6 +46,7 @@ internal static class RingBufferSelfTest
         failures += Check("spool: a stalled read returns the RAM snapshot", SpoolDeadlineSelfTest.ReadTimeout);
         failures += Check("spool: reset invalidates a stalled read", SpoolDeadlineSelfTest.Reset);
         failures += Check("spool: timed-out shutdown retains writer ownership", SpoolShutdownSelfTest.StalledWriter);
+        failures += Check("spool: unavailable directory respects retry cooldown and restores a continuous tail", SpoolFaultSelfTest.UnavailableDirectory);
         failures += Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
         failures += Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
         failures += Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);
