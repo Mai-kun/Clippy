@@ -222,7 +222,13 @@ internal sealed class DiskSpooler : IDisposable
             degraded = true;
             lostUntil = Math.Max(lostUntil, lastEvicted);
         }
-        if (active != null) Monitor.PulseAll(pendingGate);
+        // A cancelled marker may still be in the bounded FIFO or inside
+        // a native read. It must not reject a request for the new history.
+        if (active != null)
+        {
+            active = null;
+            Monitor.PulseAll(pendingGate);
+        }
     }
 
     public void Reset(double discardBeforeTimestamp)
@@ -297,6 +303,11 @@ internal sealed class DiskSpooler : IDisposable
             lock (spool.pendingGate)
             {
                 if (spool.lastEvicted < from) return head;
+                if (spool.enqueued <= spool.droppedThrough)
+                {
+                    status = FlushResult.Failed;
+                    return head;
+                }
                 request = spool.BeginRead(from, to, deadline);
             }
         }
@@ -373,7 +384,7 @@ internal sealed class DiskSpooler : IDisposable
                         else
                         {
                             request!.Status ??= FlushResult.Failed;
-                            active = null;
+                            if (active == request) active = null;
                             Monitor.PulseAll(pendingGate);
                         }
                     }

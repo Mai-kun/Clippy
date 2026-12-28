@@ -96,6 +96,14 @@ internal static class SpoolDeadlineSelfTest
                 if (!export.Wait(3000) || release.IsSet)
                     return "export, eviction or reset waited for the reader";
                 var (packets, status) = export.Result;
+                if (reset)
+                {
+                    // The retired request is still in the OS read. The new
+                    // generation must wait for its own data, not fail as busy.
+                    spool.Evict(Packet(5));
+                    if (spool.Flush(100) != DiskSpooler.FlushResult.TimedOut)
+                        return "retired read refused the next generation";
+                }
                 var expected = reset ? DiskSpooler.FlushResult.Failed : DiskSpooler.FlushResult.TimedOut;
                 return status == expected && packets.Count == 1 && packets[0].Span[0] == 2
                     ? null : $"expected {expected} and the RAM snapshot, got {status} and {packets.Count} packets";
