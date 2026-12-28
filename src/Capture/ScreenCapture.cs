@@ -597,7 +597,8 @@ internal sealed partial class ScreenCapture : IDisposable
             // is about to be taken down. Never given back.
             if (tray is not null)
                 tray.saveClip = null;
-            UpdateService.ExportSlot.Wait(UpdateService.ExportWait);
+            if (!ReserveFinalExport(UpdateService.ExportWait))
+                return 1;
 
             // The file is cut from the rings, so what the encoders still hold has to be in there first.
             StopEncoders();
@@ -643,6 +644,15 @@ internal sealed partial class ScreenCapture : IDisposable
         }
 
         return exitCode;
+    }
+
+    internal static bool ReserveFinalExport(TimeSpan timeout)
+    {
+        if (UpdateService.ExportSlot.Wait(timeout))
+            return true;
+
+        Console.WriteLine("Shutdown: another clip is still being written. Skipping the final export.");
+        return false;
     }
 
     /// <summary>

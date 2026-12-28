@@ -169,9 +169,11 @@ private static void FolderPickerApartment()
             throw new InvalidOperationException("the export did not start");
         if (UpdateService.ExportSlot.Wait(50))
             throw new InvalidOperationException("an update could exit while a clip was being written");
+        if (ScreenCapture.ReserveFinalExport(TimeSpan.Zero))
+            throw new InvalidOperationException("the final export could start while another clip was being written");
 
         finish.Set();
-        if (!UpdateService.ExportSlot.Wait(5000))
+        if (!ScreenCapture.ReserveFinalExport(TimeSpan.FromSeconds(5)))
             throw new InvalidOperationException("the slot was not given back after the export");
 
         hotkeys.OnKey(down, f8, 2000);
