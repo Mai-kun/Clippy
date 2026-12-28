@@ -102,13 +102,15 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 
 ### Disk-space guard
 
-The clips folder is protected from filling your drive: **Clips Storage Limit** in the tray or `MaxClipsFolderSizeGB` in the config.
+Before writing a clip, Clippy checks the destination for enough space to hold the video, audio and MP4 metadata plus 1 MiB. If the drive cannot report free space, Clippy tries the save. Space can still run out during a write. Capture continues after a failed save. Free up space and retry while the moment is still in the buffer.
 
-After every saved clip (and at startup) the clips are added up: once the total exceeds the quota, the oldest ones are permanently deleted, FIFO. Only clips made by Clippy are counted and deleted, recognised by their names (`clip_2026-10-10_21-14-33.mp4`, possibly with a `-2` at the end, plus the formats of older versions). Any other file in the folder, your own `*.mp4` videos included, is never touched, and neither is a clip you have renamed. By default the quota is off (`0`).
+Clippy writes a unique `.part` file in the clips folder, closes it, then renames it to `.mp4` without overwriting an existing file. Only a completed clip gets a save confirmation. This protects against partial MP4s, but power loss can still cost data. On Linux the filesystem must support `renameat2` with `RENAME_NOREPLACE`. On the first save after startup or a folder change, Clippy tries to remove abandoned `.clippy-export-<GUID>.part` files older than 24 hours.
+
+**Clips Storage Limit** (`MaxClipsFolderSizeGB`) is off by default (`0`). At startup and after a successful save, Clippy permanently deletes the oldest clips over the limit. The quota counts only MP4s matching Clippy's current or legacy naming patterns, such as `clip_2026-10-10_21-14-33.mp4` or its `-2` variant. To keep a clip outside the quota, give it a different name such as `final-round.mp4`. Unfinished files do not count.
 
 If you choose a limit or a folder in the tray and the clips already there are over the limit, Clippy names how many it would delete and how large they are. On Windows it asks first and deletes nothing unless you answer Yes. On Linux a card warns you: the clips go at the next save or start, so until then you can choose Unlimited again.
 
-Clips are saved **strictly** when you ask for one, with a hotkey or from the tray menu. On exit (Exit in the tray menu) Clippy saves nothing extra and releases its resources immediately.
+In tray mode, Clippy saves clips on request. **Exit** waits up to 60 seconds for an active export and saves no extra clip.
 
 ### Replay storage and memory
 
@@ -120,6 +122,10 @@ Clippy aims to keep **190 seconds** of encoded video and audio. That gives the t
 Choose **Buffer Storage** in the tray, then **Restart** to apply the change. The menu shows which mode is active and which will take effect after restart. **Save any replay you want to keep first.** Restart clears unsaved history.
 
 In Only RAM, `MaxBufferMemoryMB` limits the allocated video and audio packet buffers together. At 6 Mbps, 190 seconds of video alone is about 143 MB before audio and allocation overhead. If the limit is reached, Clippy drops the oldest data up to a decodable keyframe and warns once per session. Clips and `--record` output can be shorter. Clippy never switches to disk automatically.
+
+**Reduced Replay History** means Hybrid is using a shorter continuous recording. Capture continues in RAM if a queue fills or the disk fails. A save waits up to five seconds for older replay data across both tracks. Writing the MP4 itself can take longer. If the older data is unavailable, Clippy uses the recent history in RAM, starting at a keyframe. Without a usable keyframe the save fails. Try again after a few seconds.
+
+Hybrid allows up to 16 MiB of pending video buffers and 1 MiB of audio, with at most 4,096 packets per track including the write in progress. After a replay disk error, Clippy waits for 30 seconds of recording before trying to write new packets. The history fills again without changing your storage setting.
 
 Total process memory also includes the encoders, up to 16 MiB of reusable packet buffers and temporary export data. For a short clip Clippy copies only the packets from the selected keyframe to the end of the clip.
 
@@ -168,7 +174,7 @@ Right-click the tray icon next to the clock for the menu. On Windows a double-cl
 | **Ignore Discord Sound** | Windows only, on by default: the people you talk to in Discord are not in the clip, and while Discord runs the rest is recorded from all outputs at once. Works for the Discord app, not for Discord in a browser. A game started from inside Discord is left out with it |
 | **Start with System** | Linux only: start Clippy when you log in |
 | **Open Logs Folder** | open the `logs` folder next to the program |
-| **Check for Updates** | check GitHub for a new version and install it. When available, the row shows the version, e.g. **Update to v1.13.0** |
+| **Check for Updates** | check GitHub for a new version and install it. When available, the row shows the version, e.g. **Update to v1.14.0** |
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
 
