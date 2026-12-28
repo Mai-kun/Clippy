@@ -384,19 +384,13 @@ jobs:
           # published a zip and no installer without failing a single step.
           fail_on_unmatched_files: true
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
-          name: Clippy ${{ github.ref_name }} — Reliability & Recovery Update
+          name: Clippy ${{ github.ref_name }} — GPU & Idle Optimization
           body: |
-            - Hybrid continues recording in RAM when disk storage fails, with automatic recovery when storage becomes available.
-            - Bounded Hybrid replay queues prevent uncontrolled memory growth during disk failures.
-            - Replay retrieval uses a bounded deadline instead of waiting indefinitely.
-            - MP4 clips are published only after writing completes, without overwriting existing files.
-            - Free disk space is checked against the estimated size of each clip.
-            - Improved capture stall detection and recovery on Windows.
-            - Improved replay consistency across incompatible stream changes.
-            - Improved notifications for recording degradation, recovery and export failures.
-            - Only RAM remains the default storage mode. Existing Hybrid settings are preserved.
+            - On Windows, direct NVENC repeats the last picture about 30 times per second after one second without new desktop frames.
+            - New frames immediately restore normal pacing. Recording settings and the 60 fps ceiling are unchanged.
+            - Both Only RAM and Hybrid retain replay history while the desktop is still.
 
-            Clips may be shorter while Hybrid history recovers.
+            Desktop updates can keep the recorder active. Actual GPU savings depend on the workload. Linux capture is unchanged.
 
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
