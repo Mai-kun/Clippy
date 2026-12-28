@@ -40,7 +40,7 @@ internal static class SpoolShutdownSelfTest
             if (spool.Stop(TimeSpan.FromMilliseconds(100)) || !producer.Wait(4000) || Environment.TickCount64 - before > 5000)
                 return "shutdown waited for the blocked writer";
             spool.Dispose();
-            if (spool.Profile.Pending < buffers[0].Length || spool.Flush(50) != DiskSpooler.FlushResult.Failed)
+            if (spool.Profile.Pending != buffers[0].Length || spool.Flush(50) != DiskSpooler.FlushResult.Failed)
                 return "shutdown lost the in-flight write or accepted another flush";
 
             var returned = new HashSet<byte[]>();

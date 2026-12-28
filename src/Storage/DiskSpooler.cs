@@ -506,7 +506,22 @@ internal sealed class DiskSpooler : IDisposable
         }
         // A timeout cannot cancel synchronous I/O. The background writer
         // still owns its packet, queue and handles until its finally runs.
-        return writerThread.Join(timeout);
+        if (writerThread.Join(timeout)) return true;
+
+        // A permanently stalled writer may never drain the backlog. Take
+        // only work it has not acquired. The writer disposes the queue
+        // under this lock, so it cannot disappear between TryTake calls.
+        lock (pendingGate)
+        {
+            while (pending > 0 && queue.TryTake(out var item))
+            {
+                if (item.Packet is not { } packet) continue;
+                packet.Release();
+                pending--;
+                queuedBytes -= packet.Data.Length;
+            }
+        }
+        return false;
     }
 
     public void Dispose()
