@@ -24,6 +24,7 @@ internal static class Mp4WriterSelfTest
         failures += Check("mp4: mutation check (halved timestamps must fail)", PtsMutationIsCaught, deep);
         failures += Check("mp4: two-track box structure", TwoTrackBoxStructure, always: true);
         failures += Check("mp4: mdat size accounting", MdatSizeAccounting, always: true);
+        failures += Check("mp4: preflight uses the exact two-track file plus reserve and permits retry", ClipFreeSpace, always: true);
         failures += Check("mp4: a clip past 4 GB or 71 minutes is refused, not broken", RefusesWhatDoesNotFit, always: true);
         failures += Check("mp4: both tracks survive in one file", BothTracksSurvive, deep);
         failures += Check("mp4: audio PTS match the capture clock", AudioPtsMatch, deep);
@@ -298,6 +299,37 @@ internal static class Mp4WriterSelfTest
             return $"mdat declares {declaredMdat} bytes but the file is only {bytes.Length} long";
 
         return null;
+    }
+
+    private static string? ClipFreeSpace()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-space-");
+        try
+        {
+            var path = Path.Combine(folder.FullName, "test.mp4");
+            var writer = new Mp4Writer();
+            writer.SetParameterSets([0x67, 66, 0, 40, 1], [0x68, 1]);
+            writer.SetDimensions(320, 240);
+            writer.AddVideoSample([new byte[] { 6, 1 }, new byte[] { 0x65, 2 }], 0, true);
+            writer.AddAudioSample(Convert.FromHexString("FFF14C80011FFC211004608C1C"), 0);
+
+            var expected = writer.Build();
+            var required = expected.LongLength + Mp4Writer.SpaceReserve;
+            writer.FreeBytesForTest = required - 1;
+            try
+            {
+                writer.BuildToFile(path);
+                return "a file one byte over budget was published";
+            }
+            catch (IOException ex) when (ex.Message.StartsWith("Not enough space", StringComparison.Ordinal)) { }
+            if (folder.EnumerateFiles().Any())
+                return "a failed free-space check left a file behind";
+
+            writer.FreeBytesForTest = required;
+            writer.BuildToFile(path);
+            return File.ReadAllBytes(path).AsSpan().SequenceEqual(expected) ? null : "retry changed the saved clip";
+        }
+        finally { folder.Delete(recursive: true); }
     }
 
     private static string? RefusesWhatDoesNotFit()

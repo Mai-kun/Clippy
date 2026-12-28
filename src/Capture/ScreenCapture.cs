@@ -122,31 +122,7 @@ internal sealed partial class ScreenCapture : IDisposable
             }
         }
 
-        // FREE SPACE. A 3-minute clip is a few hundred MB, and a half-written mp4 is worse than
-        // no clip, so check before building anything.
         var clipsDirectory = ClipsDirectory;
-        try
-        {
-            var target = Path.GetFullPath(clipsDirectory);
-            var root = Path.GetPathRoot(target);
-            if (root is not null)
-            {
-                var free = new DriveInfo(root).AvailableFreeSpace;
-                if (free < MinFreeSpaceBytes)
-                {
-                    Console.WriteLine($"Export: not enough free space on {root} -- " +
-                        $"{free / 1048576:F0} MB available, " +
-                        $"{MinFreeSpaceBytes / 1048576:F0} MB required. Clip not written.");
-                    return Refuse($"Only {free / 1048576:F0} MB free on {root}");
-                }
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            // If the free-space check itself cannot run, do not block a working export over it.
-            Console.WriteLine($"Export: free-space check skipped ({ex.GetType().Name}: {ex.Message}).");
-        }
-
         if (ReplayProfile.Enabled) ExportMark("begin", durationSeconds);
         var (videoPackets, audioPackets) = ClipBuilder.SliceReplay(videoRing, audioRing, videoSpool, audioSpool, from, to);
         if (ReplayProfile.Enabled) ExportMark("snapshot", durationSeconds);
@@ -296,9 +272,6 @@ internal sealed partial class ScreenCapture : IDisposable
     // Phase 7 safety limits. A capture that has not produced a frame for this long is broken, and
     // exporting its ring would hand the user a plausible-looking but stale clip.
     private const double MaxCaptureStalenessSeconds = RecoveryBackoff.MaxStalenessSeconds;
-
-    // A 3-minute clip runs to a few hundred MB, and a half-written mp4 is worse than no clip.
-    private const long MinFreeSpaceBytes = 300L * 1024 * 1024;
 
     private void BackgroundMemoryTrim()
     {

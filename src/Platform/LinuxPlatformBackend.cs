@@ -128,7 +128,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 {
     // Same export checks as ScreenCapture, in either storage mode.
     private const double MaxCaptureStalenessSeconds = 5.0;
-    private const long MinFreeSpaceBytes = 300L * 1024 * 1024;
 
     private readonly PlatformRecordingOptions options;
     private readonly ClippyConfig config;
@@ -725,8 +724,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     /// <summary>
     /// Writes the last <paramref name="durationSeconds"/> still held in the rings to an MP4 file.
-    /// Step-for-step the ScreenCapture.ExportClip algorithm: staleness, free space, replay snapshot,
-    /// ClipBuilder, notifications, quota.
+    /// Step-for-step the ScreenCapture.ExportClip algorithm: staleness, replay snapshot,
+    /// ClipBuilder, free space, publication, notifications, quota.
     /// </summary>
     public string? ExportClip(double durationSeconds)
     {
@@ -755,28 +754,6 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             }
         }
 
-        // The folder made at startup may have been deleted or unmounted since.
-        Directory.CreateDirectory(outputDirectory);
-
-        // A 3-minute clip is a few hundred MB, and a half-written mp4 is worse than no clip.
-        try
-        {
-            // Asked about the folder itself: the root says nothing about a home or a media mount.
-            var free = new DriveInfo(Path.GetFullPath(outputDirectory)).AvailableFreeSpace;
-            if (free < MinFreeSpaceBytes)
-            {
-                Console.WriteLine($"Export: not enough free space for {outputDirectory} -- " +
-                    $"{free / 1048576:F0} MB available, " +
-                    $"{MinFreeSpaceBytes / 1048576:F0} MB required. Clip not written.");
-                return NotSaved($"Only {free / 1048576:F0} MB free for the clips folder");
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            // If the free-space check itself cannot run, do not block a working export over it.
-            Console.WriteLine($"Export: free-space check skipped ({ex.GetType().Name}: {ex.Message}).");
-        }
-
         // The packets and the pipeline whose parameter sets describe them are taken together: a codec
         // switch in between would leave a clip whose header belongs to a different stream.
         List<StoredPacket> videoPackets, audioPackets;
@@ -800,8 +777,21 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             return NotSaved("Nothing has been recorded yet");
         }
 
-        var path = PlatformClipPath.ClipPath(outputDirectory, DateTime.Now);
-        clip.Writer.BuildToFile(path);
+        // The final --record save also reaches this path without RunExport's guard.
+        var folder = outputDirectory;
+        string path;
+        try
+        {
+            Directory.CreateDirectory(folder);
+            path = PlatformClipPath.ClipPath(folder, DateTime.Now);
+            clip.Writer.BuildToFile(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Export failed: {ex.Message}");
+            ReleaseExportMemory();
+            return NotSaved(ex.Message);
+        }
         Console.WriteLine($"Export: wrote {path} ({clip.Writer.SampleCount} samples)");
 
         // Read before the collection below: a clip that is still used after it stays in memory whole.
@@ -825,7 +815,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
             // After the file exists, not before: a quota check that ran first could delete the clip
             // this export is about to write.
-            ClipsQuota.Enforce(outputDirectory, config.MaxClipsFolderSizeGB);
+            ClipsQuota.Enforce(folder, config.MaxClipsFolderSizeGB);
         }
         catch (Exception ex)
         {

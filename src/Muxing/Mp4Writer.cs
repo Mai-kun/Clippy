@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 
 namespace Clippy;
 
@@ -13,7 +14,7 @@ namespace Clippy;
 /// neighbouring CaptureClockSeconds, so a variable frame rate is represented exactly rather than
 /// averaged into a nominal fps.
 /// </summary>
-internal sealed class Mp4Writer
+internal sealed partial class Mp4Writer
 {
     private const uint Timescale = 1_000_000; // microseconds: matches the clock resolution directly
 
@@ -162,29 +163,69 @@ internal sealed class Mp4Writer
         return output.ToArray();
     }
 
+    // A small margin for allocation granularity and directory metadata. The
+    // file size itself is exact, including the sample tables and every NAL length.
+    internal const long SpaceReserve = 1024 * 1024;
+    internal long? FreeBytesForTest { get; set; }
+
+    private static long? FreeBytes(string folder)
+    {
+        try
+        {
+            // A mounted directory or a junction can be on another volume than its root.
+            if (OperatingSystem.IsWindows())
+            {
+                if (GetDiskFreeSpaceExW(Path.EndsInDirectorySeparator(folder) ? folder : folder + Path.DirectorySeparatorChar,
+                    out var available, out _, out _) == 0)
+                    throw new IOException(Marshal.GetLastPInvokeErrorMessage());
+                return (long)Math.Min(available, long.MaxValue);
+            }
+            return new DriveInfo(folder).AvailableFreeSpace;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // Some shares allow writes but cannot report their free space.
+            Console.WriteLine($"Export: free-space check skipped ({ex.Message}).");
+            return null;
+        }
+    }
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial int GetDiskFreeSpaceExW(string directory, out ulong available, out ulong total, out ulong free);
+
     private void BuildTo(Stream output)
     {
         if (samples.Count == 0 && audioSamples.Count == 0)
             throw new InvalidOperationException("Cannot build an MP4 with no samples.");
 
         // avc1 and hvc1 put the length of each NAL unit in front of it, in four bytes.
-        var videoSizes = samples.ConvertAll(nals => nals.Sum(nal => 4 + nal.Length));
+        var videoSizes = samples.ConvertAll(nals => nals.Sum(nal => checked(4 + nal.Length)));
         var audioSizes = audioSamples.ConvertAll(frame => frame.Length);
 
         // Each track is one chunk: all of the video, then all of the audio.
         var ftyp = BuildFtyp();
-        var videoOffset = ftyp.Length + 8L; // behind the header of mdat
-        var audioOffset = videoOffset + videoSizes.Sum(size => (long)size);
-        var end = audioOffset + audioSizes.Sum(size => (long)size);
+        var videoOffset = checked(ftyp.Length + 8L); // behind the header of mdat
+        var audioOffset = checked(videoOffset + videoSizes.Sum(size => (long)size));
+        var end = checked(audioOffset + audioSizes.Sum(size => (long)size));
 
         // Offsets and durations have 32 bits in the boxes written here, which is 4 GB and 71 minutes.
         // Beyond that they would wrap, and the file would be broken without anyone being told.
         if (end > uint.MaxValue || Math.Max(DurationOf(timesMicroseconds), DurationOf(audioTimes)) > uint.MaxValue)
             throw new InvalidOperationException("The clip is larger than 4 GB or longer than 70 minutes. Choose a shorter one or a lower bitrate.");
 
+        var moov = BuildMoov(videoSizes, (uint)videoOffset, audioSizes, (uint)audioOffset);
+        if (output is FileStream file)
+        {
+            var required = checked(end + moov.LongLength + SpaceReserve);
+            var available = FreeBytesForTest ?? FreeBytes(Path.GetDirectoryName(file.Name)!);
+            if (available is long free && free < required)
+                throw new IOException($"Not enough space for the clip. Need {(required + 1048575) / 1048576} MiB, " +
+                    $"{free / 1048576} MiB free.");
+        }
+
         output.Write(ftyp);
         WriteMdat(output, (uint)(end - ftyp.Length));
-        output.Write(BuildMoov(videoSizes, (uint)videoOffset, audioSizes, (uint)audioOffset));
+        output.Write(moov);
     }
 
     /// <summary>
