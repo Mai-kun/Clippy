@@ -446,7 +446,7 @@ internal static class RingBufferSelfTest
     private static string? LimiterReachesTheFullRate()
     {
         const int Seconds = 60;
-        foreach (var hz in new[] { 30.0, 59.94, 60, 75, 100, 120, 144, 165, 240 })
+        foreach (var hz in new[] { 30.0, 59.94, 60, 75, 100, 120, 144, 165, 240, 360 })
         foreach (var jitterMs in new[] { 0.0, 0.5, 1.5 })
         {
             var random = new Random(7);
@@ -463,17 +463,35 @@ internal static class RingBufferSelfTest
             if (Math.Abs(fps - Math.Min(hz, 60)) > 0.5)
                 return $"{fps:F1} fps from a {hz} Hz screen with {jitterMs} ms of jitter";
 
-            // These two divide evenly, so the pictures have to be evenly spaced as well.
+            // A minute's average can hide drift followed by a burst. Allow one picture
+            // of startup credit and the limiter's 2 ms slack throughout the run.
+            for (var i = 1; i < admitted.Count; i++)
+            {
+                var drift = admitted[i] - admitted[0] - i / Math.Min(hz, 60);
+                if (Math.Abs(drift) > 1.0 / 60 + 0.002)
+                    return $"{drift * 1000:F2} ms drift at picture {i} from {hz} Hz with {jitterMs} ms jitter";
+            }
+
             var longest = admitted.Zip(admitted.Skip(1), (a, b) => b - a).Max() * 1000;
-            if (hz is 120 or 240 && longest > 1000.0 / 60 + 2)
+            // At non-integral ratios the next refresh can be almost a refresh period away.
+            var allowance = hz is 120 or 240 ? 2 : 1000.0 / hz + jitterMs;
+            if (longest > 1000.0 / 60 + allowance)
                 return $"{longest:F1} ms between two pictures from a {hz} Hz screen with {jitterMs} ms of jitter";
         }
 
-        // Ten still seconds, then 1000 pictures a second: one early picture, and the usual distance again.
+        // After each idle period a single change must get through immediately.
+        // Even a burst of 1000 pictures a second may only spend one picture of credit.
         var paused = new FrameLimiter(1.0 / 60);
         paused.Admit(100);
-        var after = Enumerable.Range(0, 1000).Count(ms => paused.Admit(110 + ms / 1000.0));
-        return after is >= 60 and <= 62 ? null : $"{after} pictures in the second after a pause";
+        foreach (var start in new[] { 110, 141, 322 })
+        {
+            if (!paused.Admit(start))
+                return $"first picture after idle rejected at {start} s";
+            var after = 1 + Enumerable.Range(1, 999).Count(ms => paused.Admit(start + ms / 1000.0));
+            if (after is < 60 or > 62)
+                return $"{after} pictures in the second after a pause";
+        }
+        return null;
     }
 
     private static string? StillScreenRepeats()
