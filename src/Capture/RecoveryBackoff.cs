@@ -23,6 +23,29 @@ internal sealed class RecoveryBackoff
 
     private double startedAt;
     private double dueAt;
+    private double lastProgress;
+    private double? lastPicture;
+
+    /// <summary>A slow display search or encoder probe does not consume the new pipeline's grace period.</summary>
+    public void Opened(double now, double? newestPicture)
+    {
+        startedAt = lastProgress = now;
+        lastPicture = newestPicture;
+    }
+
+    public const double MaxStalenessSeconds = 5;
+
+    // Measure progress at the output, not WGC arrivals or encoder submissions. Even a
+    // buffered encoder can advance consistently with timestamps behind the capture clock.
+    public bool OutputStalled(double now, double? newestPicture)
+    {
+        if (newestPicture is { } picture && (lastPicture is null || picture > lastPicture))
+        {
+            lastPicture = picture;
+            lastProgress = now;
+        }
+        return now - lastProgress > MaxStalenessSeconds;
+    }
 
     /// <summary>Attempts since the pictures stopped. Zero while all is well.</summary>
     public int Attempts { get; private set; }

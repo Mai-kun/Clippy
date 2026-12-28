@@ -42,6 +42,7 @@ internal static class SmokeTest
             failures += Check("Export notification: custom sound path resolution", CustomSoundPath);
             failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
             failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
+            failures += Check("Recovery: detect missing video output even with a live encoder", VideoOutputProgress);
             failures += Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
             failures += Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
         });
@@ -181,6 +182,30 @@ private static void FolderPickerApartment()
         if (!begun.WaitOne(5000))
             throw new InvalidOperationException("the export was lost although the update did not happen");
         finish.Set();
+    }
+
+    private static void VideoOutputProgress()
+    {
+        var recovery = new RecoveryBackoff();
+        recovery.Begin(0);
+        recovery.Opened(20, null);
+        if (recovery.OutputStalled(24, null) || !recovery.OutputStalled(26, null))
+            throw new InvalidOperationException("the first picture has no bounded grace period after a slow open");
+
+        recovery.Begin(26);
+        recovery.Opened(27, 15);
+        // A still desktop has no new WGC frames. The keep-alive still produces pictures.
+        for (var now = 28; now <= 40; now++)
+            if (recovery.OutputStalled(now, now - 2))
+                throw new InvalidOperationException("the keep-alive was mistaken for a stalled capture");
+        if (!recovery.Observe(38) || recovery.Observe(38))
+            throw new InvalidOperationException("the healthy stream was not recognized exactly once");
+        if (recovery.OutputStalled(45, 38) || !recovery.OutputStalled(46, 38))
+            throw new InvalidOperationException("the last packet stopped advancing without an encoder failure");
+
+        recovery.Opened(46, null);
+        if (recovery.OutputStalled(47, null) || recovery.OutputStalled(48, 47))
+            throw new InvalidOperationException("a resolution change inherited an old stall");
     }
 
     /// <summary>The messages go straight to the window procedure: no icon, and no session that ends.</summary>

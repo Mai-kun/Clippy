@@ -295,7 +295,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
     // Phase 7 safety limits. A capture that has not produced a frame for this long is broken, and
     // exporting its ring would hand the user a plausible-looking but stale clip.
-    private const double MaxCaptureStalenessSeconds = 5.0;
+    private const double MaxCaptureStalenessSeconds = RecoveryBackoff.MaxStalenessSeconds;
 
     // A 3-minute clip runs to a few hundred MB, and a half-written mp4 is worse than no clip.
     private const long MinFreeSpaceBytes = 300L * 1024 * 1024;
@@ -722,6 +722,7 @@ internal sealed partial class ScreenCapture : IDisposable
                     size);
 
                 RestartVideoPipeline(size.Width, size.Height);
+                recovery.Opened(stopwatch.Elapsed.TotalSeconds, videoRing?.LatestTimestamp);
                 Console.WriteLine($"[wgc] Resolution changed to {size.Width}x{size.Height}, encoder restarted.");
                 return;
             }
@@ -902,19 +903,22 @@ internal sealed partial class ScreenCapture : IDisposable
                 fps = pendingFps;
                 pendingFps = null;
 
-                if (recovery.Observe(videoRing?.NewestSeconds ?? lastFrameTime.TotalSeconds))
+                var latest = videoRing is null ? lastFrameTime.TotalSeconds : videoRing.LatestTimestamp;
+                if (latest is { } picture && recovery.Observe(picture))
                 {
                     failureShown = false;
                     UpdateService.LogDiagnostic($"Capture: recording at {videoWidth}x{videoHeight}.");
                 }
 
                 // A dead encoder takes the same way as a lost device, which is often what killed it.
-                var encoderDown = videoPath is not null && encoder is not { Failed: false };
+                var stalled = !captureLost && videoRing is not null &&
+                    recovery.OutputStalled(stopwatch.Elapsed.TotalSeconds, latest);
+                var encoderDown = stalled || (videoPath is not null && encoder is not { Failed: false });
                 if (!deviceLost && (encoderDown || d3d11Device!.DeviceRemovedReason.Failure))
                 {
                     // Up to the second time: an attempt that went well may only just be behind us.
                     if (recovery.Attempts <= 1)
-                        UpdateService.LogDiagnostic($"Capture: the {(encoderDown ? "video encoder is down" : "graphics device is lost")} " +
+                        UpdateService.LogDiagnostic($"Capture: the {(stalled ? "video output stalled" : encoderDown ? "video encoder is down" : "graphics device is lost")} " +
                             $"(device status 0x{d3d11Device!.DeviceRemovedReason.Code:X8}); rebuilding.");
                     deviceLost = true;
                     captureLost = true;
@@ -1020,6 +1024,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // From here on the new item can be lost as well.
             captureLost = false;
             RestoreCapture(target);
+            recovery.Opened(stopwatch.Elapsed.TotalSeconds, videoRing?.LatestTimestamp);
             capturedMonitor = monitor;
             problem = null;
         }
