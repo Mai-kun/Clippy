@@ -386,14 +386,14 @@ jobs:
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
           name: Clippy ${{ github.ref_name }}
           body: |
-            ### Recording stability
+            ### Reliability and recovery
 
-            - Windows skips forced garbage collection and working set trimming after saving a clip.
-            - Only RAM selects audio and video together, then copies the clip outside the shared lock. This reduces the time capture waits for an export.
-            - Windows sends regular FPS messages after releasing the capture lock.
-            - Developers can opt in to profiling and run replay regression checks.
+            - Hybrid keeps recording in RAM if the disk fails. Clips may be shorter while history refills.
+            - Clippy checks space for each clip and publishes the MP4 only after the write finishes.
+            - Windows detects stalled video output and retries capture. Both platforms reject snapshots taken across incompatible stream changes.
+            - Hybrid limits pending packet buffers to 17 MiB and waits up to five seconds for older replay data.
 
-            Only RAM remains the default. Hybrid (RAM + SSD) is still available in the tray.
+            Only RAM remains the default. Existing Hybrid settings are preserved.
 
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
