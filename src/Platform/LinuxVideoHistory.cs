@@ -15,29 +15,47 @@ internal sealed class LinuxVideoHistory(RingBuffer ring, DiskSpooler? spool)
     public RingBuffer Ring => ring;
 
     /// <summary>
-    /// Held while the history starts over, and by an export while it reads the parameter sets and
-    /// slices the packets that belong to them.
+    /// Protects the stream description and its generation. Never held while reading the disk tail.
     /// </summary>
     public object Gate { get; } = new();
+    public long Generation { get; private set; }
 
-    private string? format;
+    private volatile string? format;
+    private (int Width, int Height)? pictureSize;
 
     /// <summary>Called by the capture thread before it stores anything of a stream in this format.</summary>
-    public void Enter(string newFormat)
+    public void Enter(string newFormat, (int Width, int Height)? size = null)
     {
-        if (newFormat == format)
+        if (size is null && newFormat == format)
             return;
         lock (Gate)
         {
-            if (format is not null && ring.Count > 0)
+            // A replacement encoder can announce a new pixel size in its SPS even when
+            // the portal still reports the same logical desktop dimensions.
+            if (newFormat == format && (size is null || pictureSize is null || size == pictureSize))
             {
-                Console.WriteLine($"Video: the stream is now {newFormat}, it was {format}; the replay history starts over.");
+                pictureSize ??= size;
+                return;
+            }
+            if (format is not null)
+            {
                 // The disk tail first: it also has to refuse what its writer thread has queued.
                 spool?.Reset(ring.NewestSeconds);
                 ring.Clear();
             }
+            Generation++;
+            pictureSize = size;
             format = newFormat;
         }
+    }
+
+    public (List<StoredPacket> Video, List<StoredPacket> Audio)? SliceReplay(
+        long generation, RingBuffer audio, DiskSpooler? audioSpool, double from, double to)
+    {
+        var saved = ClipBuilder.SliceReplay(ring, audio, spool, audioSpool, from, to);
+        // A -> B -> A is still a change. The copy may have come from B.
+        lock (Gate)
+            return generation == Generation ? saved : null;
     }
 }
 #endif

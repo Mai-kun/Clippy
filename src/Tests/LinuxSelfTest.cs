@@ -30,6 +30,7 @@ internal static partial class LinuxSelfTest
         failures += Check("sound: only the copy of the built-in one is deleted after playing", SoundFiles);
         failures += Check("video: the encoders on the CPU give a picture back at once", SoftwareEncodersKeepUp);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
+        failures += Check("video: a resolution change during a Hybrid read invalidates the snapshot", SnapshotDuringRecovery);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
         return failures;
@@ -47,6 +48,48 @@ internal static partial class LinuxSelfTest
         {
             Console.WriteLine($"[FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
             return 1;
+        }
+    }
+
+    private static string? SnapshotDuringRecovery()
+    {
+        var dir = Directory.CreateTempSubdirectory("clippy-linux-history-");
+        var ring = new RingBuffer(1, isVideo: true);
+        var audio = new RingBuffer(1, isVideo: false);
+        try
+        {
+            using var spool = new DiskSpooler("video", 190, dir.FullName);
+            ring.OnEvicted = spool.Evict;
+            var history = new LinuxVideoHistory(ring, spool);
+            history.Enter("H.264", (1920, 1080));
+            ring.Push([1], 0, true);
+            ring.Push([2], 2, true);
+            var generation = history.Generation;
+            history.Enter("H.264", (1920, 1080));
+            if (history.SliceReplay(generation, audio, null, 0, 2) is not { } saved || saved.Video.Count != 2)
+                return "a repeated SPS lost the earlier pictures";
+
+            spool.BeforeReadForTest = () =>
+            {
+                if (!Monitor.TryEnter(history.Gate, 1000)) return;
+                try
+                {
+                    history.Enter("H.264", (1280, 720));
+                    history.Enter("H.264", (1920, 1080));
+                }
+                finally { Monitor.Exit(history.Gate); }
+            };
+            if (history.SliceReplay(generation, audio, null, 0, 2) is not null || ring.Count != 0)
+                return "the format change was blocked or the old snapshot was accepted";
+            ring.Push([3], 3, true);
+            return history.SliceReplay(history.Generation, audio, null, 3, 3) is { } fresh &&
+                   fresh.Video.Count == 1 && fresh.Video[0].Span[0] == 3
+                ? null : "the replacement stream could not be saved";
+        }
+        finally
+        {
+            ring.Clear();
+            dir.Delete();
         }
     }
 

@@ -138,7 +138,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     private readonly ManualResetEventSlim stopped = new(false);
 
     private LinuxPortal? portal;
-    private LinuxVideoPipeline? video;
+    private volatile LinuxVideoPipeline? video;
     private LinuxAudioPipeline? audio;
     private LinuxTrayIcon? tray;
     private LinuxNotificationPresenter? presenter;
@@ -729,7 +729,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// </summary>
     public string? ExportClip(double durationSeconds)
     {
-        if (video is not { Sps: not null, Pps: not null } || videoRing is null || audioRing is null || videoHistory is null)
+        if (video is not { } current || videoRing is null || audioRing is null || videoHistory is null)
         {
             Console.WriteLine("Export: nothing to export yet (recorder not started or no SPS/PPS seen).");
             return NotSaved(video is null ? noVideoReason : "Recording has not started yet");
@@ -754,23 +754,25 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             }
         }
 
-        // The packets and the pipeline whose parameter sets describe them are taken together: a codec
-        // switch in between would leave a clip whose header belongs to a different stream.
-        List<StoredPacket> videoPackets, audioPackets;
-        StreamFormat format;
+        // A slow disk must not hold up the capture thread changing formats.
+        // Recheck the history generation and source after copying both tracks.
+        StreamFormat? format;
+        long generation;
         lock (videoHistory.Gate)
         {
-            if (video is not { Sps: { } currentSps, Pps: { } currentPps } current)
-            {
-                Console.WriteLine("Export: the capture is being restarted, nothing to export yet.");
-                return NotSaved("The screen capture is restarting");
-            }
-            format = new StreamFormat(currentSps, currentPps, current.Vps, current.Width, current.Height);
-            (videoPackets, audioPackets) = ClipBuilder.SliceReplay(videoRing, audioRing, videoSpool, audioSpool, from, to);
+            generation = videoHistory.Generation;
+            format = current is { Sps: { } sps, Pps: { } pps } && (!current.IsHevc || current.Vps != null)
+                ? new StreamFormat(sps, pps, current.Vps, current.Width, current.Height)
+                : null;
         }
+        if (format is null)
+            return NotSaved("Recording has not started yet");
+        if (videoHistory.SliceReplay(generation, audioRing, audioSpool, from, to) is not { } saved ||
+            !ReferenceEquals(current, video))
+            return NotSaved("The screen capture is restarting");
 
         // An empty audio slice gives a clip without sound, not a refusal, exactly as on Windows.
-        var clip = ClipBuilder.Build(format, videoPackets, audioPackets);
+        var clip = ClipBuilder.Build(format, saved.Video, saved.Audio);
         if (clip is null)
         {
             ReleaseExportMemory();

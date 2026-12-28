@@ -417,7 +417,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             nativeSource = supervisor.NextSource();
             nativeParser = new AnnexBParser(IsHevc);
             nativeVideoCallback = OnNativeVideoPacket;
-            format = FormatName("native NVENC");
+            BeginStream("native NVENC");
             var isHevc = config.UseHevc ? 1 : 0;
             var bitrateBps = config.VideoBitrateMbps * 1_000_000;
 
@@ -856,7 +856,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// </summary>
     private void StartDrain(Stream stdout, string encoderName)
     {
-        format = FormatName(encoderName);
+        BeginStream(encoderName);
         var parser = new AnnexBParser(IsHevc);
         var buffer = new byte[8 * 1024]; // small reads: 8 KB is ~10 ms of stream at 6 Mbit/s
         var source = supervisor.NextSource();
@@ -956,23 +956,34 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         return type is 7 or 8 or 32 or 33 or 34;
     }
 
-    private string FormatName(string encoderName) =>
-        $"{(IsHevc ? "HEVC" : "H.264")} {sourceWidth}x{sourceHeight} [{encoderName}]";
+    private void BeginStream(string encoderName)
+    {
+        lock (history.Gate)
+        {
+            // A supervisor restart can reuse this pipeline. Do not mix the
+            // first SPS of the replacement with the previous encoder's PPS.
+            Sps = Pps = Vps = null;
+            pictureSize = null;
+            format = $"{(IsHevc ? "HEVC" : "H.264")} {sourceWidth}x{sourceHeight} [{encoderName}]";
+        }
+    }
 
     private void StoreParameterSet(ReadOnlySpan<byte> nal)
     {
-        history.Enter(format);
         var type = IsHevc ? (nal[0] >> 1) & 0x3F : nal[0] & 0x1F;
         var copy = nal.ToArray();
-        switch (type)
+        lock (history.Gate)
         {
-            case 32: Vps = copy; break;
-            case 33 or 7:
-                Sps = copy;
-                pictureSize = PictureSize.Read(nal, IsHevc);
-                break;
-            case 34: Pps = copy; break;
-            case 8: Pps = copy; break;
+            switch (type)
+            {
+                case 32: Vps = copy; break;
+                case 33 or 7:
+                    Sps = copy;
+                    pictureSize = PictureSize.Read(nal, IsHevc);
+                    break;
+                case 34 or 8: Pps = copy; break;
+            }
+            history.Enter(format, pictureSize);
         }
     }
 
