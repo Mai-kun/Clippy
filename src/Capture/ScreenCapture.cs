@@ -151,9 +151,9 @@ internal sealed partial class ScreenCapture : IDisposable
         var (videoPackets, audioPackets) = ClipBuilder.SliceReplay(videoRing, audioRing, videoSpool, audioSpool, from, to);
         if (ReplayProfile.Enabled) ExportMark("snapshot", durationSeconds);
 
-        // A replacement that writes the same kind of stream went on in the same history.
-        var current = encoder;
-        if (!ReferenceEquals(source, current) && current?.Format?.SameAs(format) != true)
+        // The format may have changed twice during a disk read, ending up at the
+        // original size with a snapshot from the intervening encoder.
+        if (!ReferenceEquals(source, encoder))
         {
             Console.WriteLine("Export: the video pipeline restarted during the export; its packets do not match.");
             PacketBufferPool.Trim();
@@ -279,7 +279,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// aligner, the muxer -- depends on this abstraction and not on ffmpeg, which is what makes
     /// swapping the encoder a change that cannot reach the A/V alignment.
     /// </summary>
-    private IVideoEncoder? encoder;
+    private volatile IVideoEncoder? encoder;
 
     // Both streams share the replay budget in Only RAM. Hybrid gives each a disk tail.
     private RingBuffer? videoRing;
