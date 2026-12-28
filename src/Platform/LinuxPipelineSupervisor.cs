@@ -37,7 +37,7 @@ internal sealed class LinuxPipelineSupervisor(string name, Func<bool> build, Act
     private int attempts;
 
     /// <summary>Restarts since the last data, the running one included. 0 during the first build.</summary>
-    public int Attempts => attempts;
+    public int Attempts => Volatile.Read(ref attempts);
 
     public bool Stopped => stop.IsSet;
 

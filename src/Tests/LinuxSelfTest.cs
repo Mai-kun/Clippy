@@ -125,7 +125,11 @@ internal static partial class LinuxSelfTest
             return "the failed build was reported as running";
         if (!running.Wait(10_000))
             return "it was never built again";
+        bool restarting = supervisor.Attempts > 0;
+        supervisor.DataArrived();
         supervisor.Stop();
+        if (!restarting) return "a restart was marked healthy before receiving data";
+        if (supervisor.Attempts != 0) return "the retry state survived new output";
         return builds == 2 && teardowns == 2 ? null : $"{builds} builds and {teardowns} teardowns instead of 2 and 2";
     }
 

@@ -50,6 +50,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private string? fifoPath;
     private readonly Stopwatch stopwatch;
     private readonly LinuxPipelineSupervisor supervisor;
+    public bool Restarting => supervisor.Attempts > 0;
     private Thread? drainThread;
 
     private IntPtr nativeStream = IntPtr.Zero;

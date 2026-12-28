@@ -265,7 +265,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                 bool resumed = false;
                 try
                 {
-                    if (video is null)
+                    if (video is null || video.Restarting)
                     {
                         tray!.Tip = failureAt.HasValue ? "Not recording" : "Restarting capture";
                         continue;
