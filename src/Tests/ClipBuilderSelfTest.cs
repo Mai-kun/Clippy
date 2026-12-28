@@ -32,6 +32,8 @@ internal static class ClipBuilderSelfTest
         failures += Check("clip: nothing that can be decoded gives no clip", NoKeyframe);
         failures += Check("clip: only streams of the same kind can share one", SameFormat);
         failures += Check("clip: a write that fails leaves no file behind", FailedWrite);
+        failures += Check("clip: publication cannot replace a file created after name selection", PublishCollision);
+        failures += Check("clip: interrupted saves stay outside the quota and leave user files alone", InterruptedSave);
         return failures;
     }
 
@@ -163,20 +165,99 @@ internal static class ClipBuilderSelfTest
 
     private static string? FailedWrite()
     {
-        var path = Path.Combine(Path.GetTempPath(), $"clippy-failed-write-{Environment.ProcessId}.mp4");
+        var folder = Directory.CreateTempSubdirectory("clippy-failed-write-");
+        var path = PlatformClipPath.ClipPath(folder.FullName, DateTime.Now);
         try
         {
-            // The file is open by the time the writer finds that it has nothing to put into it.
             new Mp4Writer().BuildToFile(path);
             return "a clip without samples was written";
         }
         catch (InvalidOperationException)
         {
-            return File.Exists(path) ? "half a clip was left behind" : null;
+            return folder.EnumerateFiles().Any() ? "half a clip was left behind" : null;
         }
         finally
         {
-            File.Delete(path);
+            folder.Delete(recursive: true);
+        }
+    }
+
+    private static string? InterruptedSave()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-interrupted-");
+        try
+        {
+            string Part() => Path.Combine(folder.FullName, $".clippy-export-{Guid.NewGuid():N}.part");
+            var stale = Part();
+            var active = Part();
+            var fresh = Part();
+            var user = Path.Combine(folder.FullName, "holiday.mp4.part");
+            var similar = Path.Combine(folder.FullName, ".clippy-export-draft.part");
+            var renamed = Path.Combine(folder.FullName, "holiday.mp4");
+            foreach (var name in new[] { stale, active, fresh, user, similar, renamed })
+            {
+                File.WriteAllText(name, "keep");
+                if (name != fresh)
+                    File.SetLastWriteTimeUtc(name, DateTime.UtcNow.AddDays(-2));
+            }
+
+            var path = PlatformClipPath.ClipPath(folder.FullName, DateTime.Now);
+            var failure = new IOException("injected partial write");
+            try
+            {
+                using var held = File.Open(active, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                PlatformClipPath.Publish(path, stream =>
+                {
+                    stream.Write("incomplete"u8);
+                    stream.Flush();
+                    if (File.Exists(path) || ClipsQuota.ExcessOver(folder.FullName, 0).Count != 0
+                        || PlatformClipPath.Newest(folder.FullName) != renamed)
+                        throw new InvalidOperationException("the in-progress clip is already visible");
+                    throw failure;
+                });
+                return "a partial write reported success";
+            }
+            catch (IOException ex) when (ex == failure) { }
+
+            if (File.Exists(path) || File.Exists(stale) || folder.EnumerateFiles().Count() != 5)
+                return "an unfinished clip was published or left behind";
+            return new[] { active, fresh, user, similar, renamed }.All(name => File.ReadAllText(name) == "keep")
+                ? null : "an active, recent or user-owned file changed";
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    private static string? PublishCollision()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-publish-");
+        try
+        {
+            var now = DateTime.Now;
+            var path = PlatformClipPath.ClipPath(folder.FullName, now);
+            var writer = ClipBuilder.Build(H264, [Unit(10, "6501")], [])!.Writer;
+            File.WriteAllText(path, "existing");
+            try
+            {
+                writer.BuildToFile(path);
+                return "an occupied name was accepted";
+            }
+            catch (IOException)
+            {
+                if (File.ReadAllText(path) != "existing" || folder.EnumerateFiles().Count() != 1)
+                    return "the existing clip changed or an unfinished clip remained";
+            }
+
+            var next = PlatformClipPath.ClipPath(folder.FullName, now);
+            writer.BuildToFile(next);
+            return File.ReadAllBytes(next).SequenceEqual(writer.Build()) && folder.EnumerateFiles().Count() == 2
+                ? null : "a second save did not publish exactly one complete clip";
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
         }
     }
 

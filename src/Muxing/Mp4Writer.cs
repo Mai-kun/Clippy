@@ -150,30 +150,7 @@ internal sealed class Mp4Writer
     /// handle a shorter track by holding its last frame or silence. Truncating would silently throw
     /// away real recorded data, so the difference is preserved deliberately and reported by the caller.
     /// </summary>
-    public void BuildToFile(string outputPath)
-    {
-        var file = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
-        try
-        {
-            using (file)
-                BuildTo(file);
-        }
-        catch
-        {
-            // Without its moov, which is written last, no player opens the file, and it would count
-            // against the clips quota.
-            try
-            {
-                File.Delete(outputPath);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                Console.WriteLine($"Export: could not delete the unfinished {outputPath} ({ex.Message}).");
-            }
-
-            throw;
-        }
-    }
+    public void BuildToFile(string outputPath) => PlatformClipPath.Publish(outputPath, BuildTo);
 
     /// <summary>
     /// Serialises into an existing stream. Only the selftests and in-memory comparisons need this.
