@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 
@@ -306,9 +307,20 @@ internal sealed class AudioCapture : IDisposable
         }
     }
 
-    private static float Peak(ReadOnlySpan<float> samples)
+    internal static float Peak(ReadOnlySpan<float> samples)
     {
         var peak = 0f;
+        if (Vector.IsHardwareAccelerated && samples.Length >= Vector<float>.Count)
+        {
+            // Each lane tracks its own peak. The cast leaves a partial vector for the scalar tail.
+            var blocks = MemoryMarshal.Cast<float, Vector<float>>(samples);
+            var maxima = Vector<float>.Zero;
+            foreach (var block in blocks)
+                maxima = Vector.Max(maxima, Vector.Abs(block));
+            for (var i = 0; i < Vector<float>.Count; i++)
+                peak = Math.Max(peak, maxima[i]);
+            samples = samples[(blocks.Length * Vector<float>.Count)..];
+        }
         foreach (var sample in samples)
             peak = Math.Max(peak, Math.Abs(sample));
         return peak;

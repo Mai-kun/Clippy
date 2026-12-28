@@ -36,6 +36,7 @@ internal static class AudioPipelineSelfTest
         {
             Console.WriteLine("[SKIP] audio encoder: this Windows has no Media Foundation");
         }
+        PacketPeaks();
         LimiterLevels();
         GainChanges();
         FormatConversion();
@@ -50,6 +51,28 @@ internal static class AudioPipelineSelfTest
         SwitchesDevices();
         FollowsDefaultDevice();
         StopsWhileBusy();
+    }
+
+    private static void PacketPeaks()
+    {
+        var lanes = System.Numerics.Vector<float>.Count;
+        var packet = new float[3 * lanes + 1];
+        for (var length = 0; length <= packet.Length; length++)
+        {
+            var samples = packet.AsSpan(0, length);
+            samples.Clear();
+            Require(AudioCapture.Peak(samples) == 0, "nonzero peak in silence");
+            for (var i = 0; i < length; i++)
+            {
+                samples[i] = -1.25f;
+                Require(AudioCapture.Peak(samples) == 1.25f, "lost a negative peak or clipped it");
+                samples[i] = 0.5f;
+            }
+        }
+        packet[0] = float.PositiveInfinity;
+        Require(float.IsPositiveInfinity(AudioCapture.Peak(packet)), "lost infinite peak");
+        packet[0] = float.NaN;
+        Require(float.IsNaN(AudioCapture.Peak(packet)), "peak must propagate NaN like Math.Max");
     }
 
     // ---- Encoder ----------------------------------------------------------------------------------
