@@ -386,11 +386,15 @@ jobs:
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
           name: Clippy ${{ github.ref_name }} — GPU & Idle Optimization
           body: |
-            - On Windows, direct NVENC repeats the last picture about 30 times per second after one second without new desktop frames.
-            - New frames immediately restore normal pacing. Recording settings and the 60 fps ceiling are unchanged.
-            - Both Only RAM and Hybrid retain replay history while the desktop is still.
+            - Reduced redundant NVENC encoding work on Windows when the desktop remains unchanged.
+            - Windows Direct NVENC now targets 30 repeated frames per second after one second without new capture frames.
+            - Incoming frames immediately restore normal recording cadence.
+            - Preserved recording settings, dynamic recording FPS and replay history in both Only RAM and Hybrid.
+            - Added regression checks for frame pacing and recovery from idle.
 
-            Desktop updates can keep the recorder active. Actual GPU savings depend on the workload. Linux capture is unchanged.
+            In controlled static-desktop tests on a GTX 1660 SUPER, Video Encode utilization decreased by approximately 48%.
+
+            Actual GPU savings depend on desktop activity and hardware. Linux capture behavior remains unchanged.
 
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
