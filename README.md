@@ -3,7 +3,7 @@
 **English | [Русский](README_RU.md)**
 
 > **A featherweight, no-compromise instant replay recorder for Windows 10/11 and Linux (Wayland).**  
-> A ShadowPlay and Medal replacement with none of the Electron bloat, none of the mandatory logins, and none of the background CPU tax.
+> An alternative to ShadowPlay and Medal without a required account.
 
 [![GitHub Release](https://img.shields.io/github/v/release/Mai-kun/Clippy?style=flat-square&color=blue)](https://github.com/Mai-kun/Clippy/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
@@ -18,7 +18,8 @@ Most modern game recorders (Medal, Outplayed) are built on Electron: 300–500 M
 
 **Clippy attacks the problem from the systems side:**
 
-* 🚀 **0.2% CPU and 0-copy VRAM:** the desktop frame captured via `Windows.Graphics.Capture` goes straight into the NVENC chip in video-card memory — no hundreds of MB/s pumped through the CPU and PCIe.
+* 🚀 **Direct NVENC on Windows** — Clippy passes the desktop texture from `Windows.Graphics.Capture` to NVENC in GPU memory.
+* **Idle recording on Windows** — Direct NVENC targets 30 repeats per second after one second without new desktop frames. The first new frame restores normal pacing. [Measurements and limitations](docs/idle-v1.15.0.md)
 * 📦 **Tiny footprint (~8 MB):** a fully native executable (Native AOT) with no .NET Runtime requirement. The release archive weighs about 4 MB.
 * 🧠 **Only RAM by default.** Clippy keeps replay history in memory without writing temporary video or audio files. Choose **Hybrid (RAM + SSD)** in the tray to use less RAM.
 * 🎬 **Hardware HEVC (H.265) out of the box:** a three-minute clip weighs 110–140 MB at the default 6 Mbps, and about half of that at 3 Mbps.
