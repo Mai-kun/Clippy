@@ -807,6 +807,7 @@ internal sealed partial class ScreenCapture : IDisposable
     private bool deviceLost = true;
     private readonly RecoveryBackoff recovery = new();
     private bool failureShown;
+    private bool historyWarning;
 
     /// <summary>The monitor that is captured, and whether the last check found another one in its place.</summary>
     private nint capturedMonitor;
@@ -878,12 +879,6 @@ internal sealed partial class ScreenCapture : IDisposable
                 pendingFps = null;
 
                 var latest = videoRing is null ? lastFrameTime.TotalSeconds : videoRing.LatestTimestamp;
-                if (latest is { } picture && recovery.Observe(picture))
-                {
-                    failureShown = false;
-                    UpdateService.LogDiagnostic($"Capture: recording at {videoWidth}x{videoHeight}.");
-                }
-
                 // A dead encoder takes the same way as a lost device, which is often what killed it.
                 var stalled = !captureLost && videoRing is not null &&
                     recovery.OutputStalled(stopwatch.Elapsed.TotalSeconds, latest);
@@ -906,10 +901,23 @@ internal sealed partial class ScreenCapture : IDisposable
 
                 if (!captureLost)
                 {
+                    if (latest is { } picture && recovery.Observe(picture))
+                    {
+                        if (failureShown)
+                            Tell("Recording Resumed", "Screen capture is working again.");
+                        failureShown = false;
+                        UpdateService.LogDiagnostic($"Capture: recording at {videoWidth}x{videoHeight}.");
+                    }
                     KeepAlive();
                     return;
                 }
 
+                // A restart can succeed repeatedly without producing a picture.
+                if (stalled && recovery.Attempts >= 3 && !failureShown && CaptureInterop.PrimaryMonitor() != 0)
+                {
+                    failureShown = true;
+                    Tell("Not Recording", "No new video. Retrying capture.", notRecording: true);
+                }
                 problem ??= "The screen capture is restarting";
                 if (!recovery.Due(stopwatch.Elapsed.TotalSeconds))
                     return;
@@ -941,8 +949,15 @@ internal sealed partial class ScreenCapture : IDisposable
         finally
         {
             // Every way out passes here while a clip is still being finished, which can take a while.
+            if (tray != null && !stopped.IsSet && problem == null && !failureShown && videoSpool != null)
+            {
+                var from = stopwatch.Elapsed.TotalSeconds - Math.Max(config.ShortClipSeconds, config.LongClipSeconds);
+                NotificationCenter.ReportHistory(NotificationCenter.ReducedHistory(videoSpool, audioSpool, from), ref historyWarning);
+            }
             tray?.SetTip(stopped.IsSet ? "Clippy - closing"
-                : problem is { } reason ? $"Clippy - not recording: {reason}"
+                : failureShown && problem is { } reason ? $"Clippy - not recording: {reason}"
+                : problem != null || failureShown ? "Clippy - restarting capture"
+                : historyWarning ? "Clippy - recording with reduced replay history"
                 : "Clippy - recording");
             long sample = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
             try

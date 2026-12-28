@@ -401,7 +401,9 @@ internal sealed class LinuxTrayIcon : IDisposable
         w.EndArray(lengthPosition, contentStart);
     }
 
-    private static void WriteToolTip(DbusWriter w)
+    public volatile string Tip = "Starting capture";
+
+    private void WriteToolTip(DbusWriter w)
     {
         // The value of the variant is a STRUCT: it must sit on an 8-byte boundary of its own,
         // which nothing before it guarantees (the variant's 3-byte signature just ended here).
@@ -410,7 +412,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         var (lengthPosition, contentStart) = w.BeginArray(8);
         w.EndArray(lengthPosition, contentStart);
         w.String("Clippy");
-        w.String("Instant replay recorder");
+        w.String(Tip);
     }
 
     private static string IntrospectXml(string path, string interfaceName) =>

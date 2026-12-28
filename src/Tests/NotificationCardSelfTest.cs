@@ -285,6 +285,19 @@ internal static class NotificationCardSelfTest
             Expect((presenter.Payload.Subtitle, presenter.Payload.ForceVisual), ("old driver", false), "card of a fallback");
             NotificationCenter.ClipNotSaved("no encoder");
             Expect((presenter.Payload.Subtitle, presenter.Payload.ForceVisual), ("no encoder", true), "card of a refused clip");
+
+            var warned = false;
+            NotificationCenter.ReportHistory(true, ref warned);
+            Expect((presenter.Payload.Title, presenter.Payload.ForceVisual), ("Reduced Replay History", false), "disk failure");
+            NotificationCenter.ClipNotSaved("disk full");
+            NotificationCenter.ReportHistory(true, ref warned);
+            Expect(presenter.Payload.Title, "Clip Not Saved", "a repeated disk warning replaced the export error");
+            NotificationCenter.ReportHistory(false, ref warned);
+            Expect(presenter.Payload.Title, "Clip Not Saved", "history refill overwrote a failure");
+            NotificationCenter.ReportHistory(true, ref warned);
+            Expect(presenter.Payload.Title, "Reduced Replay History", "new disk failure after refill");
+            presenter.Unavailable = true;
+            NotificationCenter.RecorderNotice("Recording Resumed", "Capture is working.", false);
         }
         finally
         {
@@ -295,7 +308,12 @@ internal static class NotificationCardSelfTest
     private sealed class LastCard : INotificationPresenter
     {
         public NotificationPayload Payload { get; private set; } = new();
-        public void ShowOrUpdate(NotificationPayload payload) => Payload = payload;
+        public bool Unavailable;
+        public void ShowOrUpdate(NotificationPayload payload)
+        {
+            if (Unavailable) throw new IOException("notification surface disconnected");
+            Payload = payload;
+        }
         public void Dispose() { }
     }
 

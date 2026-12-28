@@ -256,7 +256,40 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             using var terminated = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnSignal);
             using var hungUp = PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnSignal);
 
-            stopped.Wait();
+            // Reuse the main wait. No extra thread and no polling in headless mode.
+            bool historyWarning = false;
+            while (!stopped.Wait(tray is null ? Timeout.Infinite : 1000))
+            {
+                if (!Monitor.TryEnter(videoRestartGate))
+                    continue;
+                bool resumed = false;
+                try
+                {
+                    if (video is null)
+                    {
+                        tray!.Tip = failureAt.HasValue ? "Not recording" : "Restarting capture";
+                        continue;
+                    }
+                    // A new pipeline can still be pointing at the old replay history.
+                    if (failureAt is { } failed)
+                    {
+                        if (videoRing.LatestTimestamp is not { } latest || latest <= failed)
+                        {
+                            tray!.Tip = "Restarting capture";
+                            continue;
+                        }
+                        failureAt = null;
+                        resumed = true;
+                    }
+                }
+                finally { Monitor.Exit(videoRestartGate); }
+
+                if (resumed)
+                    NotificationCenter.RecorderNotice("Recording Resumed", "Screen capture is working again.", false);
+                var from = stopwatch.Elapsed.TotalSeconds - Math.Max(config.ShortClipSeconds, config.LongClipSeconds);
+                NotificationCenter.ReportHistory(NotificationCenter.ReducedHistory(videoSpool, audioSpool, from), ref historyWarning);
+                tray!.Tip = historyWarning ? "Recording with reduced replay history" : "Recording";
+            }
             Console.WriteLine("Recording stopped.");
 
             // A clip that is being written gets finished, and no other one begins: what an export reads
@@ -447,7 +480,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             {
                 Console.WriteLine("Video: recording continues without video until 'Select Screen' or a restart.");
                 noVideoReason = "Choose a screen in the tray: Select Screen";
-                NotificationCenter.RecorderNotice("Not Recording", noVideoReason, notRecording: true);
+                WarnNoVideo(noVideoReason);
             }
             return;
         }
@@ -461,11 +494,20 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         {
             noVideoReason = "The screen capture is restarting";
             // Not at once: during a login the first attempts usually fail.
-            if (videoRetries == 3)
-                NotificationCenter.RecorderNotice("Not Recording", "The screen capture does not start, still trying", notRecording: true);
+            if (videoRetries >= 3)
+                WarnNoVideo("The screen capture does not start, still trying");
         }
         var delay = TimeSpan.FromSeconds(Math.Min(60, 3 << Math.Min(videoRetries++, 5)));
         videoRetryTimer = new Timer(_ => RetryVideo(), null, delay, Timeout.InfiniteTimeSpan);
+    }
+
+    private double? failureAt;
+
+    private void WarnNoVideo(string reason)
+    {
+        if (failureAt.HasValue) return;
+        failureAt = stopwatch.Elapsed.TotalSeconds;
+        NotificationCenter.RecorderNotice("Not Recording", reason, notRecording: true);
     }
 
     private void RetryVideo()

@@ -57,14 +57,35 @@ internal static class NotificationCenter
     /// The recorder does something else than the settings ask for, or nothing at all. In that case no key
     /// will save a clip, and it is shown in Sound Only mode as well.
     /// </summary>
-    public static void RecorderNotice(string title, string reason, bool notRecording) => Dispatch(new NotificationPayload
+    public static void RecorderNotice(string title, string reason, bool notRecording)
     {
-        Kind = NotificationKind.Info,
-        Title = title,
-        Subtitle = reason,
-        ForceVisual = notRecording,
-        HoldMs = 4500,
-    });
+        try
+        {
+            Dispatch(new NotificationPayload
+            {
+                Kind = NotificationKind.Info,
+                Title = title,
+                Subtitle = reason,
+                ForceVisual = notRecording,
+                HoldMs = 4500,
+            });
+        }
+        catch (Exception) { } // A failed presenter must not end the recorder's health check.
+    }
+
+    // Called by the tray health checks, never by an encoder. A first successful
+    // write ends the I/O failure, but the missing history still needs to refill.
+    internal static bool ReducedHistory(DiskSpooler? video, DiskSpooler? audio, double requestedFrom) =>
+        video is not null && audio is not null &&
+        (video.Degraded || audio.Degraded || Math.Max(video.LostUntil, audio.LostUntil) >= requestedFrom);
+
+    internal static void ReportHistory(bool reduced, ref bool warned)
+    {
+        if (reduced == warned) return;
+        warned = reduced;
+        if (reduced)
+            RecorderNotice("Reduced Replay History", "Hybrid disk buffer unavailable or refilling. Clips may be shorter.", false);
+    }
 
     /// <summary>Called once per recording, after releasing the replay lock.</summary>
     public static void ReplayLimited()
