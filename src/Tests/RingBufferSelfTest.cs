@@ -51,7 +51,7 @@ internal static class RingBufferSelfTest
         failures += Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
         failures += Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);
         failures += Check("limiter: 60 fps from every faster screen, and no burst after a pause", LimiterReachesTheFullRate);
-        failures += Check("repeater: a still screen fills the bitrate, and never overfills it", StillScreenRepeats);
+        failures += Check("repeater: fill short gaps and ease off during WGC inactivity", StillScreenRepeats);
 
         Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
         return failures;
@@ -524,7 +524,7 @@ internal static class RingBufferSelfTest
                     }
 
                     checks++;
-                    while (repeater.Next(checkAt, last) is { } at)
+                    while (repeater.Next(checkAt, last, 100 + fresh / hz) is { } at)
                     {
                         if (at <= last || at > checkAt)
                             return $"a repeat at {at:F3} after a picture at {last:F3}";
@@ -535,15 +535,32 @@ internal static class RingBufferSelfTest
                 var fps = total / (double)Seconds;
                 if (fps is < 29 or > 60.5)
                     return $"NVENC gets {fps:F1} pictures a second from a {hz} fps screen";
-                if (hz <= 3 && fps < 55)
+                if (hz == 3 && fps < 55)
                     return $"a screen of {hz} fps is filled up to {fps:F1} only";
             }
         }
 
+        // A lone change after a long pause resumes the usual cadence immediately.
+        var idle = new FrameRepeater(Period);
+        double latest = 0;
+        int repeats = 0;
+        for (int tick = 1; tick <= 180000; tick += 16)
+            while (idle.Next(tick / 1000.0, latest, 0) is { } next)
+            {
+                if (next <= latest || next - latest > 2 * Period + 1e-9)
+                    return $"unexpected repeat {latest} -> {next}";
+                latest = next;
+                repeats++;
+            }
+        if (repeats is < 5425 or > 5430 || latest >= 180 || 180 - latest > 0.1)
+            return $"{repeats} repeats through {latest} s after three minutes idle";
+        if (idle.Next(180.04, 180, 180) != 180 + Period)
+            return "a fresh picture did not restore full-rate repeats";
+
         // A computer that slept for an hour does not encode that hour.
         var after = 0;
         double newest = 100;
-        while (new FrameRepeater(Period).Next(3700, newest) is { } at)
+        while (new FrameRepeater(Period).Next(3700, newest, 100) is { } at)
             (newest, after) = (at, after + 1);
         return after is >= 1 and <= 16 ? null : $"{after} pictures to make up for an hour";
     }

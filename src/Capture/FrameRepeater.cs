@@ -13,8 +13,8 @@ namespace Clippy;
 /// period, which is the rate NVENC is told, and content of 30 fps and up is left as it is.
 /// </para>
 /// <para>
-/// The native capture on Linux has the same rule, frame_pacing_repeat_at in c_src/frame_pacing.h. A change
-/// here belongs there too.
+/// After a second without a WGC picture, repeat at 30 fps. This still gives the encoder 60 pictures
+/// per two-second IDR interval. PipeWire uses its own pacing in c_src/frame_pacing.h.
 /// </para>
 /// </remarks>
 internal sealed class FrameRepeater(double periodSeconds)
@@ -26,10 +26,11 @@ internal sealed class FrameRepeater(double periodSeconds)
     /// The time of the next repeat, or null when none is due. It lies at least one period back, so that a
     /// new picture, which is stamped before it is delivered, still comes after it.
     /// </summary>
-    public double? Next(double now, double lastPicture)
+    public double? Next(double now, double lastPicture, double lastSource)
     {
-        if (now - lastPicture < 2 * periodSeconds)
+        var period = now - lastSource >= 1.0 ? 2 * periodSeconds : periodSeconds;
+        if (now - lastPicture < 2 * period)
             return null;
-        return Math.Max(lastPicture + periodSeconds, now - LongestCatchUpSeconds);
+        return Math.Max(lastPicture + period, now - LongestCatchUpSeconds);
     }
 }

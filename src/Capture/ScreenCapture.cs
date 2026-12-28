@@ -715,6 +715,8 @@ internal sealed partial class ScreenCapture : IDisposable
                 // qpcPosition it is that clock in real time (100 ns units), not in counter ticks, so
                 // the stopwatch origin is subtracted once and both tracks share one hardware clock.
                 var captureSeconds = frame.SystemRelativeTime.TotalSeconds - masterZeroSeconds;
+                // Even a frame skipped by the limiter ends a period of WGC inactivity.
+                lastSourceSeconds = captureSeconds;
                 bool accepted = limiter.Admit(captureSeconds);
                 if (CaptureTrace.Enabled)
                 {
@@ -817,6 +819,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
     /// <summary>The newest picture of the screen, kept so that a still one can be encoded again.</summary>
     private Direct3D11CaptureFrame? heldFrame;
+    private double lastSourceSeconds;
     private double lastEncodeSeconds;
     private double lastCaptureSeconds = double.NegativeInfinity;
 
@@ -1033,8 +1036,7 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     /// <summary>
-    /// Fills the pauses of a screen that changes little, so that direct NVENC gets its pictures at the rate
-    /// it was told and with them the whole bitrate.
+    /// Fills short gaps at the configured rate. A still screen needs fewer repeats to keep IDRs sharp.
     /// </summary>
     /// <remarks>
     /// Not for ffmpeg, where every picture is a copy through system memory and maybe work for the CPU.
@@ -1058,7 +1060,7 @@ internal sealed partial class ScreenCapture : IDisposable
                 return;
 
             var now = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency - masterZeroSeconds;
-            while (!target.Failed && repeater.Next(now, lastCaptureSeconds) is { } at)
+            while (!target.Failed && repeater.Next(now, lastCaptureSeconds, lastSourceSeconds) is { } at)
             {
                 EncodeFrame(target, frame, at);
                 if (ReplayProfile.Enabled) repeated++;
