@@ -98,7 +98,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
     /// </summary>
     public static List<(string Name, string Description)> ListSinks()
     {
-        var output = RunPactlLocalized("list", "sinks");
+        var output = RunPactl("list", "sinks") ?? "";
         var sinks = new List<(string, string)>();
         string? name = null;
         string? description = null;
@@ -142,41 +142,28 @@ internal sealed class LinuxAudioPipeline : IDisposable
         try
         {
             var startInfo = new ProcessStartInfo { FileName = "pactl", RedirectStandardOutput = true };
-            foreach (var argument in arguments)
-                startInfo.ArgumentList.Add(argument);
-            using var process = Process.Start(startInfo);
-            if (process is null)
-                return null;
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit(5000);
-            return output;
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-        {
-            return null;
-        }
-    }
-
-    /// <summary>RunPactl, with the locale pinned to C so the output's keys never translate.</summary>
-    private static string RunPactlLocalized(params string[] arguments)
-    {
-        try
-        {
-            var startInfo = new ProcessStartInfo { FileName = "pactl", RedirectStandardOutput = true };
             startInfo.Environment["LC_ALL"] = "C";
             startInfo.Environment["LANG"] = "C";
             foreach (var argument in arguments)
                 startInfo.ArgumentList.Add(argument);
             using var process = Process.Start(startInfo);
             if (process is null)
-                return "";
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit(5000);
-            return output;
+                return null;
+            // Drain while waiting. A blocked sound server must not hold the restart
+            // gate during pause, or the menu lock while enumerating devices.
+            var output = process.StandardOutput.ReadToEndAsync();
+            if (!process.WaitForExit(5000))
+            {
+                process.Kill();
+                return null;
+            }
+            return process.ExitCode == 0
+                ? output.WaitAsync(TimeSpan.FromSeconds(1)).GetAwaiter().GetResult()
+                : null;
         }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException or TimeoutException)
         {
-            return "";
+            return null;
         }
     }
 
@@ -227,7 +214,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
     /// </summary>
     public static List<(string Name, string Description)> ListSources()
     {
-        var output = RunPactlLocalized("list", "sources");
+        var output = RunPactl("list", "sources") ?? "";
         var sources = new List<(string, string)>();
         string? name = null;
         string? description = null;
