@@ -1,0 +1,161 @@
+// Windows Native AOT developer probe. Stage in an isolated checkout as described in
+// docs/storage-export-optimization.md. The payloads model sizes and timing only.
+// Define COPY_BASELINE for the v1.16.0 tuple-returning SliceReplay.
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+
+namespace Clippy;
+
+internal static partial class StorageBench
+{
+    const int End = 190, Fps = 60;
+    static readonly StreamFormat H264 = new([0x67, 66, 0, 40, 1], [0x68, 1], null, 1920, 1080);
+
+    public static int Run()
+    {
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        var dir = Directory.CreateTempSubdirectory("clippy-bench-");
+        try
+        {
+            string path = Path.Combine(dir.FullName, "bench.mp4");
+            Console.WriteLine("BENCH,mbps,seconds,limitMiB,run,warnings,livePayload,liveArrays,poolBefore,poolAfter,video,audio,clipSeconds,snapshotBytes,totalBytes,snapshotMs,totalMs,privateStart,privatePeak,wsStart,wsPeak,heapStart,heapPeak,gc0,gc1,gc2,fileBytes,sha256");
+            foreach (var (mbps, limit) in new[] { (6, 1024), (20, 1024), (20, 64) })
+            {
+                var config = new ClippyConfig { BufferStorageMode = "ram_only", MaxBufferMemoryMB = limit };
+                int warnings = 0;
+                var (video, audio, _, _) = RingBuffer.CreateReplay(config, null, 32, () => warnings++);
+                Fill(video, audio, mbps);
+                long live = video.RetainedBytes + audio.RetainedBytes;
+                long payload = video.Packets.Concat(audio.Packets).Sum(p => (long)p.Length);
+                if (live > limit * 1048576L || warnings != (limit == 64 ? 1 : 0))
+                    throw new InvalidOperationException("Unexpected replay budget");
+                if (mbps == 6) Export(video, audio, path, 2, null); // JIT and publication warm-up
+                foreach (int seconds in limit == 64 ? new[] { 180 } : new[] { 30, 180 })
+                {
+                    GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                    string? expected = null;
+                    for (int run = 1; run <= 3; run++)
+                    {
+                        string hash = Export(video, audio, path, seconds,
+                            $"BENCH,{mbps},{seconds},{limit},{run},{warnings},{payload},{live}");
+                        expected ??= hash;
+                        if (hash != expected) throw new InvalidDataException("Repeated exports differ");
+                    }
+                }
+                video.Clear();
+                audio.Clear();
+                PacketBufferPool.Trim();
+            }
+            return 0;
+        }
+        finally { dir.Delete(); }
+    }
+
+    static void Fill(RingBuffer video, RingBuffer audio, int mbps)
+    {
+        // Exactly two seconds of video per GOP, with an IDR about eight times a P picture.
+        int gop = Fps * 2, bytes = mbps * 250000, delta = bytes / (gop + 7);
+        var frame = new byte[bytes - (gop - 1) * delta];
+        var rng = new Random(117);
+        rng.NextBytes(frame);
+        var adts = new byte[348]; // AAC-LC stereo 48 kHz, 341 payload bytes per 1024 samples
+        rng.NextBytes(adts);
+        Convert.FromHexString("FFF14C802B9FFC").CopyTo(adts, 0);
+        int a = 0;
+        for (int i = 0; i < End * Fps; i++)
+        {
+            bool key = i % gop == 0;
+            frame[0] = key ? (byte)0x65 : (byte)0x41;
+            BitConverter.TryWriteBytes(frame.AsSpan(1), i);
+            video.Push(frame.AsSpan(0, key ? frame.Length : delta), (double)i / Fps, key);
+            while (a * 1024L * Fps < (i + 1) * 48000L)
+            {
+                BitConverter.TryWriteBytes(adts.AsSpan(7), a);
+                audio.Push(adts, a * 1024.0 / 48000, true);
+                a++;
+            }
+        }
+    }
+
+    static string Export(RingBuffer video, RingBuffer audio, string path, int seconds, string? prefix)
+    {
+        int pool = PacketBufferPool.CachedBytes;
+        using var stop = new ManualResetEvent(false);
+        var start = Memory();
+        var peak = start;
+        long heap = GC.GetTotalMemory(false), heapPeak = heap;
+        var sampler = new Thread(() =>
+        {
+            do
+            {
+                var m = Memory();
+                heapPeak = Math.Max(heapPeak, GC.GetTotalMemory(false));
+                peak.Private = Math.Max(peak.Private, m.Private);
+                peak.Ws = Math.Max(peak.Ws, m.Ws);
+            } while (!stop.WaitOne(1));
+        }) { IsBackground = true };
+        bool published = false;
+        sampler.Start();
+        try
+        {
+            int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
+            long alloc = GC.GetAllocatedBytesForCurrentThread();
+            long t0 = Stopwatch.GetTimestamp();
+#if COPY_BASELINE
+            var (v, a) = ClipBuilder.SliceReplay(video, audio, null, null, End - seconds, End);
+#else
+            using var lease = ClipBuilder.SliceReplay(video, audio, null, null, End - seconds, End);
+            var (v, a) = (lease.Video, lease.Audio);
+#endif
+            long t1 = Stopwatch.GetTimestamp();
+            long snapshot = GC.GetAllocatedBytesForCurrentThread() - alloc;
+            var clip = ClipBuilder.Build(H264, v, a) ?? throw new InvalidDataException("Empty clip");
+            clip.Writer.BuildToFile(path);
+            published = true;
+            if (a.Count == 0 || !v[0].IsKeyframe || v.Count != (int)Math.Round((End - Math.Max(video.OldestSeconds, End - seconds)) * Fps))
+                throw new InvalidDataException("Unexpected slice");
+            int pictures = v.Count, sound = a.Count;
+#if !COPY_BASELINE
+            lease.Dispose();
+#endif
+            PacketBufferPool.Trim();
+            long t2 = Stopwatch.GetTimestamp();
+            long total = GC.GetAllocatedBytesForCurrentThread() - alloc;
+            var end = Memory();
+            long heapEnd = GC.GetTotalMemory(false);
+            stop.Set();
+            sampler.Join();
+            g0 = GC.CollectionCount(0) - g0;
+            g1 = GC.CollectionCount(1) - g1;
+            g2 = GC.CollectionCount(2) - g2;
+            using var file = File.OpenRead(path);
+            string hash = Convert.ToHexString(SHA256.HashData(file));
+            if (prefix != null)
+                Console.WriteLine($"{prefix},{pool},{PacketBufferPool.CachedBytes},{pictures},{sound},{clip.Seconds:F3},{snapshot},{total}," +
+                    $"{Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds:F4},{Stopwatch.GetElapsedTime(t0, t2).TotalMilliseconds:F4}," +
+                    $"{start.Private},{Math.Max(peak.Private, end.Private)},{start.Ws},{Math.Max(peak.Ws, end.Ws)},{heap},{Math.Max(heapPeak, heapEnd)},{g0},{g1},{g2},{file.Length},{hash}");
+            return hash;
+        }
+        finally
+        {
+            if (sampler.IsAlive) { stop.Set(); sampler.Join(); }
+            if (published) File.Delete(path);
+        }
+    }
+
+    // Windows PROCESS_MEMORY_COUNTERS_EX. Avoid managed allocations on the sampling thread.
+    [LibraryImport("kernel32.dll", EntryPoint = "K32GetProcessMemoryInfo")]
+    private static unsafe partial int ReadMemory(nint process, nuint* counters, uint size);
+
+    static unsafe (long Private, long Ws) Memory()
+    {
+        const int fields = 9;
+        uint size = (uint)(8 + fields * sizeof(nuint));
+        nuint* p = stackalloc nuint[fields + 8 / sizeof(nuint)];
+        if (ReadMemory(-1, p, size) == 0) throw new InvalidOperationException("Process memory unavailable");
+        p += 8 / sizeof(nuint); // skip DWORD cb and PageFaultCount
+        return ((long)p[8], (long)p[1]);
+    }
+}
