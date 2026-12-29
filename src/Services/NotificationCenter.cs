@@ -73,6 +73,10 @@ internal static class NotificationCenter
         catch (Exception) { } // A failed presenter must not end the recorder's health check.
     }
 
+    internal static void RecordingPaused(bool paused) =>
+        RecorderNotice(paused ? "Recording Paused" : "Recording Resumed",
+            paused ? "Replay history cleared." : "Building new replay history.", notRecording: paused);
+
     // Called by the tray health checks, never by an encoder. A first successful
     // write ends the I/O failure, but the missing history still needs to refill.
     internal static bool ReducedHistory(DiskSpooler? video, DiskSpooler? audio, double requestedFrom) =>

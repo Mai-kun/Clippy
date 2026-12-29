@@ -279,6 +279,10 @@ internal static class NotificationCardSelfTest
         NotificationCenter.SetPresenter(presenter);
         try
         {
+            NotificationCenter.RecordingPaused(true);
+            Expect((presenter.Payload.Title, presenter.Payload.ForceVisual), ("Recording Paused", true), "pause");
+            NotificationCenter.RecordingPaused(false);
+            Expect(presenter.Payload.Subtitle, "Building new replay history.", "resume");
             NotificationCenter.RecorderNotice("Not Recording", "no encoder", notRecording: true);
             Expect((presenter.Payload.Subtitle, presenter.Payload.ForceVisual), ("no encoder", true), "card without an encoder");
             NotificationCenter.RecorderNotice("Recording Without NVENC", "old driver", notRecording: false);
