@@ -384,13 +384,13 @@ jobs:
           # published a zip and no installer without failing a single step.
           fail_on_unmatched_files: true
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
-          name: Clippy ${{ github.ref_name }} — Windows Audio Optimization
+          name: Clippy ${{ github.ref_name }} — Storage & Export Optimization
           body: |
-            - Reduced CPU work when measuring peak audio levels on Windows using SIMD where available.
-            - Added regression checks for silence, clipping-range peaks and partial blocks.
-            - Preserved recording settings, audio timing, Direct NVENC idle pacing and Linux capture behavior.
+            - Reduced temporary memory use when saving Only RAM clips on Windows and Linux.
+            - Clippy now reads selected replay packets directly while writing the MP4.
+            - Added checks for packet eviction, recording resets and failed saves during export.
 
-            On a Ryzen 5 2600, the peak calculation alone ran approximately four times as fast in isolated tests. Overall recorder CPU usage varies with system load.
+            Recording settings and Hybrid storage behavior remain unchanged. Memory savings vary with clip length and bitrate.
 
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
