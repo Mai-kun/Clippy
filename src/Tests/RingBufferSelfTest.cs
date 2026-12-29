@@ -25,8 +25,8 @@ internal static class RingBufferSelfTest
         failures += Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
         failures += Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
         failures += Check("replay: repeated snapshots survive capture resets in both modes", ReplaySnapshotsAcrossResets);
-        failures += Check("replay: eviction and reset cannot recycle a snapshot during copy", CopyDuringEviction);
-        failures += Check("replay: equal-time packets survive cross-track budget eviction", CopyDuringBudgetEviction);
+        failures += Check("replay: eviction and reset cannot recycle borrowed packets", BorrowDuringEviction);
+        failures += Check("replay: equal-time packets survive cross-track budget eviction", BorrowDuringBudgetEviction);
         failures += Check("replay: rapid snapshots during a video-only restart", ReplayDuringRestart);
         failures += Check("replay: one memory budget, VBR spikes and oversized packets", ReplayBudget);
         failures += Check("replay: concurrent capture cannot overwrite snapshots", ReplayConcurrency);
@@ -104,14 +104,15 @@ internal static class RingBufferSelfTest
                 foreach (var seconds in new[] { 30, 180 })
                 {
                     var before = GC.GetAllocatedBytesForCurrentThread();
-                    var (v, a) = ClipBuilder.SliceReplay(video, audio, vs, ads, 200 - seconds, 200);
+                    using var snapshot = ClipBuilder.SliceReplay(video, audio, vs, ads, 200 - seconds, 200);
+                    var (v, a) = (snapshot.Video, snapshot.Audio);
                     var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
                     if (v.Count != seconds + 1 || a.Count != v.Count || !v[0].IsKeyframe ||
                         v[0].CaptureClockSeconds != 200 - seconds || a[0].Span[0] != 200 - seconds)
                         return $"{mode} lost part of the {seconds} second clip";
-                    // Payload is 248 KiB. Copying all 190 seconds would allocate over 1.4 MiB.
-                    if (!hybrid && seconds == 30 && allocated > 512 * 1024)
-                        return $"short clip allocated {allocated} bytes";
+                    // Even the short payload alone is 248 KiB. Only allocate the two lists.
+                    if (!hybrid && allocated > 64 * 1024)
+                        return $"{seconds}s clip allocated {allocated} bytes";
                 }
                 if (!hybrid)
                 {
@@ -154,8 +155,8 @@ internal static class RingBufferSelfTest
 
                     // The last picture is between keyframes. Both tracks must include the extra second.
                     var end = start + 199;
-                    var shortClip = ClipBuilder.SliceReplay(video, audio, vs, ads, end - 30, end);
-                    var longClip = ClipBuilder.SliceReplay(video, audio, vs, ads, end - 180, end);
+                    using var shortClip = ClipBuilder.SliceReplay(video, audio, vs, ads, end - 30, end);
+                    using var longClip = ClipBuilder.SliceReplay(video, audio, vs, ads, end - 180, end);
                     video.Clear();
                     audio.Clear();
                     vs?.Reset(end);
@@ -165,7 +166,7 @@ internal static class RingBufferSelfTest
                         DiskSpooler.SliceHybrid(audio, ads, start, end).Count != 0)
                         return $"{mode} retained old history after reset at {end}";
 
-                    // Exercise reuse of returned buffers while the previous exports still own their copies.
+                    // Exercise reuse of returned buffers while previous exports still read their snapshots.
                     video.Push([255], end + 0.5, true);
                     audio.Push([255], end + 0.5, true);
                     foreach (var (clip, first) in new[] { (shortClip, 168), (longClip, 18) })
@@ -190,10 +191,9 @@ internal static class RingBufferSelfTest
         return null;
     }
 
-    private static string? CopyDuringEviction()
+    private static string? BorrowDuringEviction()
     {
-        var config = new ClippyConfig { MaxBufferMemoryMB = 1, BufferStorageMode = "ram_only" };
-        var (video, audio, _, _) = RingBuffer.CreateReplay(config, null, 32);
+        var (video, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig { MaxBufferMemoryMB = 1 }, null, 32);
         void Fill(int i)
         {
             video.Push(BitConverter.GetBytes(i), i, true);
@@ -201,39 +201,45 @@ internal static class RingBufferSelfTest
         }
         Fill(10);
         Fill(11);
-        var saved = video.TryCopyReplay(audio, 10, 11, () =>
-        {
-            if (Monitor.IsEntered(video.Gate)) throw new InvalidOperationException("gate held during copy");
-            // A second snapshot must not clear the first reader's protection.
-            var nested = ClipBuilder.SliceReplay(video, audio, null, null, 10, 11);
-            if (nested.Video.Count != 2 || nested.Audio.Count != 2) throw new InvalidOperationException();
-            PacketBufferPool.Trim();
-            // Force time eviction on video and an explicit reset on audio.
-            video.Push(BitConverter.GetBytes(400), 400, true);
-            audio.Clear();
-            if (PacketBufferPool.CachedBytes != 0) throw new InvalidOperationException("exposed rented data");
-            Fill(401);
-            Fill(402);
-        });
-        if (saved is not { } pair || pair.Video.Count != 2 || pair.Audio.Count != 2)
-            return "lost original snapshot";
+        using var saved = ClipBuilder.SliceReplay(video, audio, null, null, 10, 11);
+        if (Monitor.IsEntered(video.Gate) || saved.Video[0] != video.Packets[0] || saved.Audio[0] != audio.Packets[0])
+            return "the snapshot copied packets or held the gate";
+        using (var nested = ClipBuilder.SliceReplay(video, audio, null, null, 10, 11))
+            if (nested.Video[0].Data == saved.Video[0].Data || nested.Audio[0].Data == saved.Audio[0].Data)
+                return "a second reader shared the first lease";
+
+        PacketBufferPool.Trim();
+        video.Push(BitConverter.GetBytes(400), 400, true);
+        audio.Clear();
+        if (PacketBufferPool.CachedBytes != 0 || saved.EvictedBytes != 4 * 512)
+            return "eviction exposed borrowed arrays";
+        // Model a stalled file write through repeated compaction and pool reuse.
+        for (int i = 401; i <= 4500; i++) Fill(i);
+        if (saved.EvictedBytes != 4 * 512 || PacketBufferPool.CachedBytes == 0)
+            return "a stalled export retained unrelated evictions";
         for (int i = 0; i < 2; i++)
-            if (BitConverter.ToInt32(pair.Video[i].Span) != 10 + i ||
-                BitConverter.ToInt32(pair.Audio[i].Span) != ~(10 + i))
+            if (BitConverter.ToInt32(saved.Video[i].Span) != 10 + i ||
+                BitConverter.ToInt32(saved.Audio[i].Span) != ~(10 + i))
                 return "payload was reused while the snapshot was in progress";
+        saved.Dispose();
         try
         {
-            video.TryCopyReplay(audio, 400, 402, () => throw new OperationCanceledException());
-            return "copy did not throw";
+            using var next = video.TryBorrowReplay(audio, 4499, 4500);
+            if (next is null) return "could not start a second export";
+            saved.Dispose();
+            if (video.TryBorrowReplay(audio, 4499, 4500) != null)
+                return "repeated disposal released a later snapshot";
+            throw new OperationCanceledException();
         }
         catch (OperationCanceledException) { }
         PacketBufferPool.Trim();
         video.Clear();
         audio.Clear();
-        return PacketBufferPool.CachedBytes == 0 ? "failed copy disabled pool returns" : null;
+        using var after = video.TryBorrowReplay(audio, 0, 4500);
+        return after is null || PacketBufferPool.CachedBytes == 0 ? "failed export left a lease" : null;
     }
 
-    private static string? CopyDuringBudgetEviction()
+    private static string? BorrowDuringBudgetEviction()
     {
         const int mib = 1024 * 1024;
         var (video, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig { MaxBufferMemoryMB = 1 }, null, 32);
@@ -247,24 +253,21 @@ internal static class RingBufferSelfTest
         audio.Push([8], 1, true);
         audio.Push([9], 2, true);
 
-        var saved = video.TryCopyReplay(audio, 1, 1, () =>
-        {
-            // A single audio allocation consumes the entire shared budget before either track is copied.
-            PacketBufferPool.Trim();
-            audio.Push(Rented(mib), 1, 3, true);
-            if (video.Count != 0 || video.RetainedBytes != 0 || audio.Count != 1 || audio.RetainedBytes != mib)
-                throw new InvalidOperationException("the active snapshot prevented budget eviction");
-            if (PacketBufferPool.CachedBytes != 0)
-                throw new InvalidOperationException("evicted packets returned to the pool during copy");
-        });
+        using var saved = ClipBuilder.SliceReplay(video, audio, null, null, 1, 1);
+        PacketBufferPool.Trim();
+        audio.Push(Rented(mib), 1, 3, true);
+        if (video.Count != 0 || video.RetainedBytes != 0 || audio.Count != 1 || audio.RetainedBytes != mib)
+            return "the active snapshot prevented budget eviction";
+        if (saved.EvictedBytes != 4 * 512 || PacketBufferPool.CachedBytes != 5 * 512)
+            return "wrong range protected across budget eviction";
         audio.Clear();
-        if (PacketBufferPool.CachedBytes != mib)
-            return "the surviving audio buffer was not returned exactly once after copy";
-        if (saved is not { } pair || pair.Video.Count != 2 || pair.Audio.Count != 2 || !pair.Video[0].IsKeyframe)
+        if (PacketBufferPool.CachedBytes != mib + 5 * 512)
+            return "the surviving audio buffer was not returned exactly once";
+        if (saved.Video.Count != 2 || saved.Audio.Count != 2 || !saved.Video[0].IsKeyframe)
             return "incorrect selection at the shared timestamp";
         for (int i = 0; i < 2; i++)
-            if (pair.Video[i].Data.Length != 1 || pair.Audio[i].Data.Length != 1 ||
-                pair.Video[i].Span[0] != 3 + i || pair.Audio[i].Span[0] != 7 + i)
+            if (saved.Video[i].Span.Length != 1 || saved.Audio[i].Span.Length != 1 ||
+                saved.Video[i].Span[0] != 3 + i || saved.Audio[i].Span[0] != 7 + i)
                 return "snapshot included padding or lost packet order";
         return null;
     }
@@ -274,6 +277,7 @@ internal static class RingBufferSelfTest
         foreach (var mode in new[] { "ram_only", "hybrid" })
         {
             var dir = TestSpoolDirectory();
+            var saved = new List<RingBuffer.ReplaySnapshot>();
             try
             {
                 var config = new ClippyConfig { BufferStorageMode = mode };
@@ -291,10 +295,7 @@ internal static class RingBufferSelfTest
                 }
 
                 Capture(0, 199);
-                var saved = new List<(List<StoredPacket> Video, List<StoredPacket> Audio)>
-                {
-                    ClipBuilder.SliceReplay(video, audio, vs, ads, 19, 199)
-                };
+                saved.Add(ClipBuilder.SliceReplay(video, audio, vs, ads, 19, 199));
                 // Match RestartVideoPipeline: reset only video, spool before ring.
                 // Keep the old audio window available until all readers have returned.
                 using var start = new Barrier(2);
@@ -325,7 +326,7 @@ internal static class RingBufferSelfTest
                 audio.Clear();
                 for (var i = 0; i < saved.Count; i++)
                 {
-                    var (v, a) = saved[i];
+                    var (v, a) = (saved[i].Video, saved[i].Audio);
                     var end = i == saved.Count - 1 ? 399 : 199;
                     var racing = i > 0 && i < saved.Count - 1;
                     var expected = racing && i % 2 == 1 ? 32 : 182;
@@ -342,7 +343,11 @@ internal static class RingBufferSelfTest
                     }
                 }
             }
-            finally { TryDelete(dir); }
+            finally
+            {
+                foreach (var snapshot in saved) snapshot.Dispose();
+                TryDelete(dir);
+            }
         }
         return null;
     }
@@ -402,7 +407,7 @@ internal static class RingBufferSelfTest
         }
         Push(video, 0, true);
         Push(audio, 0, true);
-        var first = ClipBuilder.SliceReplay(video, audio, null, null, 0, 0);
+        using var first = ClipBuilder.SliceReplay(video, audio, null, null, 0, 0);
         Parallel.Invoke(
             () => { for (var i = 1; i <= 4096; i++) Push(video, i, i % 4 == 0); },
             () => { for (var i = 1; i <= 4096; i++) Push(audio, i, true); },
@@ -410,8 +415,16 @@ internal static class RingBufferSelfTest
             {
                 for (var i = 0; i < 128; i++)
                 {
+                    if (i == 64)
+                    {
+                        if (BitConverter.ToInt32(first.Video.Single().Span) != 0 ||
+                            BitConverter.ToInt32(first.Audio.Single().Span) != 0)
+                            throw new InvalidOperationException("snapshot changed after buffer reuse");
+                        first.Dispose(); // Switch from concurrent reader copies to rotating borrowed ranges.
+                    }
                     var end = video.NewestSeconds;
-                    var (v, a) = ClipBuilder.SliceReplay(video, audio, null, null, end - 30, end);
+                    using var snapshot = ClipBuilder.SliceReplay(video, audio, null, null, end - 30, end);
+                    var (v, a) = (snapshot.Video, snapshot.Audio);
                     if ((v.Count > 0 && !v[0].IsKeyframe) || v.Concat(a).Any(p => BitConverter.ToInt32(p.Span) != p.CaptureClockSeconds))
                         throw new InvalidOperationException("packet overwritten during export");
                 }
@@ -420,8 +433,8 @@ internal static class RingBufferSelfTest
             return "shared budget exceeded";
         video.Clear();
         audio.Clear();
-        return BitConverter.ToInt32(first.Video.Single().Span) == 0 && BitConverter.ToInt32(first.Audio.Single().Span) == 0
-            ? null : "snapshot changed after buffer reuse";
+        using var last = video.TryBorrowReplay(audio, 0, 4096);
+        return last is null ? "snapshot was not released" : null;
     }
 
     private static string? SpoolCleanup()

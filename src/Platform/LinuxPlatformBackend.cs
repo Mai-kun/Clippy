@@ -778,8 +778,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             return NotSaved(video is null ? noVideoReason : "Recording has not started yet");
         }
 
-        // Snapshot the clock first, then both slices. Slice copies, so the packets stay valid even
-        // though the drain threads keep pushing while this runs.
+        // Both tracks stay valid through publication while capture continues.
         var to = stopwatch.Elapsed.TotalSeconds;
         var from = to - durationSeconds;
 
@@ -798,7 +797,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
 
         // A slow disk must not hold up the capture thread changing formats.
-        // Recheck the history generation and source after copying both tracks.
+        // Recheck the history generation and source after selecting both tracks.
         StreamFormat? format;
         long generation;
         lock (videoHistory.Gate)
@@ -810,14 +809,15 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
         if (format is null)
             return NotSaved("Recording has not started yet");
-        if (videoHistory.SliceReplay(generation, audioRing, audioSpool, from, to) is not { } saved ||
-            !ReferenceEquals(current, video))
+        using var saved = videoHistory.SliceReplay(generation, audioRing, audioSpool, from, to);
+        if (saved is null || !ReferenceEquals(current, video))
             return NotSaved("The screen capture is restarting");
 
         // An empty audio slice gives a clip without sound, not a refusal, exactly as on Windows.
         var clip = ClipBuilder.Build(format, saved.Video, saved.Audio);
         if (clip is null)
         {
+            saved.Dispose();
             ReleaseExportMemory();
             return NotSaved("Nothing has been recorded yet");
         }
@@ -834,6 +834,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Console.WriteLine($"Export failed: {ex.Message}");
+            saved.Dispose();
             ReleaseExportMemory();
             return NotSaved(ex.Message);
         }
@@ -844,6 +845,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         // A quiet desktop is recorded as silence, so a clip without a single frame means a dead capture.
         var soundIsDown = options.WithAudio && clip.Writer.AudioSampleRate == 0;
 
+        saved.Dispose();
         // Linux also asks glibc to return unused native heap pages after the export.
         ReleaseExportMemory();
 

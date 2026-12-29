@@ -30,9 +30,9 @@ internal sealed class RingBuffer
         public readonly long Limit;
         public readonly RingBuffer Video;
         public readonly RingBuffer Audio;
-        // Protected by this budget's monitor. During a snapshot, evicted arrays
-        // go to the GC instead of becoming writable by the next renter.
-        public bool Copying;
+        // A single export can borrow a subset of this budget. Only selected
+        // arrays that have since been evicted are additional to live history.
+        public ReplaySnapshot? Active;
         private Action? onLimited;
 
         public MemoryBudget(Func<double> history, long limit, Action? onLimited)
@@ -294,8 +294,8 @@ internal sealed class RingBuffer
         packets[head++] = null!; // Release the reference immediately, even before Compact runs.
         if (OnEvicted is { } sink)
             sink(packet);
-        else if (budget?.Copying != true)
-            packet.Release();
+        else
+            ReturnUnlessBorrowed(packet);
     }
 
     /// <summary>
@@ -345,52 +345,75 @@ internal sealed class RingBuffer
         return allowShorter ? first : end;
     }
 
-    // Select both tracks atomically. Only one reader can copy outside the
-    // gate. A concurrent caller falls back to copying under the same gate.
-    // The returned snapshot always owns independent arrays on both tracks.
-    internal (List<StoredPacket> Video, List<StoredPacket> Audio)? TryCopyReplay(
-        RingBuffer audio, double from, double to, Action? beforeCopyForTest = null)
+    // Eviction and Clear consume each ring in FIFO order. Count from the live
+    // head so compaction, equal timestamps and a new stream cannot move the range.
+    private int beforeSnapshot, inSnapshot;
+
+    private void ReturnUnlessBorrowed(StoredPacket packet)
+    {
+        if (inSnapshot > 0)
+        {
+            if (beforeSnapshot == 0)
+            {
+                inSnapshot--;
+                budget!.Active!.EvictedBytes += packet.Data.LongLength;
+                return; // The snapshot keeps this array alive. GC reclaims it after export.
+            }
+            beforeSnapshot--;
+        }
+        packet.Release();
+    }
+
+    /// <summary>Keep alive through the last MP4 write. Hybrid owns independent copies.</summary>
+    internal sealed class ReplaySnapshot(List<StoredPacket> video, List<StoredPacket> audio, RingBuffer? owner = null) : IDisposable
+    {
+        public List<StoredPacket> Video { get; } = video;
+        public List<StoredPacket> Audio { get; } = audio;
+        internal long EvictedBytes { get; set; }
+
+        public void Dispose()
+        {
+            if (owner?.budget is { } shared)
+            {
+                lock (shared)
+                {
+                    if (shared.Active != this) return;
+                    shared.Video.inSnapshot = shared.Audio.inSnapshot = 0;
+                    shared.Active = null;
+                }
+            }
+            // Drop references before post-export cleanup, outside the capture gate.
+            Video.Clear();
+            Audio.Clear();
+        }
+    }
+
+    internal ReplaySnapshot? TryBorrowReplay(RingBuffer audio, double from, double to)
     {
         if (budget is null || budget.Video != this || budget.Audio != audio)
             return null;
 
-        List<StoredPacket> pictures, sound;
         using (new SnapshotGate(this))
         {
-            if (budget.Copying || OnEvicted != null || audio.OnEvicted != null)
+            if (budget.Active != null || OnEvicted != null || audio.OnEvicted != null)
                 return null;
             int end = EndIndex(to);
             int first = FirstPicture(from, end, allowShorter: true);
-            if (first == end) return ([], []);
-            pictures = packets.GetRange(first, end - first);
+            if (first == end) return new ReplaySnapshot([], []);
+            var pictures = packets.GetRange(first, end - first);
             int audioEnd = audio.EndIndex(to);
             int audioFirst = audio.FirstIndex(pictures[0].CaptureClockSeconds, audioEnd);
-            sound = audio.packets.GetRange(audioFirst, audioEnd - audioFirst);
-            budget.Copying = true;
-        }
-        try
-        {
-            beforeCopyForTest?.Invoke();
-            CopySelected(pictures, 1);
-            CopySelected(sound, 2);
-            return (pictures, sound);
-        }
-        finally
-        {
-            lock (gate) budget.Copying = false;
-        }
-    }
+            var sound = audio.packets.GetRange(audioFirst, audioEnd - audioFirst);
 
-    private static void CopySelected(List<StoredPacket> selected, int track)
-    {
-        long start = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
-        for (int i = 0; i < selected.Count; i++)
-        {
-            var src = selected[i];
-            selected[i] = new StoredPacket(src.Span.ToArray(), src.Length, src.CaptureClockSeconds, src.IsKeyframe);
+            // Finish allocating both lists before protecting either range.
+            var snapshot = new ReplaySnapshot(pictures, sound, this);
+            beforeSnapshot = first - head;
+            inSnapshot = pictures.Count;
+            audio.beforeSnapshot = audioFirst - audio.head;
+            audio.inSnapshot = sound.Count;
+            budget.Active = snapshot;
+            return snapshot;
         }
-        if (start != 0)
-            CaptureTrace.Write(11, start, Stopwatch.GetTimestamp(), selected.Count, track, 1);
     }
 
     private int EndIndex(double to)
@@ -417,12 +440,10 @@ internal sealed class RingBuffer
 
     public void Clear()
     {
-        // An export may be copying packets out right now, and Release hands their buffers to the pool.
         lock (gate)
         {
-            if (budget?.Copying != true)
-                for (var i = head; i < packets.Count; i++)
-                    packets[i].Release();
+            for (var i = head; i < packets.Count; i++)
+                ReturnUnlessBorrowed(packets[i]);
             packets.Clear();
             head = 0;
             retainedBytes = payloadBytes = 0;

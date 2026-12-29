@@ -19,15 +19,14 @@ internal sealed record BuiltClip(Mp4Writer Writer, double Seconds, int SilentFra
 internal static class ClipBuilder
 {
     /// <summary>Take both tracks from the same point in history, starting at the first saved picture.</summary>
-    public static (List<StoredPacket> Video, List<StoredPacket> Audio) SliceReplay(
+    public static RingBuffer.ReplaySnapshot SliceReplay(
         RingBuffer video, RingBuffer audio, DiskSpooler? videoSpool, DiskSpooler? audioSpool, double from, double to)
     {
-        // In Only RAM, either stream can evict the other. Select both ranges under the same gate.
-        // Hybrid owns separate rings and must never wait for the spool while holding a ring lock.
         if (videoSpool is null && audioSpool is null)
         {
-            if (video.TryCopyReplay(audio, from, to) is { } saved)
+            if (video.TryBorrowReplay(audio, from, to) is { } saved)
                 return saved;
+            // Independent rings or a second reader need their own copies.
             using (new RingBuffer.SnapshotGate(video))
                 return Ram();
         }
@@ -39,17 +38,17 @@ internal static class ClipBuilder
         long deadline = Environment.TickCount64 + DiskSpooler.ExportWaitMs;
         var pictures = SliceFromKeyframe(video, videoSpool, from, to, deadline);
         if (pictures is null) return Ram();
-        if (pictures.Count == 0) return ([], []);
+        if (pictures.Count == 0) return new([], []);
         var sound = DiskSpooler.SliceHybrid(audio, audioSpool, pictures[0].CaptureClockSeconds, to, deadline, out var status);
         return status == DiskSpooler.FlushResult.Complete ? Align(pictures, sound) : Ram();
 
-        (List<StoredPacket>, List<StoredPacket>) Ram()
+        RingBuffer.ReplaySnapshot Ram()
         {
             var head = video.SliceFromKeyframe(from, to, allowShorter: true);
-            return head.Count == 0 ? ([], []) : Align(head, audio.Slice(head[0].CaptureClockSeconds, to));
+            return head.Count == 0 ? new([], []) : Align(head, audio.Slice(head[0].CaptureClockSeconds, to));
         }
 
-        (List<StoredPacket>, List<StoredPacket>) Align(List<StoredPacket> v, List<StoredPacket> a)
+        RingBuffer.ReplaySnapshot Align(List<StoredPacket> v, List<StoredPacket> a)
         {
             // After recovery both writers may be healthy but have different
             // histories. Keep only a decodable suffix beyond the latest gap.
@@ -58,11 +57,11 @@ internal static class ClipBuilder
             if (v[0].CaptureClockSeconds <= lost)
             {
                 var start = v.FindIndex(p => p.IsKeyframe && p.CaptureClockSeconds > lost);
-                if (start < 0) return ([], []);
+                if (start < 0) return new([], []);
                 v.RemoveRange(0, start);
                 a.RemoveAll(p => p.CaptureClockSeconds < v[0].CaptureClockSeconds);
             }
-            return (v, a);
+            return new(v, a);
         }
     }
 

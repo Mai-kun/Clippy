@@ -57,7 +57,8 @@ internal static class ClipBuilderSelfTest
 
                 foreach (var seconds in (int[])[5, 30, 31, 60, 120, 149, 200])
                 {
-                    var clip = ClipBuilder.SliceReplay(ring, audio, spool, null, 249.95 - seconds, 250).Video;
+                    using var snapshot = ClipBuilder.SliceReplay(ring, audio, spool, null, 249.95 - seconds, 250);
+                    var clip = snapshot.Video;
                     var first = Math.Max(0, 1499 - (10 * seconds)) / keyframeEvery * keyframeEvery;
                     if (clip.Count != 1500 - first || !clip[0].IsKeyframe || Math.Abs(clip[0].CaptureClockSeconds - 100 - (first / 10.0)) > 1e-9)
                         return $"{seconds} s with a keyframe every {keyframeEvery} pictures: {clip.Count} pictures from " +
@@ -68,7 +69,8 @@ internal static class ClipBuilderSelfTest
             }
 
             var empty = new RingBuffer(maxSeconds: 32, isVideo: true);
-            return ClipBuilder.SliceReplay(empty, new RingBuffer(32, false), null, null, 100, 130).Video.Count == 0
+            using var missing = ClipBuilder.SliceReplay(empty, new RingBuffer(32, false), null, null, 100, 130);
+            return missing.Video.Count == 0
                 ? null : "packets out of nowhere";
         }
         finally
@@ -101,7 +103,8 @@ internal static class ClipBuilderSelfTest
 
             bool Aligned(int first, int last)
             {
-                var (v, a) = ClipBuilder.SliceReplay(video, audio, vs, ads, 0, last);
+                using var snapshot = ClipBuilder.SliceReplay(video, audio, vs, ads, 0, last);
+                var (v, a) = (snapshot.Video, snapshot.Audio);
                 var expected = Enumerable.Range(first, last - first + 1);
                 return v.Count > 0 && v[0].IsKeyframe && v.Select(p => (int)p.Span[0]).SequenceEqual(expected)
                     && a.Select(p => (int)p.Span[0]).SequenceEqual(expected);
@@ -114,7 +117,7 @@ internal static class ClipBuilderSelfTest
 
             audioSpool.BeforeReadForTest = null;
             Capture(13, 16, keys: false);
-            var unavailable = ClipBuilder.SliceReplay(video, audio, vs, ads, 0, 16);
+            using var unavailable = ClipBuilder.SliceReplay(video, audio, vs, ads, 0, 16);
             if (unavailable.Video.Count != 0 || unavailable.Audio.Count != 0)
                 return "a degraded clip without a keyframe was accepted";
 
@@ -148,7 +151,8 @@ internal static class ClipBuilderSelfTest
         audio.Push(Unit(10, Stereo48 + "A2").Span, 10, true);
         audio.Push(Unit(10.1, Stereo48 + "A3").Span, 10.1, true);
 
-        var (pictures, sound) = ClipBuilder.SliceReplay(video, audio, null, null, 10.05, 10.1);
+        using var snapshot = ClipBuilder.SliceReplay(video, audio, null, null, 10.05, 10.1);
+        var (pictures, sound) = (snapshot.Video, snapshot.Audio);
         video.Clear();
         audio.Clear();
         if (pictures.Count != 4 || !pictures[0].IsKeyframe || sound.Count != 2)
@@ -296,11 +300,13 @@ internal static class ClipBuilderSelfTest
         {
             var now = DateTime.Now;
             var path = PlatformClipPath.ClipPath(folder.FullName, now);
-            var writer = ClipBuilder.Build(H264, [Unit(10, "6501")], [])!.Writer;
+            var (video, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig(), null, 32);
+            video.Push([0x65, 1], 10, true);
             File.WriteAllText(path, "existing");
             try
             {
-                writer.BuildToFile(path);
+                using var first = ClipBuilder.SliceReplay(video, audio, null, null, 10, 10);
+                ClipBuilder.Build(H264, first.Video, first.Audio)!.Writer.BuildToFile(path);
                 return "an occupied name was accepted";
             }
             catch (IOException)
@@ -310,6 +316,10 @@ internal static class ClipBuilderSelfTest
             }
 
             var next = PlatformClipPath.ClipPath(folder.FullName, now);
+            using var retry = video.TryBorrowReplay(audio, 10, 10);
+            if (retry?.Video.Count != 1) return "failed publication lost replay or left it borrowed";
+            var writer = ClipBuilder.Build(H264, retry.Video, retry.Audio)!.Writer;
+            video.Clear();
             writer.BuildToFile(next);
             return File.ReadAllBytes(next).SequenceEqual(writer.Build()) && folder.EnumerateFiles().Count() == 2
                 ? null : "a second save did not publish exactly one complete clip";

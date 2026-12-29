@@ -102,8 +102,7 @@ internal sealed partial class ScreenCapture : IDisposable
             return Refuse(problem ?? NotStarted);
         }
 
-        // Snapshot the clock first, then both slices. Slice copies, so the packets stay valid even
-        // though the drain threads keep pushing while this runs.
+        // Both tracks stay valid through publication while capture continues.
         var to = endSeconds ?? stopwatch.Elapsed.TotalSeconds;
         var from = to - durationSeconds;
 
@@ -124,7 +123,9 @@ internal sealed partial class ScreenCapture : IDisposable
 
         var clipsDirectory = ClipsDirectory;
         if (ReplayProfile.Enabled) ExportMark("begin", durationSeconds);
-        var (videoPackets, audioPackets) = ClipBuilder.SliceReplay(videoRing, audioRing, videoSpool, audioSpool, from, to);
+        using var snapshot = ClipBuilder.SliceReplay(videoRing, audioRing, videoSpool, audioSpool, from, to);
+        var videoPackets = snapshot.Video;
+        var audioPackets = snapshot.Audio;
         if (ReplayProfile.Enabled) ExportMark("snapshot", durationSeconds);
 
         // The format may have changed twice during a disk read, ending up at the
@@ -154,12 +155,17 @@ internal sealed partial class ScreenCapture : IDisposable
         var path = PlatformClipPath.ClipPath(clipsDirectory, DateTime.Now);
         if (ReplayProfile.Enabled) ExportMark("mux", durationSeconds);
         clip.Writer.BuildToFile(path);
-        if (ReplayProfile.Enabled) ExportMark("file", durationSeconds);
+        snapshot.Dispose();
+        if (ReplayProfile.Enabled)
+        {
+            ExportMark("file", durationSeconds);
+            Console.WriteLine($"[snapshot] evictedBytes={snapshot.EvictedBytes}");
+        }
         Console.WriteLine($"Export: wrote {path} ({clip.Writer.SampleCount} samples)");
 
         var clipSeconds = clip.Seconds;
 
-        // Snapshot arrays belong to the GC. Leave live capture pages resident.
+        // Leave live capture pages resident.
         PacketBufferPool.Trim();
         if (ReplayProfile.Enabled) ExportMark("trim", durationSeconds);
 

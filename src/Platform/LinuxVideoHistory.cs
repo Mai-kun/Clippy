@@ -49,13 +49,15 @@ internal sealed class LinuxVideoHistory(RingBuffer ring, DiskSpooler? spool)
         }
     }
 
-    public (List<StoredPacket> Video, List<StoredPacket> Audio)? SliceReplay(
+    public RingBuffer.ReplaySnapshot? SliceReplay(
         long generation, RingBuffer audio, DiskSpooler? audioSpool, double from, double to)
     {
         var saved = ClipBuilder.SliceReplay(ring, audio, spool, audioSpool, from, to);
-        // A -> B -> A is still a change. The copy may have come from B.
+        // A -> B -> A is still a change. The snapshot may have come from B.
         lock (Gate)
-            return generation == Generation ? saved : null;
+            if (generation == Generation) return saved;
+        saved.Dispose();
+        return null;
     }
 }
 #endif

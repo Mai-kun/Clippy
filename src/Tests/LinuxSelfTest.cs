@@ -31,6 +31,7 @@ internal static partial class LinuxSelfTest
         failures += Check("video: the encoders on the CPU give a picture back at once", SoftwareEncodersKeepUp);
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
         failures += Check("video: a resolution change during a Hybrid read invalidates the snapshot", SnapshotDuringRecovery);
+        failures += Check("video: rejected RAM snapshot releases its borrowed range", StaleRamSnapshot);
         failures += Check("shutdown: no final write while an export is still running", BusyExport);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
@@ -67,7 +68,8 @@ internal static partial class LinuxSelfTest
             ring.Push([2], 2, true);
             var generation = history.Generation;
             history.Enter("H.264", (1920, 1080));
-            if (history.SliceReplay(generation, audio, null, 0, 2) is not { } saved || saved.Video.Count != 2)
+            using var saved = history.SliceReplay(generation, audio, null, 0, 2);
+            if (saved?.Video.Count != 2)
                 return "a repeated SPS lost the earlier pictures";
 
             spool.BeforeReadForTest = () =>
@@ -80,11 +82,12 @@ internal static partial class LinuxSelfTest
                 }
                 finally { Monitor.Exit(history.Gate); }
             };
-            if (history.SliceReplay(generation, audio, null, 0, 2) is not null || ring.Count != 0)
+            using var stale = history.SliceReplay(generation, audio, null, 0, 2);
+            if (stale is not null || ring.Count != 0)
                 return "the format change was blocked or the old snapshot was accepted";
             ring.Push([3], 3, true);
-            return history.SliceReplay(history.Generation, audio, null, 3, 3) is { } fresh &&
-                   fresh.Video.Count == 1 && fresh.Video[0].Span[0] == 3
+            using var fresh = history.SliceReplay(history.Generation, audio, null, 3, 3);
+            return fresh?.Video.Count == 1 && fresh.Video[0].Span[0] == 3
                 ? null : "the replacement stream could not be saved";
         }
         finally
@@ -92,6 +95,20 @@ internal static partial class LinuxSelfTest
             ring.Clear();
             dir.Delete();
         }
+    }
+
+    private static string? StaleRamSnapshot()
+    {
+        var (video, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig(), null, 32);
+        var history = new LinuxVideoHistory(video, null);
+        history.Enter("A");
+        var old = history.Generation;
+        history.Enter("B");
+        history.Enter("A");
+        video.Push([1], 1, true);
+        using var stale = history.SliceReplay(old, audio, null, 0, 1);
+        using var next = video.TryBorrowReplay(audio, 0, 1);
+        return stale is null && next?.Video.Count == 1 ? null : "stale snapshot accepted or still held";
     }
 
     private static string? BusyExport()
