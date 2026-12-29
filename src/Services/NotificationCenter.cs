@@ -39,17 +39,19 @@ internal static class NotificationCenter
     /// what the player wants -- length and disk cost -- not a path.
     /// </summary>
     /// <param name="soundIsDown">Sound is wanted and cannot be recorded, which nobody would hear before the next clip.</param>
-    public static void ClipSaved(double clipSeconds, double megabytes, bool soundIsDown = false)
+    public static void ClipSaved(double clipSeconds, double megabytes, bool soundIsDown = false, double requestedSeconds = 0)
     {
         // Rounded, not truncated: a 30 s clip that the encoder closed at 29.96 s is 30 s to the
         // player, and "0:29" reads as a clip that came up a second short -- i.e. as a recorder
         // bug, not as a GOP boundary. AwayFromZero so .5 always goes up.
         var total = (int)Math.Round(clipSeconds, MidpointRounding.AwayFromZero);
+        var requested = (int)Math.Round(requestedSeconds, MidpointRounding.AwayFromZero);
+        var duration = total < requested ? $"{ClipStamp(total)} of {ClipStamp(requested)}" : ClipStamp(total);
         Dispatch(new NotificationPayload
         {
             Kind = NotificationKind.ClipSaved,
             Title = "Clip Saved",
-            Subtitle = $"{ClipStamp(total)} · {megabytes:F1} MB{(soundIsDown ? " · no sound" : "")}",
+            Subtitle = $"{duration} · {megabytes:F1} MB{(soundIsDown ? " · no sound" : "")}",
         });
     }
 
@@ -74,8 +76,8 @@ internal static class NotificationCenter
     }
 
     internal static void RecordingPaused(bool paused) =>
-        RecorderNotice(paused ? "Recording Paused" : "Recording Resumed",
-            paused ? "Replay history cleared." : "Building new replay history.", notRecording: paused);
+        RecorderNotice(paused ? "Recording Paused" : "Resuming Recording",
+            paused ? "Replay history cleared." : "Building new replay history.", notRecording: true);
 
     // Called by the tray health checks, never by an encoder. A first successful
     // write ends the I/O failure, but the missing history still needs to refill.

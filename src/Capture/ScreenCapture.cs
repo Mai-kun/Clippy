@@ -193,7 +193,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // text is the same on Linux. A notification is never worth failing an export that already
         // wrote its bytes, and ClipSaved already never throws.
         // At the end of a --record run every encoder is closed, which says nothing about the sound.
-        NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path), soundIsDown: soundIsDown);
+        NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path), soundIsDown, durationSeconds);
 
         // After the file exists, not before: a quota check that ran first could delete the clip this
         // export is about to write, if the folder were already at the limit and this clip's name

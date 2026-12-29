@@ -858,7 +858,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
             // The card says what the player actually wants to know -- length and disk cost -- through
             // the shared pipeline: the same words and the same card as on Windows.
-            NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path), soundIsDown);
+            NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path), soundIsDown, durationSeconds);
 
             // After the file exists, not before: a quota check that ran first could delete the clip
             // this export is about to write.

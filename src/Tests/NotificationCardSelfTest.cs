@@ -266,6 +266,10 @@ internal static class NotificationCardSelfTest
 
             NotificationCenter.ClipSaved(30, 12.4, soundIsDown: true);
             Expect(presenter.Payload.Subtitle.EndsWith("4 MB · no sound", StringComparison.Ordinal), true, "the card says that there is no sound");
+            NotificationCenter.ClipSaved(8, 1, requestedSeconds: 30);
+            Expect(presenter.Payload.Subtitle.Split(" · ")[0], "0:08 of 0:30", "short replay");
+            NotificationCenter.ClipSaved(29.96, 1, requestedSeconds: 30);
+            Expect(presenter.Payload.Subtitle.Split(" · ")[0], "0:30", "full replay");
         }
         finally
         {
