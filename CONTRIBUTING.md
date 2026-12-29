@@ -27,32 +27,18 @@ For day-to-day development a plain `dotnet build` is enough and much faster than
 
 ## Self-tests
 
-Run these from the build output directory, for example
-`src/bin/Release/net10.0-windows10.0.26100.0/win-x64`; every one must exit with code 0:
+Use the [non-intrusive verification workflow](docs/testing-infrastructure.md) for all changes.
+Windows CI runs the same allowlist as the local launcher against a build directory.
 
 ```powershell
-foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--test-config', '--smoke') {
-    .\Clippy.exe $t | Out-Host
-    "$t exited with $LASTEXITCODE"
-}
-.\Clippy.exe --test-nvenc-native | Out-Host   # needs an NVIDIA GPU
+python -m unittest discover -s src/tools/isolated -v
+python src/tools/isolated/run.py logic --bin src/bin/Release/net10.0-windows10.0.26100.0/win-x64
 ```
 
-`Clippy.exe` is a windowed program: without the pipe PowerShell does not wait for it and shows neither
-its output nor its exit code. On Linux run `./Clippy --test-ring` and so on; `--smoke` and
-`--test-nvenc-native` exist only on Windows, `--test-linux` only on Linux.
-
-- `--smoke` checks the parts one by one: graphics and audio devices, tray menu, config file, updates,
-  clip names, storage limit, sound. It does **not** record. After a change in capture, encoding or
-  export, also save a clip and play it. `--test-windows` is the part of it that needs no device and is
-  not in one of the other flags.
-- `--test-mp4` shells out to `ffprobe` and skips its deepest checks without it, so make sure
-  `ffmpeg`/`ffprobe` are on your `PATH`. The recording it reads is not published: to run it from
-  `publish/`, copy `src/Tests/mp4-selftest-*` there first.
-- `--test-nvenc-native` requires an NVIDIA GPU; skip it only if you genuinely cannot run it.
-
-Every pull request is built on Windows and Linux, and all the flags above except `--smoke` and
-`--test-nvenc-native` run there. Those two need real hardware, so please run them yourself.
+On Linux run the device-free flags from CI in a private profile with the MP4 fixtures,
+ffmpeg and ffprobe. Use a disposable guest for desktop probes, installers and smoke tests.
+Report skipped checks. Physical capture and performance work needs separate approval and
+a dedicated test machine. Never run a test generator on the user's working displays.
 
 ## Guidelines
 
