@@ -66,6 +66,8 @@ public sealed partial class TrayIcon : IDisposable
     private const uint IDC_OPEN_LAST_CLIP = 1007;
     private const uint IDC_SAVE_SHORT = 1009;
     private const uint IDC_SAVE_LONG = 1010;
+    private const uint IDC_STATUS = 1011;
+    private const uint IDC_TOGGLE_RECORDING = 1012;
 
     // One id per selectable value across the settings submenus. They are grouped by hundreds so a
     // mis-numbered id lands in an obvious neighbourhood rather than silently colliding with an
@@ -319,6 +321,9 @@ public sealed partial class TrayIcon : IDisposable
 
     private readonly ClippyConfig config;
 
+    internal Func<RecordingStatus>? recordingStatus;
+    internal Action? toggleRecording;
+
     /// <summary>Set by ScreenCapture.RunVideo so a pick from the Audio Device menu retargets the
     /// live loopback, not just the config file. Invoked with the endpoint's ID.</summary>
     public Action<string>? switchAudioDevice;
@@ -335,6 +340,7 @@ public sealed partial class TrayIcon : IDisposable
     private List<(string Id, string Name)> microphones = [];
     private readonly Action onExit;
     private readonly string activeStorage;
+    private readonly (int Bitrate, string Codec, string Encoder) startupVideo;
     private readonly Func<string> outputFolder;
     private Thread? thread;
     private nint window;
@@ -364,6 +370,7 @@ public sealed partial class TrayIcon : IDisposable
     {
         this.config = config;
         activeStorage = config.BufferStorageMode;
+        startupVideo = (config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
         this.outputFolder = outputFolder;
         this.onExit = onExit;
     }
@@ -676,18 +683,23 @@ public sealed partial class TrayIcon : IDisposable
         if (menu == 0)
             return 0;
 
-        var whenRecording = MF_STRING | (saveClip is null ? MF_GRAYED : 0);
+        var status = recordingStatus?.Invoke() ?? new RecordingStatus(RecordingState.Buffering);
+        AppendMenu(menu, MF_STRING | MF_GRAYED, IDC_STATUS, status.Label);
+        AppendMenu(menu, MF_SEPARATOR, 0, "");
+        var whenRecording = MF_STRING | (saveClip is null || !status.CanSave ? MF_GRAYED : 0);
         AppendMenu(menu, whenRecording, IDC_SAVE_SHORT, TraySettings.SaveLabel(config.ShortClipSeconds, config.ShortClipHotkey));
         AppendMenu(menu, whenRecording, IDC_SAVE_LONG, TraySettings.SaveLabel(config.LongClipSeconds, config.LongClipHotkey));
+        AppendMenu(menu, MF_STRING | (toggleRecording is null ? MF_GRAYED : 0), IDC_TOGGLE_RECORDING, status.ToggleLabel);
         AppendMenu(menu, MF_SEPARATOR, 0, "");
         AppendMenu(menu, MF_STRING, IDC_OPEN_FOLDER, "Open Clips Folder");
         AppendMenu(menu, MF_STRING, IDC_OPEN_LAST_CLIP, "Open Last Clip");
-        AppendMenu(menu, MF_STRING, IDC_PICK_FOLDER, "Select Clips Folder...");
-        AppendMenu(menu, MF_STRING, IDC_OPEN_CONFIG, "Open Config");
         AppendMenu(menu, MF_SEPARATOR, 0, "");
         AppendSettingsMenus(menu);
+        Submenu(menu, "Advanced",
+            new(IDC_OPEN_CONFIG, "Open Config", false),
+            new(IDC_PICK_FOLDER, "Select Clips Folder...", false),
+            new(IDC_OPEN_LOGS, "Open Logs Folder", false));
         AppendMenu(menu, MF_SEPARATOR, 0, "");
-        AppendMenu(menu, MF_STRING, IDC_OPEN_LOGS, "📄 Open Logs Folder");
         AppendMenu(menu, MF_STRING, IDC_CHECK_UPDATES, TraySettings.UpdateLabel(UpdateService.AvailableTag));
         AppendMenu(menu, MF_STRING, IDC_RESTART, "Restart");
         AppendMenu(menu, MF_STRING, IDC_EXIT, "Exit");
@@ -761,10 +773,13 @@ public sealed partial class TrayIcon : IDisposable
         switch (id)
         {
             case IDC_SAVE_SHORT:
-                saveClip?.Invoke(config.ShortClipSeconds);
-                break;
             case IDC_SAVE_LONG:
-                saveClip?.Invoke(config.LongClipSeconds);
+                // Recovery can start while TrackPopupMenuEx waits for the user's click.
+                if (recordingStatus?.Invoke().CanSave == true)
+                    saveClip?.Invoke(id == IDC_SAVE_SHORT ? config.ShortClipSeconds : config.LongClipSeconds);
+                break;
+            case IDC_TOGGLE_RECORDING:
+                toggleRecording?.Invoke();
                 break;
             case IDC_OPEN_FOLDER:
                 OpenFolder(outputFolder());
@@ -857,18 +872,24 @@ public sealed partial class TrayIcon : IDisposable
     /// </summary>
     private void AppendSettingsMenus(nint menu)
     {
-        Submenu(menu, "Short Clip Duration", [.. TraySettings.ShortClips
+        var replay = Submenu(menu, "Replay Settings");
+        Submenu(replay, "Short Clip Duration", [.. TraySettings.ShortClips
             .Select((clip, i) => new Row(ShortClipIdBase + (uint)i, clip.Label, config.ShortClipSeconds == clip.Seconds))]);
 
-        Submenu(menu, "Long Clip Duration", [.. TraySettings.LongClips
+        Submenu(replay, "Long Clip Duration", [.. TraySettings.LongClips
             .Select((clip, i) => new Row(LongClipIdBase + (uint)i, clip.Label, config.LongClipSeconds == clip.Seconds))]);
 
         var saved = config.BufferStorageMode;
-        Submenu(menu, "Buffer Storage",
+        Submenu(replay, "Buffer Storage",
             new(TraySettings.OnlyRam, TraySettings.StorageLabel(activeStorage, saved, "ram_only"), saved == "ram_only"),
             new(TraySettings.Hybrid, TraySettings.StorageLabel(activeStorage, saved, "hybrid"), saved == "hybrid"));
 
-        Submenu(menu, "Video Bitrate", [.. TraySettings.BitratesMbps
+        Submenu(replay, "Clips Storage Limit", [.. ClippyConfig.SupportedClipLimitsGB
+            .Select((gb, i) => new Row(LimitIdBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB == gb))]);
+
+        var video = Submenu(menu, "Video Settings");
+        static string Title(string label, bool pending) => pending ? $"{label} (after Restart)" : label;
+        Submenu(video, Title("Video Bitrate", startupVideo.Bitrate != config.VideoBitrateMbps), [.. TraySettings.BitratesMbps
             .Select((mbps, i) => new Row(BitrateIdBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps == mbps))]);
 
         // The program does not come with ffmpeg. Without it these two rows could only stop the recording,
@@ -876,19 +897,28 @@ public sealed partial class TrayIcon : IDisposable
         var ffmpeg = FfmpegLocator.Present;
         var needs = ffmpeg ? "" : " - needs ffmpeg.exe";
         var direct = config.VideoEncoder == "nvenc_direct" || !ffmpeg;
-        Submenu(menu, "Video Encoder",
-            new(IDC_ENCODER_DIRECT, "Direct NVENC (0-copy VRAM, no ffmpeg)", direct),
-            new(IDC_ENCODER_NVENC, $"NVIDIA NVENC via ffmpeg (h264_nvenc){needs}", !direct && config.VideoEncoder == "h264_nvenc", ffmpeg),
-            new(IDC_ENCODER_X264, $"CPU x264 (libx264){needs}", !direct && config.VideoEncoder == "libx264", ffmpeg));
 
         // The codec is a separate question from the encoder: NVENC speaks both, and only the direct
         // bridge can be told which one to open. HEVC carries about twice the detail per bit, so the
         // same picture survives roughly half the bitrate -- which is what halves the RAM head and the
         // clip size. Through ffmpeg the clips are H.264 whatever the config says.
-        Submenu(menu, "Video Codec",
+        Submenu(video, Title("Video Codec", startupVideo.Codec != config.VideoCodec),
             new(IDC_CODEC_HEVC, direct ? "HEVC / H.265  (sharper at the same bitrate)" : "HEVC / H.265 (Direct NVENC only)",
                 direct && config.UseHevc, direct),
             new(IDC_CODEC_H264, "H.264  (wider compatibility)", !direct || !config.UseHevc));
+        Submenu(video, Title("Video Encoder", startupVideo.Encoder != config.VideoEncoder),
+            new(IDC_ENCODER_DIRECT, "Direct NVENC (0-copy VRAM, no ffmpeg)", direct),
+            new(IDC_ENCODER_NVENC, $"NVIDIA NVENC via ffmpeg (h264_nvenc){needs}", !direct && config.VideoEncoder == "h264_nvenc", ffmpeg),
+            new(IDC_ENCODER_X264, $"CPU x264 (libx264){needs}", !direct && config.VideoEncoder == "libx264", ffmpeg));
+
+        var audio = Submenu(menu, "Audio Settings");
+        AppendAudioSubmenu(audio);
+        AppendMicrophoneSubmenu(audio);
+        AppendMenu(audio, MF_STRING | (config.IgnoreDiscord ? MF_CHECKED : 0), IDC_IGNORE_DISCORD, "Ignore Discord Sound");
+
+        var hotkeys = Submenu(menu, "Hotkeys");
+        AppendHotkeySubmenu(hotkeys, "Short Clip Hotkey", isShort: true);
+        AppendHotkeySubmenu(hotkeys, "Long Clip Hotkey", isShort: false);
 
         // How a saved clip is announced. The overlay is the Medal / ShadowPlay-style game card;
         // the toast is the plain (now silent) Windows balloon; Sound Only shows nothing and lets the
@@ -899,20 +929,6 @@ public sealed partial class TrayIcon : IDisposable
             new(IDC_NOTIFY_NONE, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification));
         AppendMenu(notifications, MF_SEPARATOR, 0, "");
         AppendMenu(notifications, MF_STRING | (config.PlaySoundNotification ? MF_CHECKED : 0), IDC_NOTIFY_SOUND, "Play Sound");
-
-        // Two independent submenus instead of three presets. The binding currently in force is named in
-        // the title and carries the check mark, so the answer to "what is F9 doing right now?" is on
-        // screen without opening anything -- which the old preset list could not do, since it showed
-        // which PAIR was picked rather than what either key was actually bound to.
-        AppendHotkeySubmenu(menu, "Short Clip Hotkey", isShort: true);
-        AppendHotkeySubmenu(menu, "Long Clip Hotkey", isShort: false);
-
-        Submenu(menu, "Clips Storage Limit", [.. ClippyConfig.SupportedClipLimitsGB
-            .Select((gb, i) => new Row(LimitIdBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB == gb))]);
-
-        AppendAudioSubmenu(menu);
-        AppendMicrophoneSubmenu(menu);
-        AppendMenu(menu, MF_STRING | (config.IgnoreDiscord ? MF_CHECKED : 0), IDC_IGNORE_DISCORD, "Ignore Discord Sound");
     }
 
     /// <summary>

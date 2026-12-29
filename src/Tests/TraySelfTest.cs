@@ -24,6 +24,9 @@ internal static class TraySelfTest
         failures += Check("Tray: a clip can be saved from the menu", SaveRows);
         failures += Check("Tray: the last clip is the newest one", LastClip);
         failures += Check("Tray: an update is announced once and stays in the menu", UpdateRow);
+#if WINDOWS
+        failures += Check("Tray: native groups and recording actions follow the recorder", WindowsMenu);
+#endif
 #if LINUX
         failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
         failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
@@ -305,42 +308,97 @@ internal static class TraySelfTest
     });
 
 #if WINDOWS
+    private static void WindowsMenu() => WithConfigFile("{}", path =>
+    {
+        using var menu = new Menu(path);
+        var status = new RecordingStatus(RecordingState.Recording, 190);
+        menu.Tray.recordingStatus = () => status;
+        menu.Tray.toggleRecording = () => status = new(status.IsPaused ? RecordingState.Buffering : RecordingState.Paused);
+        menu.Tray.saveClip = menu.Saved.Add;
+
+        var groups = new Dictionary<string, string>();
+        var rows = menu.Rows(groups);
+        Expect(groups[""], "Recording — 3:10 available | - | Save Last 30 Seconds (F8) | Save Last 3 Minutes (F9) | " +
+            "Pause Recording | - | Open Clips Folder | Open Last Clip | - | Replay Settings | Video Settings | " +
+            "Audio Settings | Hotkeys | Notifications | Advanced | - | " +
+            TraySettings.UpdateLabel(UpdateService.AvailableTag) + " | Restart | Exit", "root");
+        Expect(groups["Replay Settings"], "Short Clip Duration | Long Clip Duration | Buffer Storage | Clips Storage Limit", "replay");
+        Expect(groups["Video Settings"], "Video Bitrate | Video Codec | Video Encoder", "video");
+        Expect(groups["Audio Settings"], "Audio Device | Microphone (now off) | Ignore Discord Sound", "audio");
+        Expect(groups["Hotkeys"], "Short Clip Hotkey (now F8) | Long Clip Hotkey (now F9)", "keys");
+        Expect(groups["Advanced"], "Open Config | Select Clips Folder... | Open Logs Folder", "advanced");
+        Expect(rows[0].Enabled, false, "status is informational");
+
+        menu.Click(rows.Single(r => r.Enabled && r.Label == "Pause Recording").Id);
+        rows = menu.Rows();
+        Expect(rows[0].Label, "Paused", "after pause");
+        Expect(rows.Any(r => r.Id is 1009 or 1010 && r.Enabled), false, "save while paused");
+        menu.Click(rows.Single(r => r.Enabled && r.Label == "Resume Recording").Id);
+        rows = menu.Rows();
+        Expect(rows[0].Label, "Buffering", "after resume");
+        Expect(rows.Any(r => r.Id is 1009 or 1010 && r.Enabled), false, "save before new history");
+
+        status = new(RecordingState.Degraded, 5);
+        rows = menu.Rows();
+        Expect(rows.Count(r => r.Id is 1009 or 1010 && r.Enabled), 2, "shorter RAM saves");
+        status = new(RecordingState.Recovering);
+        menu.Click(1009);
+        menu.Click(1010);
+        Expect(menu.Saved.Count, 0, "stale save clicks after capture loss");
+
+        menu.Click(rows.Single(r => r.Label.StartsWith("12 Mbps", StringComparison.Ordinal)).Id);
+        menu.Rows(groups);
+        Expect(groups["Video Settings"], "Video Bitrate (after Restart) | Video Codec | Video Encoder", "pending bitrate");
+    });
+
     /// <summary>The Windows menu, built but never shown, and read back from Windows.</summary>
     private sealed class Menu(string configPath) : IDisposable
     {
         public readonly ClippyConfig Config = ClippyConfig.LoadFrom(configPath);
         private TrayIcon? tray;
-        private TrayIcon Tray => tray ??= new TrayIcon(Config, () => Path.Combine(Path.GetDirectoryName(configPath)!, "clips"), () => { });
+        public TrayIcon Tray => tray ??= new TrayIcon(Config, () => Path.Combine(Path.GetDirectoryName(configPath)!, "clips"), () => { });
 
-        public List<Row> Rows()
+        public List<Row> Rows(Dictionary<string, string>? groups = null)
         {
             var rows = new List<Row>();
             var menu = Tray.BuildMenu();
-            try { Read(menu, inSubmenu: false); }
+            try { Read(menu, ""); }
             finally { DestroyMenu(menu); }
             return rows;
 
-            void Read(nint from, bool inSubmenu)
+            void Read(nint from, string parent)
             {
                 const uint MF_BYPOSITION = 0x400, MF_GRAYED = 0x1, MF_CHECKED = 0x8, MF_SEPARATOR = 0x800;
+                var labels = groups is null ? null : new List<string>();
                 for (var i = 0; i < GetMenuItemCount(from); i++)
                 {
-                    if (GetSubMenu(from, i) is var sub and not 0)
+                    // A popup stores its child count in the high byte, overlapping MF_SEPARATOR.
+                    var sub = GetSubMenu(from, i);
+                    var state = GetMenuState(from, (uint)i, MF_BYPOSITION);
+                    if (sub == 0 && (state & MF_SEPARATOR) != 0)
                     {
-                        Read(sub, inSubmenu: true);
+                        labels?.Add("-");
                         continue;
                     }
 
-                    var state = GetMenuState(from, (uint)i, MF_BYPOSITION);
-                    if ((state & MF_SEPARATOR) != 0)
-                        continue;
                     var text = new char[256];
                     var length = GetMenuStringW(from, (uint)i, text, text.Length, MF_BYPOSITION);
                     var label = new string(text, 0, length);
-                    const string discord = "Ignore Discord Sound";
-                    rows.Add(new Row((int)GetMenuItemID(from, i), label, (state & MF_CHECKED) != 0, (state & MF_GRAYED) == 0,
-                        inSubmenu || label == discord, Toggles: label is "Play Sound" or "Record Microphone" or discord));
+                    labels?.Add(label);
+                    if (sub != 0)
+                    {
+                        Read(sub, label);
+                        continue;
+                    }
+
+                    // Advanced contains actions, including a real folder picker. Never click these as settings.
+                    var id = (int)GetMenuItemID(from, i);
+                    rows.Add(new Row(id, label, (state & MF_CHECKED) != 0, (state & MF_GRAYED) == 0,
+                        Setting: parent is not ("" or "Advanced"),
+                        Toggles: label is "Play Sound" or "Record Microphone" or "Ignore Discord Sound"));
                 }
+                if (groups is not null)
+                    groups[parent] = string.Join(" | ", labels!);
             }
         }
 
@@ -353,6 +411,7 @@ internal static class TraySelfTest
         {
             var hotkeys = new HotkeyService(Saved.Add, Config);
             hotkeys.StartWorker();
+            Tray.recordingStatus = () => new RecordingStatus(RecordingState.Recording, 180);
             Tray.saveClip = hotkeys.Request;
         }
 
