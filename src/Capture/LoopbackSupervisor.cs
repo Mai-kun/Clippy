@@ -85,10 +85,12 @@ internal sealed class LoopbackSupervisor : IDisposable
         public string? Target = target;
         public EndpointMatch Match = match;
         public bool Ended;
+        public bool Received;
         public long StartedAt;
     }
 
     private readonly ILoopbackEndpoints endpoints;
+    private readonly DiscordFilter? discord;
     private readonly SupervisedPacketHandler onPacket;
     private readonly Action<string> log;
     private readonly LoopbackTimings timings;
@@ -123,6 +125,7 @@ internal sealed class LoopbackSupervisor : IDisposable
     {
         this.subject = subject;
         this.endpoints = endpoints;
+        discord = endpoints as DiscordFilter;
         this.target = target;
         this.onPacket = onPacket;
         this.log = log;
@@ -306,7 +309,13 @@ internal sealed class LoopbackSupervisor : IDisposable
             running = current;
         }
         Release(dead);
+        // Start can succeed and the capture thread still fail before its first packet.
+        // Report that failure on the worker, never on a WASAPI callback.
+        if (dead is { Match: EndpointMatch.NoDevice, Received: false })
+            discord?.Unavailable();
 
+        var early = prepared;
+        prepared = null;
         Session? next = null;
         try
         {
@@ -328,64 +337,95 @@ internal sealed class LoopbackSupervisor : IDisposable
                     return;
             }
 
-            if (prepared is { } early && string.Equals(early.Recorder.DeviceId, id, StringComparison.OrdinalIgnoreCase))
+            if (early is not null && string.Equals(early.Recorder.DeviceId, id, StringComparison.OrdinalIgnoreCase))
             {
                 next = early;
-                prepared = null;
+                early = null;
             }
             else
             {
                 next = new Session(endpoints.Open(id, reason), wanted, match);
             }
 
-            // Started before it takes over, so a device that opens but does not start costs nothing. Its
-            // packets are ignored until then.
+            // The PID or the exclusion setting may have changed during Open.
             var session = next;
+            lock (gate)
+            {
+                if (stopping || !Allowed(session))
+                    return;
+            }
             session.StartedAt = Environment.TickCount64;
             session.Recorder.Start(
                 (packet, qpcPosition) => Deliver(session, packet, qpcPosition),
                 failure => OnEnded(session, failure));
+
+            lock (gate)
+            {
+                if (stopping || !Allowed(session))
+                    return;
+                if (session.Ended)
+                    throw new InvalidOperationException("Audio stream ended during startup.");
+
+                // Only a successful handoff transfers ownership. The worker retires the
+                // previous stream outside both locks, after its last callback has left.
+                lock (packetGate)
+                    (current, next) = (session, current);
+                lastFailure = null;
+            }
         }
         catch (Exception ex)
         {
-            Release(next);
             var failure = $"{ex.GetType().Name}: {ex.Message}";
             bool repeated;
             lock (gate)
             {
+                if (stopping)
+                    return;
                 repeated = failure == lastFailure;
                 lastFailure = failure;
                 Retry();
             }
+            discord?.Unavailable();
             if (!repeated)
                 log($"{subject}: {reason} failed ({failure}); " +
-                    (running is null ? "retrying until a device answers." : "still recording the previous device, retrying."));
-            return;
+                    (running is null || !Allowed(running) ? "retrying." : "still recording the previous device, retrying."));
         }
-
-        Session? replaced;
-        lock (gate)
+        finally
         {
-            replaced = current;
-            lock (packetGate)
-                current = next;
-            lastFailure = null;
-            if (next.Ended)
-                Retry();
+            // A failed device switch normally keeps the working source. A source that
+            // could include the excluded process cannot serve as that fallback.
+            Session? unsafeSource = null;
+            lock (gate)
+            {
+                if (current is { } active && !Allowed(active))
+                {
+                    lock (packetGate)
+                        current = null;
+                    unsafeSource = active;
+                }
+            }
+            Release(unsafeSource);
+            Release(next);
+            Release(early);
         }
-        Release(replaced);
-
-        // Left over only when the device changed between Prepare and Start.
-        Release(prepared);
-        prepared = null;
     }
+
+    private bool Allowed(Session session) =>
+        discord is null || discord.Allows(session.Recorder.DeviceId, session.Match);
 
     private void Deliver(Session session, ReadOnlySpan<byte> packet, long qpcPosition)
     {
         lock (packetGate)
         {
-            if (accepting && ReferenceEquals(session, current))
+            if (accepting && ReferenceEquals(session, current) && Allowed(session))
+            {
+                if (!session.Received)
+                {
+                    session.Received = true;
+                    discord?.Delivered();
+                }
                 onPacket(session.Recorder, packet, qpcPosition);
+            }
         }
     }
 

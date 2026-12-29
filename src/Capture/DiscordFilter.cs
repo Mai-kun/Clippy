@@ -1,4 +1,5 @@
 #if WINDOWS
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 namespace Clippy;
@@ -15,8 +16,11 @@ internal sealed partial class DiscordFilter : ILoopbackEndpoints, IDisposable
 {
     private const string StreamId = "everything but process ";
 
-    // A few seconds of retrying. After that the friend's voice in the clip is better than no sound at all.
-    private const int MaxFailures = 5;
+    // A failed snapshot is not evidence that Discord exited. No recorder matches this value.
+    private const string Unknown = "";
+    private readonly object scan = new();
+    private volatile string? required;
+    private volatile bool warned;
 
     private readonly ILoopbackEndpoints endpoints;
     private readonly Func<uint?> find;
@@ -24,8 +28,6 @@ internal sealed partial class DiscordFilter : ILoopbackEndpoints, IDisposable
     private readonly Action<string> log;
     private readonly Timer timer;
     private volatile bool enabled;
-    private int failures;
-    private long lastSeen;
 
     /// <param name="open">Opens the stream without the given process; the string becomes its DeviceId.</param>
     public DiscordFilter(
@@ -37,7 +39,7 @@ internal sealed partial class DiscordFilter : ILoopbackEndpoints, IDisposable
         TimeSpan? checkInterval = null)
     {
         this.endpoints = endpoints;
-        this.enabled = enabled;
+        Enabled = enabled;
         this.find = find;
         this.open = open;
         this.log = log;
@@ -53,27 +55,69 @@ internal sealed partial class DiscordFilter : ILoopbackEndpoints, IDisposable
         get => enabled;
         set
         {
-            Volatile.Write(ref failures, 0);
-            enabled = value;
+            lock (scan)
+            {
+                required = value ? Unknown : null;
+                enabled = value;
+                warned = false;
+            }
         }
     }
 
     private void Check()
     {
-        if (!enabled || (find() ?? 0) == Volatile.Read(ref lastSeen))
-            return;
-        Volatile.Write(ref failures, 0);
+        lock (scan)
+        {
+            if (!enabled)
+                return;
+            var before = required;
+            try { Detect(); }
+            catch (Win32Exception) { } // Resolve reports the failure and the supervisor retries.
+            if (before == required)
+                return;
+        }
         Changed?.Invoke();
+    }
+
+    // Serialize the timer and the worker so an older snapshot cannot undo a new selection.
+    private string? Detect()
+    {
+        try
+        {
+            return required = enabled && find() is { } pid ? StreamId + pid : null;
+        }
+        catch (Win32Exception)
+        {
+            required = Unknown;
+            throw;
+        }
+    }
+
+    // Checked on delivery too. Activation can block across a restart or a tray change.
+    internal bool Allows(string deviceId, EndpointMatch match) =>
+        required is { } id ? match == EndpointMatch.NoDevice && id == deviceId : match != EndpointMatch.NoDevice;
+
+    internal void Unavailable()
+    {
+        if (required is null || warned)
+            return;
+        warned = true;
+        log("Audio: Discord exclusion unavailable. System audio suspended while retrying.");
+        NotificationCenter.RecorderNotice("System audio suspended", "Retrying Discord exclusion.", false);
+    }
+
+    internal void Delivered()
+    {
+        if (warned)
+            warned = false;
     }
 
     public (string Id, EndpointMatch Match) Resolve(string? target)
     {
-        if (enabled)
+        lock (scan)
         {
-            var process = find();
-            Volatile.Write(ref lastSeen, process ?? 0);
-            if (process is { } id && Volatile.Read(ref failures) < MaxFailures)
-                return (StreamId + id, EndpointMatch.NoDevice);
+            if (Detect() is { } id)
+                return (id, EndpointMatch.NoDevice);
         }
         return endpoints.Resolve(target);
     }
@@ -83,33 +127,14 @@ internal sealed partial class DiscordFilter : ILoopbackEndpoints, IDisposable
         if (!deviceId.StartsWith(StreamId, StringComparison.Ordinal))
             return endpoints.Open(deviceId, reason);
 
-        if (Interlocked.Increment(ref failures) == MaxFailures)
-            log("Audio: Windows does not deliver the sound without Discord; recording the output device, Discord included, if this attempt fails too.");
-        var recorder = new Counted(open(uint.Parse(deviceId.AsSpan(StreamId.Length)), deviceId), this);
-        log($"Audio ({reason}): recording {deviceId} (Discord), on all output devices.");
-        return recorder;
+        if (!warned)
+            log($"Audio ({reason}): opening {deviceId} (Discord), on all output devices.");
+        return open(uint.Parse(deviceId.AsSpan(StreamId.Length)), deviceId);
     }
 
     public IDisposable Watch(Action defaultChanged, Action deviceArrived) => endpoints.Watch(defaultChanged, deviceArrived);
 
     public void Dispose() => timer.Dispose();
-
-    /// <summary>An attempt has worked once there is a packet, which this stream has even in silence.</summary>
-    private sealed class Counted(ILoopbackRecorder recorder, DiscordFilter filter) : ILoopbackRecorder
-    {
-        public string DeviceId => recorder.DeviceId;
-        public PcmFormat Format => recorder.Format;
-        public float? ReadGain() => recorder.ReadGain();
-        public void Dispose() => recorder.Dispose();
-
-        public void Start(LoopbackPacketHandler onPacket, Action<Exception?> onEnded) => recorder.Start(
-            (packet, qpcPosition) =>
-            {
-                Volatile.Write(ref filter.failures, 0);
-                onPacket(packet, qpcPosition);
-            },
-            onEnded);
-    }
 
     // ---- Finding the process ------------------------------------------------------------------------
 
@@ -145,7 +170,7 @@ internal sealed partial class DiscordFilter : ILoopbackEndpoints, IDisposable
         var found = new List<ProcessEntry>();
         var snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snapshot == -1)
-            return found;
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
 
         try
         {
@@ -157,6 +182,10 @@ internal sealed partial class DiscordFilter : ILoopbackEndpoints, IDisposable
                 if (name.StartsWith("Discord", StringComparison.OrdinalIgnoreCase))
                     found.Add(new ProcessEntry(entry.ProcessId, entry.ParentProcessId, name.ToString()));
             }
+            const int ErrorNoMoreFiles = 18;
+            var error = Marshal.GetLastPInvokeError();
+            if (error != ErrorNoMoreFiles)
+                throw new Win32Exception(error);
         }
         finally
         {
@@ -181,13 +210,13 @@ internal sealed partial class DiscordFilter : ILoopbackEndpoints, IDisposable
         public fixed char ExeFile[260];
     }
 
-    [LibraryImport("kernel32.dll")]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     private static partial nint CreateToolhelp32Snapshot(uint flags, uint processId);
 
-    [LibraryImport("kernel32.dll", EntryPoint = "Process32FirstW")]
+    [LibraryImport("kernel32.dll", SetLastError = true, EntryPoint = "Process32FirstW")]
     private static unsafe partial int Process32First(nint snapshot, ProcessEntry32* entry);
 
-    [LibraryImport("kernel32.dll", EntryPoint = "Process32NextW")]
+    [LibraryImport("kernel32.dll", SetLastError = true, EntryPoint = "Process32NextW")]
     private static unsafe partial int Process32Next(nint snapshot, ProcessEntry32* entry);
 
     [LibraryImport("kernel32.dll")]

@@ -856,8 +856,8 @@ public sealed partial class TrayIcon : IDisposable
                 var ignore = !config.IgnoreDiscord;
                 ApplyAudioSetting(
                     ignore
-                        ? "Discord is left out of clips. While it runs, the sound of all output devices is recorded."
-                        : "Discord is recorded again.",
+                        ? "Discord exclusion enabled. System audio pauses if exclusion is unavailable."
+                        : "Discord exclusion disabled.",
                     c => c.IgnoreDiscord = ignore);
                 break;
             case IDC_PICK_FOLDER:

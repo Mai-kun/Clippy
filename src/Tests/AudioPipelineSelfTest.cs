@@ -45,7 +45,6 @@ internal static class AudioPipelineSelfTest
         MixesOnTheClock();
         MixesTwoClocks();
         MicrophoneInCapture();
-        DiscordIsLeftOut();
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
@@ -618,8 +617,125 @@ internal static class AudioPipelineSelfTest
         Console.WriteLine("       microphone: switched, changed, unplugged and alone, always at the right level");
     }
 
-    private static void DiscordIsLeftOut()
+    // Hold the worker inside Open. A callback from the previous source can still arrive there,
+    // and Discord can restart again before the first activation returns.
+    private static void DiscordDuringActivation()
     {
+        using var opening = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        LoopbackPacketHandler? endpoint = null, filtered = null;
+        var outputs = new FakeEndpoints
+        {
+            Devices = { ["speakers"] = Stereo },
+            OnStart = send => Volatile.Write(ref endpoint, send),
+        };
+        var pid = 0;
+        var accepted = 0;
+        var tone = TonePacket();
+        FakeRecorder? stale = null;
+        using var filter = new DiscordFilter(outputs, true, () => Volatile.Read(ref pid) switch
+        {
+            0 => null,
+            -1 => throw new System.ComponentModel.Win32Exception(5),
+            var id => (uint)id,
+        }, (id, name) =>
+        {
+            if (id == 20)
+            {
+                opening.Set();
+                if (!resume.Wait(5000)) throw new TimeoutException();
+                return stale = new FakeRecorder(name, Stereo) { OnStart = send => send(tone, 1) };
+            }
+            return new FakeRecorder(name, Stereo) { OnStart = send => Volatile.Write(ref filtered, send) };
+        }, _ => { }, Timeout.InfiniteTimeSpan);
+        using var supervisor = new LoopbackSupervisor(filter, null, (_, _, _) => Interlocked.Increment(ref accepted), _ => { }, Fast);
+        supervisor.Start();
+        Require(SpinWait.SpinUntil(() =>
+        {
+            Volatile.Read(ref endpoint)?.Invoke(tone, 1);
+            return Volatile.Read(ref accepted) == 1;
+        }, 3000), "no initial endpoint packet");
+        Volatile.Write(ref pid, 20);
+        supervisor.Refresh("Discord started");
+        try
+        {
+            Require(opening.Wait(3000), "activation never began");
+            endpoint!(tone, 2);
+            Require(accepted == 1, "unfiltered packet during activation");
+            Volatile.Write(ref pid, 90);
+            filter.Resolve(null); // The next process snapshot precedes completion of the previous Open.
+            supervisor.Refresh("Discord restarted");
+        }
+        finally { resume.Set(); }
+        Require(SpinWait.SpinUntil(() => Volatile.Read(ref filtered) is not null && stale is { Disposed: true }, 3000),
+            "superseded activation was not retired");
+        Require(accepted == 1, "previous process tree supplied audio");
+        Require(SpinWait.SpinUntil(() =>
+        {
+            filtered!(tone, 3);
+            return Volatile.Read(ref accepted) == 2;
+        }, 3000), "replacement never delivered");
+        Volatile.Write(ref pid, -1);
+        try { filter.Resolve(null); }
+        catch (System.ComponentModel.Win32Exception) { }
+        filtered!(tone, 4);
+        Require(accepted == 2, "a failed process scan allowed stale audio");
+    }
+
+    private static void DiscordAfterPrepare()
+    {
+        var outputs = new FakeEndpoints { Devices = { ["speakers"] = Stereo } };
+        int attempts = 0, warnings = 0;
+        var active = false;
+        using var filter = new DiscordFilter(outputs, true, () => Volatile.Read(ref active) ? 20u : null,
+            (_, _) =>
+            {
+                Interlocked.Increment(ref attempts);
+                throw new COMException("activation refused");
+            }, message =>
+            {
+                if (message.Contains("suspended")) Interlocked.Increment(ref warnings);
+            }, Timeout.InfiniteTimeSpan);
+        using var supervisor = new LoopbackSupervisor(filter, null, (_, _, _) => { }, _ => { }, Fast);
+        Require(supervisor.Prepare() is not null, "failed to prepare endpoint");
+        Volatile.Write(ref active, true);
+        supervisor.Start();
+        Require(SpinWait.SpinUntil(() => Volatile.Read(ref attempts) >= 3, 3000), "failed open was not retried");
+        Require(outputs.Opened.Count == 1 && outputs.Last.Disposed, "unused endpoint survived failed activation");
+        Require(Volatile.Read(ref warnings) == 1, "expected one warning for an exclusion outage");
+    }
+
+    private static void DiscordEndsBeforeAudio()
+    {
+        var warnings = 0;
+        var opened = new ConcurrentQueue<FakeRecorder>();
+        using var filter = new DiscordFilter(new FakeEndpoints(), true, () => 20, (_, id) =>
+        {
+            var stream = new FakeRecorder(id, Stereo) { OnStart = _ => { } };
+            opened.Enqueue(stream);
+            return stream;
+        }, message =>
+        {
+            if (message.Contains("suspended")) Interlocked.Increment(ref warnings);
+        }, Timeout.InfiniteTimeSpan);
+        using var supervisor = new LoopbackSupervisor(filter, null, (_, _, _) => { }, _ => { }, Fast);
+        supervisor.Start();
+        for (int i = 0; i < 2; i++)
+        {
+            Require(SpinWait.SpinUntil(() => opened.LastOrDefault()?.EndWithoutAudio is not null, 3000),
+                "filtered source did not start");
+            var ended = opened.Last();
+            ended.EndWithoutAudio!(new COMException("device lost"));
+            Require(SpinWait.SpinUntil(() => ended.Disposed && opened.Last() != ended, 3000), "failed stream was not replaced");
+        }
+        Require(Volatile.Read(ref warnings) == 1, "asynchronous failures must report one outage");
+    }
+
+    internal static void DiscordIsLeftOut()
+    {
+        DiscordDuringActivation();
+        DiscordAfterPrepare();
+        DiscordEndsBeforeAudio();
         DiscordFilter.ProcessEntry[] processes =
         [
             new(30, 20, "Discord.exe"), new(20, 7, "Discord.exe"), new(40, 20, "discord.exe"),
@@ -629,17 +745,16 @@ internal static class AudioPipelineSelfTest
         Require(DiscordFilter.FindRoot(processes[3..]) == 5, "Discord PTB was not found");
         Require(DiscordFilter.FindRoot(processes[4..]) is null, "a helper was taken for Discord");
 
-        uint? running = null;
+        var running = 0;
         var opened = new ConcurrentQueue<FakeRecorder>();
         var fails = false;
-        var log = new ConcurrentQueue<string>();
         var outputs = new FakeEndpoints { Devices = { ["speakers"] = Stereo, ["headset"] = Stereo } };
-        using var filter = new DiscordFilter(outputs, true, () => running, (process, id) =>
+        using var filter = new DiscordFilter(outputs, true, () => Volatile.Read(ref running) switch { 0 => null, var pid => (uint)pid }, (process, id) =>
         {
             var recorder = new FakeRecorder(id, Stereo) { StartFails = Volatile.Read(ref fails) };
             opened.Enqueue(recorder);
             return recorder;
-        }, log.Enqueue, TimeSpan.FromMilliseconds(5));
+        }, _ => { }, TimeSpan.FromMilliseconds(5));
         using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), "headset", filter, new FakeEndpoints(), Fast);
         var config = new ClippyConfig { IgnoreDiscord = true };
         capture.Start();
@@ -651,9 +766,9 @@ internal static class AudioPipelineSelfTest
             $"'{id}' is not what is recorded {when}");
 
         Expect("headset", "without Discord");
-        running = 20;
+        Volatile.Write(ref running, 20);
         Expect("everything but process 20", "once Discord runs");
-        running = 90;
+        Volatile.Write(ref running, 90);
         Expect("everything but process 90", "after Discord was restarted");
         outputs.DefaultChanged!();
         Thread.Sleep(150);
@@ -665,23 +780,28 @@ internal static class AudioPipelineSelfTest
         config.IgnoreDiscord = true;
         capture.ApplySettings(config);
         Expect("everything but process 90", "after it was turned on again");
-        running = null;
+        Volatile.Write(ref running, 0);
         Expect("headset", "after Discord was closed");
 
         // A chosen device that is gone must not keep the stream without Discord alive.
-        running = 91;
+        Volatile.Write(ref running, 91);
         Expect("everything but process 91", "with Discord again");
         outputs.Devices.TryRemove("headset", out _);
         config.IgnoreDiscord = false;
         capture.ApplySettings(config);
         Expect("speakers", "in place of the missing device");
 
-        // A Windows that refuses: some sound is better than none.
+        // Even repeated refusals must not bring back unfiltered system audio.
         Volatile.Write(ref fails, true);
         config.IgnoreDiscord = true;
         capture.ApplySettings(config);
-        Require(SpinWait.SpinUntil(() => log.Any(l => l.Contains("does not deliver")), 3000), "a refusal is not logged");
-        Expect("speakers", "when Windows refuses");
+        var retried = SpinWait.SpinUntil(() => opened.Count(r => r.StartFails && r.Disposed) >= 6, 3000);
+        Console.WriteLine($"       discord: {opened.Count(r => r.StartFails)} failed starts, {outputs.Opened.Count(r => !r.Disposed)} unfiltered endpoints active");
+        Require(retried, "Discord exclusion stopped retrying after repeated failures");
+        Require(outputs.Opened.All(r => r.Disposed), "an unfiltered source remained active during exclusion failure");
+        Volatile.Write(ref fails, false);
+        Require(SpinWait.SpinUntil(() => opened.Any(r => !r.StartFails && !r.Disposed), 3000), "filter did not recover");
+        Expect("everything but process 91", "after automatic recovery");
         Within(3000, capture.Dispose, "stopping the capture");
         Require(opened.All(r => r.Disposed), "a stream without Discord was not released");
         Console.WriteLine("       discord: left out while it runs, found again after a restart, the device is used otherwise");
@@ -705,6 +825,7 @@ internal static class AudioPipelineSelfTest
 
         /// <summary>A packet every 10 ms like a device, for a test in which time matters.</summary>
         public bool Paced { get; init; }
+        public Action<LoopbackPacketHandler>? OnStart { get; init; }
 
         private Thread? thread;
         private volatile bool stop;
@@ -716,12 +837,19 @@ internal static class AudioPipelineSelfTest
         public float? ReadGain() => 1f;
         public bool StartFails { get; init; }
         public bool Stopping => stop;
-        public bool Disposed { get; private set; }
+        public volatile bool Disposed;
+        public volatile Action<Exception?>? EndWithoutAudio;
 
         public void Start(LoopbackPacketHandler onPacket, Action<Exception?> onEnded)
         {
             if (StartFails)
                 throw new COMException("device in use", unchecked((int)0x8889000A));
+            if (OnStart is not null)
+            {
+                OnStart(onPacket);
+                EndWithoutAudio = onEnded;
+                return;
+            }
             thread = new Thread(() =>
             {
                 var next = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -773,6 +901,7 @@ internal static class AudioPipelineSelfTest
         public volatile string Default = "speakers";
         public volatile bool StartFails;
         public bool Paced;
+        public Action<LoopbackPacketHandler>? OnStart;
         public int Attempts;
         public Func<PcmFormat, byte[]> MakePacket = format => new byte[format.SampleRate / 100 * format.BlockAlign];
 
@@ -801,7 +930,7 @@ internal static class AudioPipelineSelfTest
         public ILoopbackRecorder Open(string deviceId, string reason)
         {
             var format = Devices[deviceId];
-            var recorder = new FakeRecorder(deviceId, format) { StartFails = StartFails, Paced = Paced, Packet = MakePacket(format) };
+            var recorder = new FakeRecorder(deviceId, format) { StartFails = StartFails, Paced = Paced, Packet = MakePacket(format), OnStart = OnStart };
             Opened.Enqueue(recorder);
             return recorder;
         }
