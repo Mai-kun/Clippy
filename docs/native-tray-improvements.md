@@ -1,5 +1,7 @@
 # Clippy v1.18.0 development report
 
+See the [final verification follow-up](final-verification-118.md) for updated capture, upgrade and MP4 evidence.
+
 **Release decision — NO-GO.** The working source targets the next release. Version
 metadata stays at 1.17.0 pending real desktop and hardware verification. No release
 packages, tag, push or publication. See the [isolation policy and guest results](testing-infrastructure.md).
