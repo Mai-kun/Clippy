@@ -10,11 +10,11 @@ internal sealed unsafe partial class WindowsMenuTheme : IDisposable
 
     // Ordinal 135 had a different signature in 1809. Both exports are undocumented,
     // so leave the native menu alone on unrecognized releases, including future ones.
-    internal static AppMode? SelectMode(string theme, Version windows, bool? highContrast)
+    internal static AppMode? SelectMode(string theme, Version windows, Func<bool?> highContrast)
     {
-        if (highContrast != false || windows is not
+        if (windows is not
             { Major: 10, Minor: 0, Build: 18362 or 18363 or (>= 19041 and <= 19045)
-                or 22000 or 22621 or 22631 or 26100 or 26200 })
+                or 22000 or 22621 or 22631 or 26100 or 26200 } || highContrast() != false)
             return null;
 
         return theme switch
@@ -32,7 +32,7 @@ internal sealed unsafe partial class WindowsMenuTheme : IDisposable
 
     internal static WindowsMenuTheme? Apply(string theme)
     {
-        if (SelectMode(theme, Environment.OSVersion.Version, HighContrastEnabled()) is not { } mode ||
+        if (SelectMode(theme, Environment.OSVersion.Version, HighContrastEnabled) is not { } mode ||
             !NativeLibrary.TryLoad(Path.Combine(Environment.SystemDirectory, "uxtheme.dll"), out var library))
             return null;
 
@@ -68,30 +68,13 @@ internal sealed unsafe partial class WindowsMenuTheme : IDisposable
         library = 0;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct HighContrast
-    {
-        public uint Size;
-        public uint Flags;
-        public nint DefaultScheme;
-    }
-
     private static bool? HighContrastEnabled()
     {
-        const uint SPI_GETHIGHCONTRAST = 0x0042, HCF_HIGHCONTRASTON = 1;
-        var info = new HighContrast { Size = (uint)sizeof(HighContrast) };
-        if (SystemParametersInfo(SPI_GETHIGHCONTRAST, info.Size, &info, 0) == 0)
-            return null;
-        if (info.DefaultScheme != 0)
-            LocalFree(info.DefaultScheme);
-        return (info.Flags & HCF_HIGHCONTRASTON) != 0;
+        // Only ask for the flag. Freeing the SPI_GETHIGHCONTRAST scheme pointer
+        // on successive menu opens corrupts the process heap on build 26300.
+        try { return new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast; }
+        catch (Exception) { return null; }
     }
-
-    [LibraryImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
-    private static partial int SystemParametersInfo(uint action, uint size, HighContrast* info, uint flags);
-
-    [LibraryImport("kernel32.dll")]
-    private static partial nint LocalFree(nint memory);
 
     [LibraryImport("kernel32.dll")]
     private static partial nint GetProcAddress(nint module, nint ordinal);

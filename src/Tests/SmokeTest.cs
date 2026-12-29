@@ -57,7 +57,7 @@ internal static class SmokeTest
     private static void TrayMenuTheme()
     {
         static int Mode(string theme, int build, bool? highContrast = false) =>
-            (int?)WindowsMenuTheme.SelectMode(theme, new Version(10, 0, build), highContrast) ?? -1;
+            (int?)WindowsMenuTheme.SelectMode(theme, new Version(10, 0, build), () => highContrast) ?? -1;
 
         Expect(Mode("system", 18362), 1, "follow the Windows app theme");
         Expect(Mode("other", 19045), 1, "unknown preference follows Windows");
@@ -67,6 +67,21 @@ internal static class SmokeTest
         Expect(Mode("light", 99999), -1, "unknown Windows build");
         Expect(Mode("dark", 26200, true), -1, "high contrast takes precedence");
         Expect(Mode("light", 26100, null), -1, "unavailable accessibility state");
+
+        foreach (var theme in new[] { "system", "light", "dark" })
+        {
+            var mode = WindowsMenuTheme.SelectMode(theme, new Version(10, 0, 26300),
+                () => throw new InvalidOperationException("Unsupported build queried accessibility"));
+            Expect((int?)mode ?? -1, -1, "26300 must keep the native menu");
+            if (Environment.OSVersion.Version.Build != 26300) continue;
+
+            // The second call used to terminate the process inside LocalFree.
+            for (int i = 0; i < 50; i++)
+            {
+                using var scope = WindowsMenuTheme.Apply(theme);
+                if (scope is not null) throw new InvalidOperationException("Unexpected theme override");
+            }
+        }
     }
 
     private static int Check(string name, Action action)
