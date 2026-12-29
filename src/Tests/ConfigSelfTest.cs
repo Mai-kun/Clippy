@@ -33,6 +33,7 @@ internal static class ConfigSelfTest
         var failures = 0;
         failures += Check("Config: a change leaves the rest of the file alone", ChangeKeepsTheFile);
         failures += Check("Config: replay defaults, migration and explicit Hybrid survive reload", ReplaySettings);
+        failures += Check("Config: tray theme defaults, normalization and fallback", TrayThemeSettings);
         failures += Check("Config: a broken file is kept and reported", BrokenFile);
         failures += Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
         failures += Check("Config: the storage limit never moves to another folder", LimitStaysWithItsFolder);
@@ -149,7 +150,7 @@ internal static class ConfigSelfTest
         {
             ClippyConfig.LoadFrom(path);
             var text = File.ReadAllText(path);
-            if (!text.Contains("\"VideoBitrateMbps\": 6") || text.Contains("Problem"))
+            if (!text.Contains("\"VideoBitrateMbps\": 6") || !text.Contains("\"TrayTheme\": \"system\"") || text.Contains("Problem"))
                 throw new InvalidOperationException($"unexpected default file: {text}");
             // A key that looks like a setting has to be one.
             foreach (var key in System.Text.Json.JsonDocument.Parse(text).RootElement.EnumerateObject())
@@ -265,6 +266,38 @@ internal static class ConfigSelfTest
                 Expect((c.BufferStorageMode, c.MaxBufferMemoryMB, c.ShortClipSeconds, c.LongClipSeconds, c.VideoBitrateMbps),
                     ("ram_only", 1024, 30.0, 180.0, 20), "invalid fields");
             });
+    }
+
+    private static void TrayThemeSettings()
+    {
+        WithConfigFile("{}", path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect((config.TrayTheme, config.BufferStorageMode, config.Problem), ("system", "ram_only", (string?)null), "older file");
+
+            // A hand edit should survive a tray click before Restart.
+            File.WriteAllText(path, """{ "TrayTheme": " DaRk ", "BufferStorageMode": "hybrid" }""");
+            PickBitrate(config, 12);
+            var restarted = ClippyConfig.LoadFrom(path);
+            Expect((restarted.TrayTheme, restarted.BufferStorageMode, restarted.Problem), ("dark", "hybrid", (string?)null), "after Restart");
+        });
+
+        foreach (var (value, theme, invalid) in new[]
+        {
+            ("\"system\"", "system", false), ("\"LIGHT\"", "light", false),
+            ("\"blue\"", "system", true), ("\" \"", "system", true), ("null", "system", true), ("1", "system", true),
+        })
+        {
+            var json = $"{{ \"TrayTheme\": {value}, \"VideoBitrateMbps\": 20 }}";
+            WithConfigFile(json, path =>
+            {
+                var config = ClippyConfig.LoadFrom(path);
+                Expect((config.TrayTheme, config.VideoBitrateMbps), (theme, 20), $"theme for {value}");
+                Expect(config.Problem?.Contains("TrayTheme") == true, invalid, $"diagnostic for {value}");
+                config.Save();
+                Expect(File.ReadAllText(path), json, "theme left as written");
+            });
+        }
     }
 
     private static void CorrectionsAreReported()

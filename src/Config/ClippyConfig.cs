@@ -71,6 +71,8 @@ public sealed class ClippyConfig
     [JsonIgnore]
     public bool UseWindowsToastNotification => string.Equals(NotificationType, "windows_toast", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Preferred tray menu theme, read from config.json at startup. "system" follows the desktop.</summary>
+    public string TrayTheme { get; set; } = "system";
 
     /// <summary>
     /// Which video encoder runs. "nvenc_direct" (the default) is the native bridge: the captured
@@ -398,6 +400,8 @@ public sealed class ClippyConfig
             () => VideoCodec = "hevc");
         Check(nameof(NotificationType), SupportedNotificationTypes.Contains(NotificationType, StringComparer.OrdinalIgnoreCase),
             () => NotificationType = "overlay");
+        TrayTheme = TrayTheme.Trim().ToLowerInvariant();
+        Check(nameof(TrayTheme), TrayTheme is "system" or "light" or "dark", () => TrayTheme = "system");
         if (string.IsNullOrWhiteSpace(MicrophoneDevice))
             MicrophoneDevice = "default";
 
