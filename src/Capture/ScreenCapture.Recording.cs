@@ -49,11 +49,12 @@ internal sealed partial class ScreenCapture
         (videoRing, audioRing, videoSpool, audioSpool) = (null, null, null, null);
     }
 
-    private void ToggleRecording()
+    private void SetPaused(bool paused)
     {
         // An encoder may need to drain its pipes. Never do that on the tray message pump.
         var observed = generation;
-        if (pausing) return;
+        // A popup can outlive a transition. Never invert the clicked action.
+        if (pausing || ((observed & 1) != 0) == paused) return;
         _ = Task.Run(() =>
         {
             try

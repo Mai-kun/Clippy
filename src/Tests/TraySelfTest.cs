@@ -313,7 +313,7 @@ internal static class TraySelfTest
         using var menu = new Menu(path);
         var status = new RecordingStatus(RecordingState.Recording, 190);
         menu.Tray.recordingStatus = () => status;
-        menu.Tray.toggleRecording = () => status = new(status.IsPaused ? RecordingState.Buffering : RecordingState.Paused);
+        menu.Tray.setPaused = paused => status = new(paused ? RecordingState.Paused : RecordingState.Buffering);
         menu.Tray.saveClip = menu.Saved.Add;
 
         var groups = new Dictionary<string, string>();
@@ -339,11 +339,15 @@ internal static class TraySelfTest
         Expect(menu.Tray.Diagnostics().Contains("Recording — 3:10 available"), true, "diagnostics use live status");
         Expect(rows[0].Enabled, false, "status is informational");
 
-        menu.Click(rows.Single(r => r.Enabled && r.Label == "Pause Recording").Id);
+        var pauseId = rows.Single(r => r.Enabled && r.Label == "Pause Recording").Id;
+        menu.Click(pauseId);
+        menu.Click(pauseId);
         rows = menu.Rows();
         Expect(rows[0].Label, "Paused", "after pause");
         Expect(rows.Any(r => r.Id is 1009 or 1010 && r.Enabled), false, "save while paused");
-        menu.Click(rows.Single(r => r.Enabled && r.Label == "Resume Recording").Id);
+        var resumeId = rows.Single(r => r.Enabled && r.Label == "Resume Recording").Id;
+        menu.Click(resumeId);
+        menu.Click(resumeId);
         rows = menu.Rows();
         Expect(rows[0].Label, "Buffering", "after resume");
         Expect(rows.Any(r => r.Id is 1009 or 1010 && r.Enabled), false, "save before new history");

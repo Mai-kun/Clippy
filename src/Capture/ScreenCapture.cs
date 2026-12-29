@@ -489,7 +489,7 @@ internal sealed partial class ScreenCapture : IDisposable
             trayIcon.applyAudioSettings = capture.ApplyAudioSettings;
             trayIcon.recordingStatus = capture.GetRecordingStatus;
             if (untilExit)
-                trayIcon.toggleRecording = capture.ToggleRecording;
+                trayIcon.setPaused = capture.SetPaused;
         }
 
         return capture.Capture(options.Duration, options.Updated);
@@ -604,7 +604,7 @@ internal sealed partial class ScreenCapture : IDisposable
             if (tray is not null)
             {
                 tray.saveClip = null;
-                tray.toggleRecording = null;
+                tray.setPaused = null;
             }
             if (!UpdateService.ReserveFinalExport(UpdateService.ExportWait))
                 return 1;
