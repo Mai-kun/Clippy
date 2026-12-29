@@ -213,7 +213,7 @@ Severity describes potential consequence. Benefit and implementation risk concer
 | D4 · Profile gaps cross generations | M | M | L | Direct source. [Timing.Last](../src/Capture/ReplayProfile.cs#L12-L48) survives sampling. A first picture after interruption can include the pause in an interval. This affects diagnostic tails, not MP4 timestamps. |
 | D5 · User guidance overstates guarantees | M | M | L | Direct conflicts in section 11. No timing correction is justified by contradictory prose. |
 | D6 · Release inputs and verification drift | M | H | L–M | Direct workflow and annotation evidence. Mutable tools, wildcard contents and local-only verification create maintenance work. |
-| D7 · Audio source transition | M | H | L | Observed 43,735 padded sample frames over 17 gaps of 41–90 ms coincident with [Discord exclusion switching](cpu-audio-memory-optimization.md). No encoder drops. A stable-source follow-up did not reproduce the transition. |
+| D7 · Audio source transition | M | H | L | Observed 43,735 padded sample frames over 17 gaps of 41–90 ms. Only the first coincided with [Discord exclusion switching](cpu-audio-memory-optimization.md). No encoder drops. See the [v1.18.2 controlled comparison](discord-audio-reliability.md). |
 | D8 · Long waits and recovery races | H | H | M | Observed historical stalls plus gaps in rare fault tests. [GC evidence](gc-memory-optimization.md) includes a 692.806 ms natural pause and a separate 2,695 ms gap without GC progress. A session maximum for NVENC cannot explain a specific gap without time correlation. |
 
 ## 13. Prioritized future backlog
