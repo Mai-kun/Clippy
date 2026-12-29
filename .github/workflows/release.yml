@@ -388,18 +388,12 @@ jobs:
           # published a zip and no installer without failing a single step.
           fail_on_unmatched_files: true
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
-          name: Clippy ${{ github.ref_name }} — Recording Controls and Native Tray
+          name: Clippy ${{ github.ref_name }} — Reliability and Maintenance
           body: |
-            - Pause and resume recording directly from the native tray on Windows and Linux.
-            - View recording status and available replay duration.
-            - Resume with fresh replay history while preserving accepted exports.
-            - Access recording settings through organized native submenus.
-            - Copy diagnostic information on Windows.
-            - Configure Windows tray appearance through TrayTheme in config.json.
-            - Unsupported Windows builds and high-contrast configurations retain standard native rendering.
-            - Fixed Windows AAC encoder memory retention across recording restarts.
-            - Fixed a native tray theme detection crash.
-            - Preserved Only RAM as the default, Hybrid support, existing hotkeys and previous recording optimizations.
+            - Windows keeps the graphics device, context and WinRT wrapper together when a recovery attempt fails. Partial replacements are released before retry.
+            - Linux timed recording (`--record`) starts keyboard listeners only with `--hotkeys`. Tray shortcuts, CLI commands and signals keep working.
+            - Self-tests now count passed, failed and skipped checks separately. A skipped release check stops packaging.
+            - The English and Russian guides explain how capture timestamps align audio and video and why offsets can vary by device.
 
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
