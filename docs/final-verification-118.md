@@ -1,8 +1,9 @@
 # Clippy v1.18.0 final verification
 
-**NO-GO.** The original verification used `075de93dd6a0e8146296a28a9c69664709599f1a`.
-The original 23 commits above v1.17.0 remain intact. Later changes are confined to
-verification and documentation. No release version, package, tag or publication.
+**NO-GO.** The [Windows crash investigation](#windows-crash-investigation)
+and hardware results below supersede the earlier gate assessments. The original
+verification used `075de93dd6a0e8146296a28a9c69664709599f1a`. All previous commits
+remain intact. Versioning and publication remain on hold.
 
 ## Evidence scope
 
@@ -246,20 +247,104 @@ standard path for unknown Windows builds, high or unknown contrast state,
 or missing theme exports. The config tests cover preservation of explicit
 Hybrid mode, hotkeys, comments and unknown fields. No migration is required.
 
-### Manual Windows verification checklist
+## Windows crash investigation
 
-Use a dedicated Windows machine with Explorer, a primary display, NVIDIA
-hardware, a working audio endpoint and a test profile. All items remain open.
+The three reported launches of `24a50b4` reached WASAPI and the ten-second
+video progress check. No exit code, error log or matching Windows crash report
+identified their final action. An isolated copy started with the original
+`Start-Test.ps1`, registered F6/F7 and recorded for about 91 seconds until
+requested to exit. The first supervisor misparsed inherited stdout after exit.
+The launcher and recorder both returned zero.
 
-- [ ] Load a pre-theme profile. Verify saved hotkeys, storage mode, tray
-  navigation, readable system/light/dark menus and high-contrast fallback.
-- [ ] Verify WGC, WASAPI and the actual encoder in the logs for H.264 and
-  HEVC in Only RAM and Hybrid. Exercise both short and long saves.
-- [ ] Use changing picture and sound markers. Compare startup with several
-  Resumes, saving within five seconds. Check onset, sync, fresh history,
-  producer shutdown and disabled saves while paused.
-- [ ] Race a long HEVC/Hybrid save with Pause after the disk tail fills.
-  Verify a clear refusal before acceptance or one complete MP4 after it.
-  Check for leftover parts, fully decode the clips and inspect timestamps.
-- [ ] Check capture and audio recovery, then run a 60-minute mixed session.
-  Record resource trends, tray responsiveness and clean exit while paused.
+On Windows build 26300 the previous tray theme code queried high contrast
+before checking the build. A traced probe terminated inside the second
+`LocalFree` of a scheme returned by `SPI_GETHIGHCONTRAST`. A separate Native AOT
+probe of the original method also exited with heap corruption `0xC0000374`
+on call two. The popup path is the only production caller. This reproduces a
+fatal defect, though the original process exits cannot be attributed conclusively.
+
+Fix `5330314` checks the allowlist first and reads the WinRT high-contrast
+flag without handling a native scheme pointer. The fixed Native AOT probe
+read the flag and returned native fallback for 150 calls covering system,
+light and dark. The Windows suite also exercises that fallback on 26300 and
+verifies that unsupported builds skip the query. Two starts through the same
+launcher with the fixed executable recorded successfully and exited zero
+on request. The native menu test kept GDI at 0 and USER at 1 over 500 cycles.
+
+### Windows recording and export
+
+Four 205-second runs of the fixed Native AOT executable used the isolated
+replay profiler and ordinary desktop activity. Session logs confirmed WGC,
+Direct NVENC at 1920 × 1080 and 60 fps, and WASAPI loopback with AAC.
+H.264 and HEVC each produced 30- and 180-second exports in Only RAM and
+Hybrid. Neither RAM run wrote to the spool.
+
+Separate Native AOT test copies called the recorder directly, without desktop
+input. These tests disabled notification presentation and used the profiler
+without a tray or hotkeys. The HEVC Hybrid run completed 3,600 seconds with
+three 50-second pauses, ten saves and a clean exit. A simulated device loss
+caused Recovering, a replacement NVENC session and a return to Recording.
+An accepted 180-second save paused after snapshot validation and before writing.
+It published one complete file. Requests made while paused created none.
+A separate H.264 Only RAM run completed twelve resumes and exited while paused.
+Its accepted save protected 10,940,416 bytes of evicted packets through Pause.
+
+All 23 Windows files decoded fully after measurements ended. Every temporary
+file was renamed to its final MP4. No partials remained. The 94,638 video
+and 73,902 audio packets had strictly increasing PTS and DTS per track,
+initial video keyframes, zero starts and contiguous AAC packet boundaries.
+Maximum absolute end skew was 79.465 ms. Nine short saves lasted 30.00–30.98 s
+and seven long saves 180.00–180.99 s. The seven early saves lasted 3.60–3.72 s
+or 8.30–8.55 s. All six early post-Resume cuts began after their corresponding
+Resume on both capture clocks. Only two files exceeded the decoder's silence
+floor. No controlled Windows content markers established audible onset or
+frame-exact synchronization. Test recordings were deleted after validation.
+
+### Resource observations
+
+The 3,598 one-second samples included 3,385 steady recording and 126 steady
+paused intervals. The table gives process means, excluding startup, transitions,
+recovery and shutdown. CPU is a share of all logical CPUs. Switch counts are
+lower bounds. Ordinary activity varied throughout the run.
+
+| Metric | Recording | Paused |
+|---|---:|---:|
+| User / kernel CPU | 0.272% / 0.368% | 0.001% / 0.004% |
+| Context switches/s | 751 | 47 |
+| Private commit / working set, MiB | 196.3 / 111.5 | 168.9 / 120.7 |
+| Threads / handles | 24.7 / 628.7 | 17.6 / 507.9 |
+| GPU 3D / Video Encode | 19.33% / 10.31% | 0% / 0% in 83 available samples |
+
+Recording averaged 59.91 video and 46.88 audio packets/s, 10,178,231 ring
+bytes, 4,935,157 cached pool bytes and 104 Hybrid writes/s. The p95 encode
+interval was 22 ms. Total GC pause time was 1.674 s. Pausing stopped internal
+sampling. Producer references cleared, frame counters stayed fixed, rings
+and cache emptied, and external process write counters stayed zero. The first
+pause had no GPU engine counters. No controlled performance comparison was made.
+
+The rapid test showed dedicated GPU counter growth from 83.83 to 185.13 MiB.
+An additional diagnostic copy forced collection and waited for finalizers
+after each pause. Six cycles encoded normally, six skipped frame submission,
+and six also skipped texture acquisition. Across all 18 cycles the tracked
+managed wrappers became unreachable and DXGI local usage returned to zero.
+The Windows dedicated counter still increased 8.4375 MiB per cycle and
+private commit rose from about 88 to 218 MiB. The source of that growth
+remains unresolved. No forced collections were added to production.
+
+### Builds and remaining gates
+
+Both x64 Native AOT builds and the locked release Rust bridge built through
+BuildMgr. Windows reported IL2104 and Linux two CA1416 warnings. All seven
+suites per platform exited zero. Windows had 140 passes, plus successful
+device smoke and native NVENC tests. Linux had 152 passes and two X11 skips
+for hotkeys and overlay despite their subsequent OK lines. Ten isolation
+harness tests passed. The Linux test archive matched its eight staged files.
+The isolated 440 Hz test decoded four clips with three resumes. The measured
+onset followed the timing padding by 21.1–21.3 ms. Hybrid failure recovery,
+snapshot ownership, failed-write cleanup and configuration compatibility passed.
+
+Release remains blocked by unexplained memory growth and incomplete interactive
+tray coverage, including rendering on supported builds, high contrast and
+navigation. Physical display and audio endpoint loss, controlled Windows A/V
+markers, live Linux PipeWire capture and cross-version upgrade and handoff
+remain unverified. No release package was produced.
