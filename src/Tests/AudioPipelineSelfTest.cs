@@ -149,19 +149,28 @@ internal static class AudioPipelineSelfTest
     private static void RetireEncoder()
     {
         var tone = TonePacket();
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 30; i++)
         {
+            double start = 5 + i * 10;
             using var encoder = MfAudioEncoder.Start(Stereo, 0);
             var ring = new RingBuffer(2, isVideo: false);
             encoder.StartDrain(ring);
             for (int packet = 0; packet < 25; packet++)
-                encoder.Write(tone, Position(packet * PacketSeconds));
+                encoder.Write(tone, Position(start + packet * PacketSeconds));
             encoder.Dispose();
-            Require(ring.Count > 0, "retired AAC generation never drained");
+            Require(encoder.NativeResourcesReleased, "retired AAC generation kept its activation or transform");
+            var packets = ring.Packets;
+            Require(packets.Count >= 8, "retired AAC generation did not drain its tone");
+            RequireNear(packets.First(p => !IsSilent(p)).CaptureClockSeconds, start, 3 * FrameSeconds,
+                $"tone onset in AAC generation {i}");
+            for (int j = 0; j < packets.Count; j++)
+                RequireNear(packets[j].CaptureClockSeconds, start + j * FrameSeconds, 0.001,
+                    $"AAC generation {i} frame {j}");
             ring.Clear();
-            encoder.Write(tone, Position(1));
+            encoder.Write(tone, Position(start + 1));
             Require(encoder.QueuedPackets == 0 && ring.Count == 0, "retired AAC encoder accepted a late packet");
         }
+        Console.WriteLine("       encoder: 30 AAC generations drained, released and restarted with continuous tone timestamps");
     }
 
     private static void EncoderOverflow()

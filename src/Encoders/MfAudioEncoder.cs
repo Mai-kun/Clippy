@@ -83,6 +83,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     // Silence is encoded in pieces of this one buffer: zero is silence in every PCM format.
     private static readonly byte[] Silence = new byte[32 * 1024];
 
+    private readonly IMFActivate activation;
     private readonly IMFTransform transform;
     private readonly int sourceRate;
     private readonly int sourceChannels;
@@ -134,6 +135,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     private int buffersWritten;
 
     private MfAudioEncoder(
+        IMFActivate activation,
         IMFTransform transform,
         int sourceRate,
         int sourceChannels,
@@ -142,6 +144,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         int sourceBytesPerSample,
         double masterZeroSeconds)
     {
+        this.activation = activation;
         this.transform = transform;
         this.sourceRate = sourceRate;
         this.sourceChannels = sourceChannels;
@@ -157,6 +160,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
     /// <summary>Packets refused because the queue was full, and packets waiting in it; for the self-test.</summary>
     internal int DroppedPackets { get; private set; }
     internal int QueuedPackets => queue.Count;
+    internal bool NativeResourcesReleased => activation.NativePointer == 0 && transform.NativePointer == 0;
 
     /// <summary>
     /// Bytes per source sample: 4 for float32, 2 for 16-bit integer, 3 for packed 24-bit, 4 for
@@ -269,35 +273,49 @@ internal sealed class MfAudioEncoder : IAudioEncoder
                     $"it takes {Rate48k} or {Rate44k} Hz in 32-bit float, 16-bit or 24-bit samples, not {format} " +
                     $"with {format.ValidBits} valid bits.");
 
-            var candidates = MediaFactory.MFTEnumEx(
+            // The Vortice 3.8.3 collection overload loses the array's base address.
+            // The caller owns both the array and one COM reference per candidate.
+            MediaFactory.MFTEnumEx(
                 TransformCategoryGuids.AudioEncoder,
                 EnumFlags,
                 new RegisterTypeInfo { GuidMajorType = MediaTypeGuids.Audio, GuidSubtype = AudioFormatGuids.Pcm },
-                new RegisterTypeInfo { GuidMajorType = MediaTypeGuids.Audio, GuidSubtype = AudioFormatGuids.Aac });
+                new RegisterTypeInfo { GuidMajorType = MediaTypeGuids.Audio, GuidSubtype = AudioFormatGuids.Aac },
+                out var candidates, out var count);
 
-            var count = 0;
-            foreach (var _ in candidates)
-                count++;
-            if (count == 0)
-                throw new InvalidOperationException("no registered AAC encoder accepts PCM on this machine.");
-
-            // Enumeration only proves a class is REGISTERED. Activating and configuring it is what
-            // proves it works, so each candidate is tried for real rather than the first trusted.
-            Exception? lastProblem = null;
-            foreach (var activate in candidates)
+            var next = 0;
+            try
             {
-                try
-                {
-                    return Configure(activate, format, masterZeroSeconds);
-                }
-                catch (Exception ex)
-                {
-                    lastProblem = ex;
-                }
-            }
+                if (count == 0)
+                    throw new InvalidOperationException("no registered AAC encoder accepts PCM on this machine.");
 
-            throw new InvalidOperationException(
-                $"every AAC encoder candidate failed; the last said: {lastProblem?.Message}", lastProblem);
+                Exception? lastProblem = null;
+                while (next < count)
+                {
+                    var activation = new IMFActivate(Marshal.ReadIntPtr(candidates, next * IntPtr.Size));
+                    next++;
+                    IMFTransform? transform = null;
+                    try
+                    {
+                        transform = activation.ActivateObject<IMFTransform>();
+                        return Configure(activation, transform, format, masterZeroSeconds);
+                    }
+                    catch (Exception ex)
+                    {
+                        ReleaseCandidate(activation, transform);
+                        lastProblem = ex;
+                    }
+                }
+
+                throw new InvalidOperationException(
+                    $"every AAC encoder candidate failed; the last said: {lastProblem?.Message}", lastProblem);
+            }
+            finally
+            {
+                // Only unvisited candidates still belong to the enumeration.
+                for (; next < count; next++)
+                    Marshal.Release(Marshal.ReadIntPtr(candidates, next * IntPtr.Size));
+                Marshal.FreeCoTaskMem(candidates);
+            }
         }
         catch
         {
@@ -309,24 +327,25 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
     private static MfAudioEncoder Configure(
         IMFActivate activate,
+        IMFTransform transform,
         PcmFormat format,
         double masterZeroSeconds)
     {
         // The built-in encoder has no friendly name at all, so the CLSID is the only identifier
         // Windows reliably provides here.
         var clsid = activate.GetGUID(TransformAttributeKeys.MftTransformClsidAttribute);
-        var transform = activate.ActivateObject<IMFTransform>();
+        uint bitrate;
+        using (var output = FindOutput(transform, format.SampleRate) ?? throw new InvalidOperationException(
+            $"no {format.SampleRate} Hz / {Channels} ch ADTS output type offered."))
+        using (var input = FindInput(transform, format.SampleRate) ?? throw new InvalidOperationException(
+            $"no {format.SampleRate} Hz / {Channels} ch 16-bit PCM input type offered."))
+        {
+            transform.SetInputType(0, input, 0);
+            transform.SetOutputType(0, output, 0);
+            transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, 0);
+            bitrate = Read(output, MediaTypeAttributeKeys.AvgBitrate) ?? 0;
+        }
 
-        var output = FindOutput(transform, format.SampleRate) ?? throw new InvalidOperationException(
-            $"no {format.SampleRate} Hz / {Channels} ch ADTS output type offered.");
-        var input = FindInput(transform, format.SampleRate) ?? throw new InvalidOperationException(
-            $"no {format.SampleRate} Hz / {Channels} ch 16-bit PCM input type offered.");
-
-        transform.SetInputType(0, input, 0);
-        transform.SetOutputType(0, output, 0);
-        transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, 0);
-
-        var bitrate = Read(output, MediaTypeAttributeKeys.AvgBitrate) ?? 0;
         var downmix = format.Channels > Channels ? $", downmixed from {format.Channels} ch" : "";
         Console.WriteLine($"[mft] audio encoder {clsid}: {format.SampleRate} Hz, {Channels} ch{downmix}, " +
                           $"{bitrate / 1000} kbps AAC-LC, payload type {PayloadTypeAdts} (ADTS)");
@@ -336,6 +355,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         // a packed 24-bit endpoint steps 3 bytes per sample (6 per stereo frame) through ToInt16.
         var isFloat = format.IsFloat;
         var encoder = new MfAudioEncoder(
+            activate,
             transform,
             format.SampleRate,
             format.Channels,
@@ -716,6 +736,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
                 {
                     return type;
                 }
+                type.Dispose();
             }
         }
         return null;
@@ -748,6 +769,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             {
                 return type;
             }
+            type.Dispose();
         }
         return null;
     }
@@ -819,8 +841,20 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             // Already torn down by the OS; nothing left to release.
         }
 
-        try { transform.Dispose(); }
+        try { ReleaseCandidate(activation, transform); }
         finally { MediaFactory.MFShutdown(); }
+    }
+
+    // ActivateObject keeps its own reference until shutdown. Only the worker may
+    // drop that reference after a successful start, even if Dispose timed out.
+    private static void ReleaseCandidate(IMFActivate activation, IMFTransform? transform)
+    {
+        using (activation)
+        using (transform)
+        {
+            if (transform is not null)
+                activation.ShutdownObject();
+        }
     }
 }
 
