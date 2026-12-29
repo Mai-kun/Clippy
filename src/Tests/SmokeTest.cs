@@ -40,6 +40,7 @@ internal static class SmokeTest
         {
             failures += Check("Notification: supported styles and fallback", NotificationTypes);
             failures += Check("Tray menu: Windows theme selection and native fallback", TrayMenuTheme);
+            failures += WindowsMenuLifetime.Run();
             failures += Check("Export notification: custom sound path resolution", CustomSoundPath);
             failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
             failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
