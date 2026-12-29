@@ -43,6 +43,7 @@ internal static class SmokeTest
             failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
             failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
             failures += Check("Recovery: detect missing video output even with a live encoder", VideoOutputProgress);
+            failures += Check("Recording: pause releases both encoders and resumes with fresh replay", ScreenCapture.WindowsPauseSelfTest.Run);
             failures += Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
             failures += Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
         });
@@ -156,11 +157,13 @@ private static void FolderPickerApartment()
         const int down = 0x0100, up = 0x0101, f8 = 0x77;
         using var begun = new AutoResetEvent(false);
         using var finish = new AutoResetEvent(false);
-        var hotkeys = new HotkeyService(_ =>
+        int generation = 0, requested = -1;
+        var hotkeys = new HotkeyService((_, observed) =>
         {
+            requested = observed;
             begun.Set();
             finish.WaitOne();
-        }, new ClippyConfig());
+        }, new ClippyConfig(), () => Volatile.Read(ref generation));
         hotkeys.StartWorker();
 
         hotkeys.OnKey(down, f8, 1000);
@@ -176,7 +179,9 @@ private static void FolderPickerApartment()
         if (!UpdateService.ReserveFinalExport(TimeSpan.FromSeconds(5)))
             throw new InvalidOperationException("the slot was not given back after the export");
 
+        Volatile.Write(ref generation, 1); // pressed while paused, processed after resuming
         hotkeys.OnKey(down, f8, 2000);
+        Volatile.Write(ref generation, 2);
         var early = begun.WaitOne(200);
         UpdateService.ExportSlot.Release();
         if (early)
@@ -184,6 +189,7 @@ private static void FolderPickerApartment()
         if (!begun.WaitOne(5000))
             throw new InvalidOperationException("the export was lost although the update did not happen");
         finish.Set();
+        Expect(requested, 1, "recording generation at the key press");
     }
 
     private static void VideoOutputProgress()

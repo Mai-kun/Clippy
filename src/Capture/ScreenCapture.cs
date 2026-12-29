@@ -64,9 +64,9 @@ internal sealed partial class ScreenCapture : IDisposable
     private string? videoEncoder;
     private bool withAudio;
 
-    // Replaced together, by StartAudio, and only under sync.
-    private AudioCapture? audio;
-    private IAudioEncoder? audioEncoder;
+    // Audio startup and teardown are serialized independently of frame delivery.
+    private volatile AudioCapture? audio;
+    private volatile IAudioEncoder? audioEncoder;
 
     /// <summary>
     /// Retargets the live loopback to another render endpoint, from the tray's Audio Device menu.
@@ -87,16 +87,24 @@ internal sealed partial class ScreenCapture : IDisposable
 
     /// <summary>
     /// Writes the last <paramref name="durationSeconds"/> still held in the rings to an MP4 file.
-    /// The caller holds <see cref="UpdateService.ExportSlot"/>: one export at a time, and nothing it
-    /// reads is taken down under it. The encoders keep pushing meanwhile.
+    /// The caller holds <see cref="UpdateService.ExportSlot"/>. A pause can retire this replay while
+    /// it is being sliced. Once validated, the snapshot owns or borrows every byte through publication.
     /// </summary>
     /// <param name="endSeconds">Where the clip ends on the capture clock; now, when it is not given.</param>
-    public string? ExportClip(double durationSeconds, double? endSeconds = null)
+    private string? ExportClip(double durationSeconds, double? endSeconds, int requested)
     {
         // One encoder for the whole export. A resolution change or a driver reset replaces the field
         // while this runs, and a clip needs the parameter sets its own packets were encoded with.
         var source = encoder;
-        if (videoRing is null || audioRing is null || source?.Format is not { } format)
+        var pictures = videoRing;
+        var sound = audioRing;
+        var pictureTail = videoSpool;
+        var soundTail = audioSpool;
+        var levels = audio;
+        if (ExportRefusal(requested) is { } refusal)
+            return Refuse(refusal);
+        var soundIsDown = withAudio && !disposed && audioEncoder is not { Failed: false };
+        if (pictures is null || sound is null || source?.Format is not { } format)
         {
             Console.WriteLine("Export: nothing to export yet (recorder not started or no picture encoded).");
             return Refuse(problem ?? NotStarted);
@@ -109,7 +117,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // STALENESS. If the pipeline died -- ffmpeg exited, NVENC reset, the frame pool stalled --
         // the ring simply stops filling and still looks healthy. Without this check F9 happily cuts a
         // clip out of frozen frames and the user gets a video that plays but shows nothing new.
-        if (videoRing.LatestTimestamp is { } newest)
+        if (pictures.LatestTimestamp is { } newest)
         {
             var staleFor = to - newest;
             if (staleFor > MaxCaptureStalenessSeconds)
@@ -123,13 +131,15 @@ internal sealed partial class ScreenCapture : IDisposable
 
         var clipsDirectory = ClipsDirectory;
         if (ReplayProfile.Enabled) ExportMark("begin", durationSeconds);
-        using var snapshot = ClipBuilder.SliceReplay(videoRing, audioRing, videoSpool, audioSpool, from, to);
+        using var snapshot = ClipBuilder.SliceReplay(pictures, sound, pictureTail, soundTail, from, to);
         var videoPackets = snapshot.Video;
         var audioPackets = snapshot.Audio;
         if (ReplayProfile.Enabled) ExportMark("snapshot", durationSeconds);
 
         // The format may have changed twice during a disk read, ending up at the
         // original size with a snapshot from the intervening encoder.
+        if (ExportRefusal(requested) is { } changed)
+            return Refuse(changed);
         if (!ReferenceEquals(source, encoder))
         {
             Console.WriteLine("Export: the video pipeline restarted during the export; its packets do not match.");
@@ -143,7 +153,7 @@ internal sealed partial class ScreenCapture : IDisposable
         UpdateService.LogDiagnostic($"Export: video {videoPackets.Count} pkts, " +
             $"last frame from the screen {Math.Max(0, to - lastFrameTime.TotalSeconds):F1} s before the end, " +
             $"audio {audioPackets.Count} pkts behind {clip?.SilentFrames ?? 0} silent frames; " +
-            (audio is null ? "audio capture is OFF" : audio.TakeLevelReport()));
+            (levels is null ? "audio capture is OFF" : levels.TakeLevelReport()));
         if (clip is null)
         {
             PacketBufferPool.Trim();
@@ -183,8 +193,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // text is the same on Linux. A notification is never worth failing an export that already
         // wrote its bytes, and ClipSaved already never throws.
         // At the end of a --record run every encoder is closed, which says nothing about the sound.
-        NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path),
-            soundIsDown: withAudio && !disposed && audioEncoder is not { Failed: false });
+        NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path), soundIsDown: soundIsDown);
 
         // After the file exists, not before: a quota check that ran first could delete the clip this
         // export is about to write, if the folder were already at the limit and this clip's name
@@ -213,10 +222,11 @@ internal sealed partial class ScreenCapture : IDisposable
     /// <summary>The --export-at timer. The hotkey thread takes the slot for its own exports.</summary>
     private void TimedExport(double? seconds = null)
     {
+        var requested = generation;
         UpdateService.ExportSlot.Wait();
         try
         {
-            GuardedExport(seconds ?? exportDurationSeconds ?? 10);
+            GuardedExport(seconds ?? exportDurationSeconds ?? 10, requested: requested);
         }
         finally
         {
@@ -228,11 +238,11 @@ internal sealed partial class ScreenCapture : IDisposable
     /// Runs an export where an escaping exception would kill the process, or be logged where the player
     /// who pressed the key never looks. Null when there is no clip, as from <see cref="ExportClip"/>.
     /// </summary>
-    private string? GuardedExport(double seconds, double? endSeconds = null)
+    private string? GuardedExport(double seconds, double? endSeconds = null, int? requested = null)
     {
         try
         {
-            return ExportClip(seconds, endSeconds);
+            return ExportClip(seconds, endSeconds, requested ?? generation);
         }
         catch (Exception ex)
         {
@@ -302,11 +312,11 @@ internal sealed partial class ScreenCapture : IDisposable
     // blocking frame delivery or building up a queue of messages.
     private (double Fps, double IntervalMs)? pendingFps;
     private int frameCount;
-    private bool disposed;
+    private volatile bool disposed;
 
     // A high-refresh display delivers more than a replay clip needs. What is over MaxFps goes no further
     // than OnFrameArrivedCore: no GPU copy, no encode.
-    private readonly FrameLimiter limiter = new(1.0 / MaxFps);
+    private FrameLimiter limiter = new(1.0 / MaxFps);
     private readonly FrameRepeater repeater = new(1.0 / MaxFps);
 
     /// <summary>
@@ -333,6 +343,9 @@ internal sealed partial class ScreenCapture : IDisposable
     private ScreenCapture(string outputDirectory, ClippyConfig? config = null)
     {
         this.config = config ?? ClippyConfig.Load();
+        activeStorage = this.config.BufferStorageMode;
+        activeBitrate = this.config.VideoBitrateMbps;
+        activeHevc = this.config.UseHevc;
         this.outputDirectory = outputDirectory;
         logsDirectory = LogPaths.ResolveDirectory(this.config);
     }
@@ -406,18 +419,23 @@ internal sealed partial class ScreenCapture : IDisposable
         {
         }
 
-        framePool.FrameArrived += OnFrameArrived;
-        item.Closed += OnItemClosed;
+        callbacks = new CaptureCallbacks(this);
+        framePool.FrameArrived += callbacks.FrameArrived;
+        item.Closed += callbacks.ItemClosed;
     }
 
     private void CloseCapture()
     {
         heldFrame?.Dispose();
         heldFrame = null;
-        if (item is not null)
-            item.Closed -= OnItemClosed;
-        if (framePool is not null)
-            framePool.FrameArrived -= OnFrameArrived;
+        if (callbacks is { } events)
+        {
+            callbacks = null;
+            if (item is not null)
+                item.Closed -= events.ItemClosed;
+            if (framePool is not null)
+                framePool.FrameArrived -= events.FrameArrived;
+        }
         session?.Dispose();
         framePool?.Dispose();
         session = null;
@@ -469,6 +487,9 @@ internal sealed partial class ScreenCapture : IDisposable
             // The Audio Device menu has to reach the live loopback, not just the config file.
             trayIcon.switchAudioDevice = capture.SwitchAudioDevice;
             trayIcon.applyAudioSettings = capture.ApplyAudioSettings;
+            trayIcon.recordingStatus = capture.GetRecordingStatus;
+            if (untilExit)
+                trayIcon.toggleRecording = capture.ToggleRecording;
         }
 
         return capture.Capture(options.Duration, options.Updated);
@@ -497,8 +518,7 @@ internal sealed partial class ScreenCapture : IDisposable
             {
                 // A bounded profiling run models instant replay, not one clip as long as the test.
                 var historyDuration = ReplayProfile.Isolated ? null : duration;
-                (videoRing, audioRing, videoSpool, audioSpool) =
-                    RingBuffer.CreateReplay(config, historyDuration, RamHeadSeconds, NotificationCenter.ReplayLimited);
+                CreateReplay(historyDuration);
                 var storage = videoSpool is null
                     ? $"Only RAM ({config.MaxBufferMemoryMB} MiB limit)"
                     : $"Hybrid ({RamHeadSeconds:F0}s in RAM plus disk)";
@@ -524,7 +544,8 @@ internal sealed partial class ScreenCapture : IDisposable
             HotkeyService? hotkeys = null;
             if (hotkeysEnabled)
             {
-                hotkeys = new HotkeyService(seconds => GuardedExport(seconds), config);
+                hotkeys = new HotkeyService((seconds, requested) => GuardedExport(seconds, requested: requested),
+                    config, () => generation, () => Refuse("Recording is paused"));
                 hotkeys.Start();
                 Console.WriteLine($"Hotkeys: {config.ShortClipHotkey} saves {config.ShortClipSeconds:F0} s, " +
                                     $"{config.LongClipHotkey} saves {config.LongClipSeconds:F0} s.");
@@ -543,11 +564,17 @@ internal sealed partial class ScreenCapture : IDisposable
             if (tray is not null && duration is null)
                 CheckCaptureHealth();
             else
-                Recover();
+                Recover(generation);
 
             using var healthTimer = new Timer(_ => CheckCaptureHealth(), null, HealthCheckInterval, HealthCheckInterval);
-            using var repeatTimer = new Timer(_ => RepeatStillPicture(), null, RepeatCheckInterval, RepeatCheckInterval);
-            using var audioTimer = withAudio ? new Timer(_ => StartAudio(), null, TimeSpan.Zero, AudioCheckInterval) : null;
+            lock (lifecycle)
+            {
+                repeatTimer = new Timer(_ => RepeatStillPicture());
+                if (withAudio)
+                    audioTimer = new Timer(_ => StartAudio());
+                if (!Paused)
+                    StartTimers();
+            }
             using var timer = duration is { } timeout
                 ? new Timer(_ => Stop($"capture duration {timeout.TotalSeconds:F0}s elapsed"), null, timeout, Timeout.InfiniteTimeSpan)
                 : null;
@@ -575,7 +602,10 @@ internal sealed partial class ScreenCapture : IDisposable
             // A clip that is being written gets finished, and no other one begins: what an export reads
             // is about to be taken down. Never given back.
             if (tray is not null)
+            {
                 tray.saveClip = null;
+                tray.toggleRecording = null;
+            }
             if (!UpdateService.ReserveFinalExport(UpdateService.ExportWait))
                 return 1;
 
@@ -607,10 +637,7 @@ internal sealed partial class ScreenCapture : IDisposable
                 StopEncoders();
 
                 // The final export has finished and neither encoder can push more packets.
-                videoRing?.Clear();
-                audioRing?.Clear();
-                videoSpool?.Dispose();
-                audioSpool?.Dispose();
+                ClearReplay();
                 CloseCapture();
             }
             catch (Exception ex)
@@ -631,19 +658,32 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </summary>
     private void StopEncoders()
     {
-        // Under the lock that every picture is encoded under, so that none is on its way into the encoder.
-        using (new CaptureSync(sync, SyncOperation.Shutdown))
+        lock (lifecycle)
         {
-            disposed = true;
-            encoder?.Dispose();
-        }
+            if (disposed)
+                return;
+            repeatTimer?.Dispose();
+            audioTimer?.Dispose();
+            // Wait for the last picture to leave the encoder before closing it.
+            using (new CaptureSync(sync, SyncOperation.Shutdown))
+                disposed = true;
 
-        // The capture first, because it feeds the encoder.
-        audio?.Dispose();
-        audioEncoder?.Dispose();
+            DrainEncoders();
+        }
     }
 
-    private void OnFrameArrived(Direct3D11CaptureFramePool _, object __)
+    private void DrainEncoders()
+    {
+        // Stop the live microphone and loopback before waiting on any ffmpeg pipes.
+        try { audio?.Dispose(); }
+        finally
+        {
+            try { encoder?.Dispose(); }
+            finally { audioEncoder?.Dispose(); }
+        }
+    }
+
+    private void OnFrameArrived(CaptureCallbacks sender)
     {
         // This runs on a WinRT-dispatched thread the CLR does not own, and an unhandled exception
         // there takes the WHOLE process down with no message and no exit code worth reading. That is
@@ -652,7 +692,7 @@ internal sealed partial class ScreenCapture : IDisposable
         // the process was gone before any of the orderly teardown in Capture could run.
         try
         {
-            OnFrameArrivedCore();
+            OnFrameArrivedCore(sender);
         }
         catch (Exception ex)
         {
@@ -666,12 +706,11 @@ internal sealed partial class ScreenCapture : IDisposable
         }
     }
 
-    private void OnFrameArrivedCore()
+    private void OnFrameArrivedCore(CaptureCallbacks sender)
     {
         using (new CaptureSync(sync, SyncOperation.Wgc))
         {
-            // Not the sender: that one can have been closed while this waited for the lock.
-            if (disposed || framePool is not { } pool)
+            if (disposed || Paused || callbacks != sender || framePool is not { } pool)
                 return;
 
             long fetch = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
@@ -702,7 +741,8 @@ internal sealed partial class ScreenCapture : IDisposable
                     size);
 
                 RestartVideoPipeline(size.Width, size.Height);
-                recovery.Opened(stopwatch.Elapsed.TotalSeconds, videoRing?.LatestTimestamp);
+                previousOutput = videoRing?.LatestTimestamp;
+                recovery.Opened(stopwatch.Elapsed.TotalSeconds, previousOutput);
                 Console.WriteLine($"[wgc] Resolution changed to {size.Width}x{size.Height}, encoder restarted.");
                 return;
             }
@@ -763,20 +803,17 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     /// <summary>
-    /// The capture item died. WGC raises this when the captured display goes away, and it says nothing
-    /// about whether recording should end. CheckCaptureHealth opens a new one.
-    ///
-    /// It used to call Stop, which unwound Capture, exported, and exited the process. For a tray
-    /// recorder whose whole job is to sit in the background, an unrelated monitor hiccup silently
-    /// ending the session -- with no window left to report it in -- is the wrong answer, and it is
-    /// indistinguishable to the user from a crash. The user still quits from the tray, deliberately.
+    /// One identity per pool. WinRT may still dispatch an event after unsubscription. An old
+    /// frame cannot drain the replacement pool and a late Closed only marks its own item lost.
     /// </summary>
-    private void OnItemClosed(GraphicsCaptureItem _, object __)
+    private sealed class CaptureCallbacks(ScreenCapture owner)
     {
-        Console.WriteLine("[wgc] the capture item was closed (display reconfigured or unplugged). " +
-            "Recording state is kept; capture restarts as soon as there is a display.");
-        captureLost = true;
+        internal volatile bool Closed;
+        internal void FrameArrived(Direct3D11CaptureFramePool _, object __) => owner.OnFrameArrived(this);
+        internal void ItemClosed(GraphicsCaptureItem _, object __) => Closed = true;
     }
+
+    private volatile CaptureCallbacks? callbacks;
 
     private static readonly TimeSpan HealthCheckInterval = TimeSpan.FromSeconds(0.5);
 
@@ -808,12 +845,11 @@ internal sealed partial class ScreenCapture : IDisposable
     private volatile string? problem = NotStarted;
 
     /// <summary>
-    /// True until there is a capture, and again when it is lost. Set by WGC's own thread without the lock,
-    /// hence volatile.
+    /// True until there is a capture, and again when it is lost.
     /// </summary>
     private volatile bool captureLost = true;
     private bool deviceLost = true;
-    private readonly RecoveryBackoff recovery = new();
+    private RecoveryBackoff recovery = new();
     private bool failureShown;
     private bool historyWarning;
 
@@ -874,7 +910,8 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </remarks>
     private void CheckCaptureHealth()
     {
-        if (Interlocked.Exchange(ref healthCheckRunning, 1) != 0)
+        var current = generation;
+        if (Paused || Interlocked.Exchange(ref healthCheckRunning, 1) != 0)
             return; // the previous check is still waiting for a display
 
         (double Fps, double IntervalMs)? fps = null;
@@ -882,8 +919,10 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             using (new CaptureSync(sync, SyncOperation.Health))
             {
-                if (disposed || stopped.IsSet)
+                if (!IsActive(current))
                     return;
+                if (callbacks is { Closed: true })
+                    captureLost = true;
                 fps = pendingFps;
                 pendingFps = null;
 
@@ -932,42 +971,35 @@ internal sealed partial class ScreenCapture : IDisposable
                     return;
             }
 
-            Recover();
+            PublishStatus(current);
+            Recover(current);
         }
         catch (Exception ex)
         {
-            captureLost = true;
-            if (ex is NoEncoderException)
-                recovery.NoEncoder(stopwatch.Elapsed.TotalSeconds);
-
-            // A laptop can sit without a display for days; one line says it as well as thousands.
-            var reason = (ex as NoEncoderException)?.Reason ?? "The display or its driver is not ready";
-            if (recovery.Attempts <= 1 || reason != problem)
-                UpdateService.LogDiagnostic($"Capture: not running ({ex.GetType().Name}: {ex.Message}); trying again until it is.");
-            Console.WriteLine($"[wgc] recovery attempt {recovery.Attempts} failed ({ex.Message}).");
-            problem = reason;
-
-            // Not at once, as most of what fails is there a second later. Without a display there is
-            // nobody to read it, and nothing wrong.
-            if (recovery.Attempts >= 3 && !failureShown && CaptureInterop.PrimaryMonitor() != 0)
+            using (new CaptureSync(sync, SyncOperation.Health))
             {
-                failureShown = true;
-                Tell("Not Recording", reason, notRecording: true);
+                // The monitor probe sleeps outside sync. It may now belong to an old recording.
+                if (!IsActive(current))
+                    return;
+                captureLost = true;
+                if (ex is NoEncoderException)
+                    recovery.NoEncoder(stopwatch.Elapsed.TotalSeconds);
+
+                var reason = (ex as NoEncoderException)?.Reason ?? "The display or its driver is not ready";
+                if (recovery.Attempts <= 1 || reason != problem)
+                    UpdateService.LogDiagnostic($"Capture: not running ({ex.GetType().Name}: {ex.Message}); trying again until it is.");
+                Console.WriteLine($"[wgc] recovery attempt {recovery.Attempts} failed ({ex.Message}).");
+                problem = reason;
+                if (recovery.Attempts >= 3 && !failureShown && CaptureInterop.PrimaryMonitor() != 0)
+                {
+                    failureShown = true;
+                    Tell("Not Recording", reason, notRecording: true);
+                }
             }
         }
         finally
         {
-            // Every way out passes here while a clip is still being finished, which can take a while.
-            if (tray != null && !stopped.IsSet && problem == null && !failureShown && videoSpool != null)
-            {
-                var from = stopwatch.Elapsed.TotalSeconds - Math.Max(config.ShortClipSeconds, config.LongClipSeconds);
-                NotificationCenter.ReportHistory(NotificationCenter.ReducedHistory(videoSpool, audioSpool, from), ref historyWarning);
-            }
-            tray?.SetTip(stopped.IsSet ? "Clippy - closing"
-                : failureShown && problem is { } reason ? $"Clippy - not recording: {reason}"
-                : problem != null || failureShown ? "Clippy - restarting capture"
-                : historyWarning ? "Clippy - recording with reduced replay history"
-                : "Clippy - recording");
+            PublishStatus(current);
             long sample = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
             try
             {
@@ -994,12 +1026,12 @@ internal sealed partial class ScreenCapture : IDisposable
     /// One attempt to record: at the start, and whenever some part of the capture was lost. Throws when it
     /// does not succeed.
     /// </summary>
-    private void Recover()
+    private void Recover(int current)
     {
         using (new CaptureSync(sync, SyncOperation.RecoverClose))
         {
             // The teardown closes the capture as well, and it does not take the lock for that.
-            if (disposed)
+            if (!IsActive(current))
                 return;
             recovery.Begin(stopwatch.Elapsed.TotalSeconds);
 
@@ -1016,13 +1048,14 @@ internal sealed partial class ScreenCapture : IDisposable
         var target = CaptureInterop.CreateItemForPrimaryMonitor(out var monitor);
         using (new CaptureSync(sync, SyncOperation.RecoverOpen))
         {
-            if (disposed || stopped.IsSet)
+            if (!IsActive(current))
                 return;
 
             // From here on the new item can be lost as well.
             captureLost = false;
             RestoreCapture(target);
-            recovery.Opened(stopwatch.Elapsed.TotalSeconds, videoRing?.LatestTimestamp);
+            previousOutput = videoRing?.LatestTimestamp;
+            recovery.Opened(stopwatch.Elapsed.TotalSeconds, previousOutput);
             capturedMonitor = monitor;
             problem = null;
         }
@@ -1061,7 +1094,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         try
         {
-            if (disposed || stopped.IsSet || captureLost || heldFrame is not { } frame
+            if (disposed || Paused || stopped.IsSet || captureLost || heldFrame is not { } frame
                 || encoder is not NvencDirectVideoEncoder { Failed: false } target)
                 return;
 
@@ -1215,20 +1248,20 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             if (!WantsDirect)
                 ReportFallback($"Video: {wanted} needs an ffmpeg.exe, and there is none; trying NVENC directly.");
-            if (TryCreateNvencDirect(width, height, config.UseHevc, out refusal) is { } direct)
+            if (TryCreateNvencDirect(width, height, activeHevc, out refusal) is { } direct)
                 return direct;
 
             // The same GPU often encodes one codec and not the other: H.264 on NVENC ends at 4096 pixels,
             // which a wide desktop exceeds, and the first generations have no HEVC. The other codec is
             // still far better than ffmpeg, which could only offer the refused H.264 or the CPU.
-            if (TryCreateNvencDirect(width, height, !config.UseHevc, out var otherRefusal) is { } other)
+            if (TryCreateNvencDirect(width, height, !activeHevc, out var otherRefusal) is { } other)
             {
-                var (refused, used) = config.UseHevc ? ("HEVC", "H.264") : ("H.264", "HEVC");
+                var (refused, used) = activeHevc ? ("HEVC", "H.264") : ("H.264", "HEVC");
                 UpdateService.LogDiagnostic(
                     $"Video: the graphics card does not encode {refused} at {width}x{height} ({refusal}); recording in {used}.");
 
                 // Only this way round does the player have to know: H.264 plays everywhere, HEVC does not.
-                if (!config.UseHevc && !codecSwapShown)
+                if (!activeHevc && !codecSwapShown)
                 {
                     codecSwapShown = true;
                     Tell("Recording in HEVC", $"H.264 is not possible at {width}x{height}");
@@ -1257,7 +1290,7 @@ internal sealed partial class ScreenCapture : IDisposable
         try
         {
             fallback = FfmpegVideoEncoder.StartWithFallback(
-                clipPath, width, height, MaxFps, wanted, config.VideoBitrateMbps, logsDirectory);
+                clipPath, width, height, MaxFps, wanted, activeBitrate, logsDirectory);
         }
         catch (InvalidOperationException ex)
         {
@@ -1311,8 +1344,15 @@ internal sealed partial class ScreenCapture : IDisposable
     /// Shows a card from another thread. The caller can hold sync, which every picture waits for, and the
     /// first card, or an Explorer that does not answer, takes seconds.
     /// </summary>
-    private static void Tell(string title, string reason, bool notRecording = false) =>
-        Task.Run(() => NotificationCenter.RecorderNotice(title, reason, notRecording));
+    private void Tell(string title, string reason, bool notRecording = false)
+    {
+        var current = generation;
+        _ = Task.Run(() =>
+        {
+            if (IsActive(current))
+                NotificationCenter.RecorderNotice(title, reason, notRecording);
+        });
+    }
 
     /// <summary>
     /// Opens the direct NVENC session on the capture's own D3D11 device, or returns null.
@@ -1326,7 +1366,7 @@ internal sealed partial class ScreenCapture : IDisposable
     private IVideoEncoder? TryCreateNvencDirect(int width, int height, bool hevc, out string refusal)
     {
         var opened = NvencDirectVideoEncoder.TryCreate(
-            d3d11Device!, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, hevc, out refusal);
+            d3d11Device!, width, height, MaxFps, activeBitrate * 1_000_000, hevc, out refusal);
         if (opened is not null)
             (directWorked, directRefusals) = (true, 0);
         else
@@ -1404,10 +1444,7 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         StopEncoders();
         CloseCapture();
-        ReleaseStagingTexture();
-        direct3DDevice?.Dispose();
-        d3d11Context?.Dispose();
-        d3d11Device?.Dispose();
+        ReleaseDevice();
         stopped.Dispose();
     }
 
@@ -1485,10 +1522,10 @@ internal sealed partial class ScreenCapture : IDisposable
     private string? WhyNoNvenc(ID3D11Device device, int width, int height)
     {
         string? reason = null;
-        foreach (var hevc in new[] { config.UseHevc, !config.UseHevc })
+        foreach (var hevc in new[] { activeHevc, !activeHevc })
         {
             using var session = NvencDirectVideoEncoder.TryCreate(
-                device, width, height, MaxFps, config.VideoBitrateMbps * 1_000_000, hevc, out var refusal);
+                device, width, height, MaxFps, activeBitrate * 1_000_000, hevc, out var refusal);
             if (session is not null)
                 return null;
             reason ??= refusal;
@@ -1500,7 +1537,6 @@ internal sealed partial class ScreenCapture : IDisposable
     /// <summary>How often the sound is checked, and so how long it is missing after its encoder failed.</summary>
     private static readonly TimeSpan AudioCheckInterval = TimeSpan.FromSeconds(30);
 
-    private int audioStarting;
     private PcmFormat? audioFormat;
     private string? audioProblem;
 
@@ -1514,9 +1550,16 @@ internal sealed partial class ScreenCapture : IDisposable
     /// </remarks>
     private void StartAudio()
     {
-        if (audioEncoder is { Failed: false } || Interlocked.Exchange(ref audioStarting, 1) != 0)
-            return;
+        var current = generation;
+        lock (lifecycle)
+        {
+            if (IsActive(current) && audioEncoder is not { Failed: false })
+                OpenAudio();
+        }
+    }
 
+    private void OpenAudio()
+    {
         AudioCapture? capture = null;
         IAudioEncoder? opened = null;
         try
@@ -1525,7 +1568,8 @@ internal sealed partial class ScreenCapture : IDisposable
             audio?.Dispose();
             audioEncoder?.Dispose();
 
-            capture = new AudioCapture(stopwatch, config.AudioDevice, audioFormat, config.IgnoreDiscord);
+            var device = config.AudioDevice;
+            capture = new AudioCapture(stopwatch, device, audioFormat, config.IgnoreDiscord);
             opened = StartAudioEncoder(capture);
             opened.StartDrain(audioRing!);
 
@@ -1541,12 +1585,13 @@ internal sealed partial class ScreenCapture : IDisposable
             capture.Sink = opened.Write;
             using (new CaptureSync(sync, SyncOperation.Audio))
             {
-                if (disposed)
+                if (stopped.IsSet)
                     return;
                 (audio, audioEncoder) = (capture, opened);
             }
-
             capture.Start();
+            if (device != config.AudioDevice)
+                capture.SwitchDevice(config.AudioDevice);
             capture.ApplySettings(config);
             Report($"Audio: system loopback [{capture.Format}]");
             (audioFormat, audioProblem) = (capture.OutputFormat, null);
@@ -1563,7 +1608,6 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             capture?.Dispose();
             opened?.Dispose();
-            Volatile.Write(ref audioStarting, 0);
         }
     }
 

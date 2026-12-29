@@ -43,12 +43,16 @@ public sealed class HotkeyService : IDisposable
     // Dictionary from the tray thread while the hook iterates it is a data race waiting to happen.
     private Dictionary<int, double> bindings;
 
-    private readonly Action<double> export;
+    private readonly Action<double, int> export;
+    private readonly Func<int> generation;
+    private readonly Action? pausedReply;
+    private int replying;
     private readonly AutoResetEvent work = new(false);
 
-    // Milliseconds, as a long, so the hook can swap it atomically and the worker can drain it in
-    // one interlocked op. A double field cannot be volatile, and the exchange must be atomic.
-    private long pendingTicks;
+    // The worker may still be saving the last clip when recording is paused and resumed.
+    // Exchange both values together so a delayed key can never save from a different run.
+    private sealed record ClipRequest(double Seconds, int Generation);
+    private ClipRequest? pending;
     private Thread? worker;
     private Thread? pump;
 
@@ -98,8 +102,13 @@ public sealed class HotkeyService : IDisposable
     private static extern IntPtr DispatchMessage(ref Msg msg);
 
     public HotkeyService(Action<double> export, ClippyConfig config)
+        : this((seconds, _) => export(seconds), config, static () => 0) { }
+
+    internal HotkeyService(Action<double, int> export, ClippyConfig config, Func<int> generation, Action? pausedReply = null)
     {
         this.export = export;
+        this.generation = generation;
+        this.pausedReply = pausedReply;
         bindings = BuildBindings(config);
 
         Console.WriteLine("Hotkeys: " + string.Join(", ", bindings.Select(b => $"{KeyName(b.Key)} = {b.Value:F0}s")));
@@ -219,18 +228,16 @@ public sealed class HotkeyService : IDisposable
 
             // Read the pending value ONCE and clear it, so a second press during an export is not
             // lost -- it simply overwrites and runs as soon as this one finishes.
-            var seconds = Interlocked.Exchange(ref pendingTicks, 0);
-            if (seconds == 0)
-            {
+            var request = Interlocked.Exchange(ref pending, null);
+            if (request is null)
                 continue;
-            }
 
             // Only the failure is logged: a failure here used to end the process with nothing on
             // screen. A normal export already leaves its "Export:" line in update.log.
             UpdateService.ExportSlot.Wait();
             try
             {
-                export(seconds / 1000.0);
+                export(request.Seconds, request.Generation);
             }
             catch (Exception ex)
             {
@@ -274,7 +281,19 @@ public sealed class HotkeyService : IDisposable
     /// <summary>Has a clip of this length saved on the export thread, as a key press does. Returns at once.</summary>
     public void Request(double seconds)
     {
-        Interlocked.Exchange(ref pendingTicks, (long)(seconds * 1000));
+        var observed = generation();
+        if ((observed & 1) != 0 && pausedReply is not null)
+        {
+            // A stalled export must not delay feedback. Never block the keyboard hook.
+            if (Interlocked.Exchange(ref replying, 1) == 0)
+                _ = Task.Run(() =>
+                {
+                    try { if (generation() == observed) pausedReply(); }
+                    finally { Volatile.Write(ref replying, 0); }
+                });
+            return;
+        }
+        Interlocked.Exchange(ref pending, new ClipRequest(seconds, observed));
         work.Set();
     }
 
