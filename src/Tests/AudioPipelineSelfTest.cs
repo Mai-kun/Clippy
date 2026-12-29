@@ -617,6 +617,59 @@ internal static class AudioPipelineSelfTest
         Console.WriteLine("       microphone: switched, changed, unplugged and alone, always at the right level");
     }
 
+    // Audio may arrive on the capture thread before Start returns. Force that ordering, with
+    // contiguous timestamps, so any gap here is the recorder's rather than the device's.
+    internal static void DiscordStartupPackets()
+    {
+        var surround = PcmFormat.Float32(Rate, 8);
+        var start = Position(System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency - 1);
+        long At(int i) => start + Position(i * PacketSeconds);
+        LoopbackPacketHandler? send = null;
+        var outputs = new FakeEndpoints
+        {
+            Devices = { ["speakers"] = surround },
+            OnStart = callback => Volatile.Write(ref send, callback),
+        };
+        var tone = TonePacket();
+        using var filter = new DiscordFilter(outputs, false, () => 20, (_, id) => new FakeRecorder(id, Stereo)
+        {
+            OnStart = callback =>
+            {
+                for (int i = 1; i <= 5; i++)
+                    callback(tone, At(i));
+                Volatile.Write(ref send, callback);
+            },
+        }, _ => { }, Timeout.InfiniteTimeSpan);
+        using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, filter, new FakeEndpoints(), Fast);
+        var heard = new List<(long Time, byte[] Data)>();
+        capture.Sink = (packet, time) => heard.Add((time, packet.ToArray()));
+        capture.Start();
+
+        void SendWhenReady(byte[] packet, long time)
+        {
+            Require(SpinWait.SpinUntil(() => Volatile.Read(ref send) is not null, 3000), "source never started");
+            var before = heard.Count;
+            Require(SpinWait.SpinUntil(() =>
+            {
+                send!(packet, time);
+                return heard.Count > before;
+            }, 3000), "source did not deliver after Start");
+        }
+
+        SendWhenReady(Level(surround, 0.25f), At(0));
+        Volatile.Write(ref send, null);
+        capture.ApplySettings(new ClippyConfig { IgnoreDiscord = true });
+        SendWhenReady(tone, At(6));
+        var timeline = new AudioTimeline(Rate);
+        var padding = heard.Sum(p => timeline.Place((p.Time - start) / 1e7, PacketFrames).SilenceFrames);
+        Console.WriteLine($"       discord: {heard.Count - 2}/5 startup packets delivered, {padding} frames padded ({padding * 1000.0 / Rate:F1} ms)");
+        Require(heard.Count == 7 && padding == 0, "source switch lost or duplicated startup audio");
+        var widened = new AudioFormatConverter(Stereo, surround);
+        var expected = widened.Encode(widened.Convert(widened.Decode(tone))).ToArray();
+        for (int i = 1; i <= 6; i++)
+            Require(heard[i].Time == At(i) && heard[i].Data.AsSpan().SequenceEqual(expected), $"filtered packet {i} changed");
+    }
+
     // Hold the worker inside Open. A callback from the previous source can still arrive there,
     // and Discord can restart again before the first activation returns.
     private static void DiscordDuringActivation()

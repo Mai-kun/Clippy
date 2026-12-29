@@ -54,6 +54,7 @@ internal static class SmokeTest
             results.Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
             results.Check("Audio: Media Foundation AAC generations drain and release", AudioPipelineSelfTest.RunAac);
             results.Check("Audio: Discord exclusion survives failed activation and restart", AudioPipelineSelfTest.DiscordIsLeftOut);
+            results.Check("Audio: the first filtered packets survive source startup", AudioPipelineSelfTest.DiscordStartupPackets);
             results.Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
         });
     }

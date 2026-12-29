@@ -113,6 +113,7 @@ internal sealed class LoopbackSupervisor : IDisposable
     // Held while a packet is handled, so that once a stream has been replaced here none of its packets
     // is still on its way. Taken inside gate, never the other way round.
     private readonly object packetGate = new();
+    private Session? starting;
     private bool accepting = true;
 
     public LoopbackSupervisor(
@@ -353,6 +354,14 @@ internal sealed class LoopbackSupervisor : IDisposable
             {
                 if (stopping || !Allowed(session))
                     return;
+                // Start can deliver before it returns. If there is no compatible producer,
+                // let this one feed the sink immediately. A normal device switch with a
+                // working source still waits for a successful Start.
+                lock (packetGate)
+                {
+                    if (current is null || !Allowed(current))
+                        starting = session;
+                }
             }
             session.StartedAt = Environment.TickCount64;
             session.Recorder.Start(
@@ -369,7 +378,10 @@ internal sealed class LoopbackSupervisor : IDisposable
                 // Only a successful handoff transfers ownership. The worker retires the
                 // previous stream outside both locks, after its last callback has left.
                 lock (packetGate)
+                {
+                    starting = null;
                     (current, next) = (session, current);
+                }
                 lastFailure = null;
             }
         }
@@ -379,6 +391,8 @@ internal sealed class LoopbackSupervisor : IDisposable
             bool repeated;
             lock (gate)
             {
+                lock (packetGate)
+                    starting = null;
                 if (stopping)
                     return;
                 repeated = failure == lastFailure;
@@ -396,11 +410,12 @@ internal sealed class LoopbackSupervisor : IDisposable
             // could include the excluded process cannot serve as that fallback.
             Session? unsafeSource = null;
             lock (gate)
+            lock (packetGate)
             {
+                starting = null;
                 if (current is { } active && !Allowed(active))
                 {
-                    lock (packetGate)
-                        current = null;
+                    current = null;
                     unsafeSource = active;
                 }
             }
@@ -417,7 +432,7 @@ internal sealed class LoopbackSupervisor : IDisposable
     {
         lock (packetGate)
         {
-            if (accepting && ReferenceEquals(session, current) && Allowed(session))
+            if (accepting && ReferenceEquals(session, starting ?? current) && Allowed(session))
             {
                 if (!session.Received)
                 {
