@@ -43,13 +43,10 @@ jobs:
         run: |
           $bin = 'src/bin/Release/net10.0-windows10.0.26100.0/win-x64'
           if (-not (Test-Path "$bin/clippy_nvenc.dll")) { throw 'clippy_nvenc.dll is not in the build output' }
-          Copy-Item src/Tests/mp4-selftest-* $bin
-          # Without the pipe PowerShell does not wait for a windowed program and sees no exit code.
-          foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--test-config', '--test-windows') {
-            & "$bin/Clippy.exe" $t | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "$t failed with exit $LASTEXITCODE" }
-            "ok  $t"
-          }
+          python -m unittest discover -s src/tools/isolated -v
+          if ($LASTEXITCODE -ne 0) { throw 'Isolation tests failed' }
+          python src/tools/isolated/run.py logic --bin $bin
+          if ($LASTEXITCODE -ne 0) { throw 'Windows self-tests failed' }
 
   linux:
     # The same system as in release.yml.
