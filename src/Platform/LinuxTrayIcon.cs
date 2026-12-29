@@ -121,6 +121,11 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdSubAudio = 6010;
     private const uint IdSubMic = 6011;             // Microphone submenu (Linux-only)
     private const uint IdSubStorage = 6012;
+    private const uint IdReplaySettings = 6013;
+    private const uint IdVideoSettings = 6014;
+    private const uint IdAudioSettings = 6015;
+    private const uint IdHotkeys = 6016;
+    private const uint IdAdvanced = 6017;
     private const uint IdSepBase = 7000;            // separators take sequential ids from here
 
     private readonly IHost host;
@@ -483,25 +488,33 @@ internal sealed class LinuxTrayIcon : IDisposable
         Sep();
         root.Children.Add(new MenuEntry { Id = (int)IdOpenFolder, Label = "Open Clips Folder" });
         root.Children.Add(new MenuEntry { Id = (int)IdOpenLastClip, Label = "Open Last Clip" });
-        root.Children.Add(new MenuEntry { Id = (int)IdPickFolder, Label = "Select Clips Folder..." });
-        root.Children.Add(new MenuEntry { Id = (int)IdSelectScreen, Label = "Select Screen / Monitor..." });
-        root.Children.Add(new MenuEntry { Id = (int)IdOpenConfig, Label = "Open Config" });
         Sep();
 
-        root.Children.Add(Submenu(IdSubShortDuration, "Short Clip Duration",
+        var replay = Submenu(IdReplaySettings, "Replay Settings");
+        root.Children.Add(replay);
+        replay.Children.Add(Submenu(IdSubShortDuration, "Short Clip Duration",
             [.. TraySettings.ShortClips.Select((clip, i) =>
                 Radio(IdShortClipBase + (uint)i, clip.Label, config.ShortClipSeconds, clip.Seconds))]));
-        root.Children.Add(Submenu(IdSubLongDuration, "Long Clip Duration",
+        replay.Children.Add(Submenu(IdSubLongDuration, "Long Clip Duration",
             [.. TraySettings.LongClips.Select((clip, i) =>
                 Radio(IdLongClipBase + (uint)i, clip.Label, config.LongClipSeconds, clip.Seconds))]));
         var saved = config.BufferStorageMode;
         var hybrid = saved == "hybrid" ? 1 : 0;
-        root.Children.Add(Submenu(IdSubStorage, "Buffer Storage",
+        replay.Children.Add(Submenu(IdSubStorage, "Buffer Storage",
             RadioInt(TraySettings.OnlyRam, TraySettings.StorageLabel(activeStorage, saved, "ram_only"), hybrid, 0),
             RadioInt(TraySettings.Hybrid, TraySettings.StorageLabel(activeStorage, saved, "hybrid"), hybrid, 1)));
-        root.Children.Add(Submenu(IdSubBitrate, "Video Bitrate",
+        replay.Children.Add(Submenu(IdSubQuota, "Clips Storage Limit",
+            [.. ClippyConfig.SupportedClipLimitsGB.Select((gb, i) =>
+                RadioInt(IdLimitBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB, gb))]));
+
+        var video = Submenu(IdVideoSettings, "Video Settings");
+        root.Children.Add(video);
+        video.Children.Add(Submenu(IdSubBitrate, "Video Bitrate",
             [.. TraySettings.BitratesMbps.Select((mbps, i) =>
                 RadioInt(IdBitrateBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps, mbps))]));
+        video.Children.Add(Submenu(IdSubCodec, "Video Codec",
+            RadioInt(IdCodecHevc, "HEVC / H.265  (sharper at the same bitrate)", config.UseHevc ? 1 : 0, 1),
+            RadioInt(IdCodecH264, "H.264  (wider compatibility)", config.UseHevc ? 1 : 0, 0)));
         // Two rows, because there are two outcomes here: every encoder in the config but libx264 is NVENC,
         // and which way the picture takes to it is settled when the capture starts.
         var cpu = config.VideoEncoder == "libx264" ? 1 : 0;
@@ -509,33 +522,26 @@ internal sealed class LinuxTrayIcon : IDisposable
         var cpuRow = RadioInt(IdEncoderCpu,
             "CPU (x264 or x265, follows Video Codec)" + (ffmpeg ? "" : " - needs ffmpeg"), cpu, 1);
         cpuRow.Enabled = ffmpeg;
-        root.Children.Add(Submenu(IdSubEncoder, "Video Encoder",
+        video.Children.Add(Submenu(IdSubEncoder, "Video Encoder",
             RadioInt(IdEncoderHardware, "Hardware (NVIDIA NVENC)", cpu, 0), cpuRow));
-        root.Children.Add(Submenu(IdSubCodec, "Video Codec",
-            RadioInt(IdCodecHevc, "HEVC / H.265  (sharper at the same bitrate)", config.UseHevc ? 1 : 0, 1),
-            RadioInt(IdCodecH264, "H.264  (wider compatibility)", config.UseHevc ? 1 : 0, 0)));
+        video.Children.Add(new MenuEntry { Id = (int)IdSelectScreen, Label = "Select Screen / Monitor..." });
+
+        root.Children.Add(Submenu(IdAudioSettings, "Audio Settings", AudioSubmenu(IdSubAudio), MicSubmenu(IdSubMic)));
+        root.Children.Add(Submenu(IdHotkeys, "Hotkeys",
+            HotkeySubmenu(IdSubShortHotkey, "Short Clip Hotkey", isShort: true),
+            HotkeySubmenu(IdSubLongHotkey, "Long Clip Hotkey", isShort: false)));
         root.Children.Add(Submenu(IdSubNotifications, "Notifications",
             RadioInt(IdNotifyOverlay, "Game Overlay (Medal style)", config.UseOverlayNotification ? 1 : 0, 1),
             RadioInt(IdNotifyToast, "System Notification", config.UseWindowsToastNotification ? 1 : 0, 1),
             RadioInt(IdNotifyNone, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification ? 1 : 0, 1),
             Check(IdNotifySound, "Play Sound", config.PlaySoundNotification)));
-        root.Children.Add(HotkeySubmenu(IdSubShortHotkey, "Short Clip Hotkey", isShort: true));
-        root.Children.Add(HotkeySubmenu(IdSubLongHotkey, "Long Clip Hotkey", isShort: false));
-        root.Children.Add(Submenu(IdSubQuota, "Clips Storage Limit",
-            [.. ClippyConfig.SupportedClipLimitsGB.Select((gb, i) =>
-                RadioInt(IdLimitBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB, gb))]));
-        root.Children.Add(AudioSubmenu(IdSubAudio));
-        root.Children.Add(MicSubmenu(IdSubMic));
+        root.Children.Add(Submenu(IdAdvanced, "Advanced",
+            new MenuEntry { Id = (int)IdOpenConfig, Label = "Open Config" },
+            new MenuEntry { Id = (int)IdPickFolder, Label = "Select Clips Folder..." },
+            new MenuEntry { Id = (int)IdOpenLogs, Label = "Open Logs Folder" },
+            Check(IdStartWithSystem, "Start with System", IsAutostartEnabled())));
 
         Sep();
-        root.Children.Add(new MenuEntry
-        {
-            Id = (int)IdStartWithSystem,
-            Label = "Start with System",
-            ToggleType = "checkmark",
-            ToggleState = IsAutostartEnabled() ? 1 : 0,
-        });
-        root.Children.Add(new MenuEntry { Id = (int)IdOpenLogs, Label = "Open Logs Folder" });
         root.Children.Add(new MenuEntry { Id = (int)IdCheckUpdates, Label = TraySettings.UpdateLabel(UpdateService.AvailableTag) });
         root.Children.Add(new MenuEntry { Id = (int)IdRestart, Label = "Restart" });
         root.Children.Add(new MenuEntry { Id = (int)IdExit, Label = "Exit" });

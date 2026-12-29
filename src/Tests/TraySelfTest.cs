@@ -28,6 +28,7 @@ internal static class TraySelfTest
         failures += Check("Tray: native groups and recording actions follow the recorder", WindowsMenu);
 #endif
 #if LINUX
+        failures += Check("Tray: grouped desktop settings", LinuxGroups);
         failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
         failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
         failures += Check("Tray: the folder dialog asks for a folder and can be cancelled", FolderDialog);
@@ -511,6 +512,18 @@ internal static class TraySelfTest
 
         public void Dispose() => tray.Dispose();
     }
+
+    private static void LinuxGroups() => InFolder(folder =>
+    {
+        var host = new Host(new ClippyConfig(), folder);
+        using var tray = new LinuxTrayIcon(host);
+        var rows = tray.BuildMenu().Children;
+        string Group(string name) => string.Join("|", rows.Single(r => r.Label == name).Children.Select(r => r.Label));
+        Expect(Group("Replay Settings"), "Short Clip Duration|Long Clip Duration|Buffer Storage|Clips Storage Limit", "replay");
+        Expect(Group("Video Settings"), "Video Bitrate|Video Codec|Video Encoder|Select Screen / Monitor...", "video");
+        Expect(Group("Audio Settings"), "Audio Device|Microphone", "audio");
+        Expect(Group("Advanced"), "Open Config|Select Clips Folder...|Open Logs Folder|Start with System", "advanced");
+    });
 
     private static void MenuIsBuiltOnce() => InFolder(folder =>
     {
