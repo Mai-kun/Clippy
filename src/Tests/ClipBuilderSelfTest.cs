@@ -16,7 +16,7 @@ internal static class ClipBuilderSelfTest
 
     internal static readonly StreamFormat H264 = new([0x67, 66, 0, 40, 1], [0x68, 1], null, 320, 240);
 
-    private static readonly StreamFormat Hevc = new(
+    internal static readonly StreamFormat Hevc = new(
         Convert.FromHexString("420101016000000300900000030000030078A0"), [0x44, 1, 1], [0x40, 1, 1], 320, 240);
 
     public static int Run()

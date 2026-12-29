@@ -79,3 +79,30 @@ file. Stale triggers were also rejected after each cycle.
 Local test code, logs, digest list and decode checks are under the ignored
 `artifacts/isolated/export-pause/` directory. No test hooks were added to
 the shipping binary.
+
+## Permanent regression checks
+
+`--test-linux` exercises the following cases with synthetic HEVC and AAC
+packets covering 40 seconds. The recorder's stopwatch is stopped at zero
+and timestamps run from −40 to 0 so no wall-clock sleep or capture device
+is needed. Both tracks extend beyond the 32-second Hybrid RAM head.
+
+* With a video or audio disk read held, a second request saw a busy slot.
+  Pause woke the first request before the worker was released. The presenter
+  received `Recording changed, try again`. Changing HEVC to H.264 and back
+  during a video read instead reported `The screen capture is restarting`.
+  All three refusals released the slot and left the directory empty.
+* A regular file blocking the output directory caused a real write failure.
+  The presenter identified the blocked path, the file survived and a retry
+  to the original folder saved the replay. Both the write failure and the
+  transition refusal can produce the same generic IPC error.
+* For Hybrid and Only RAM, a normal recorder export established the control.
+  The test retained a validated history snapshot through Pause and Resume,
+  seeded new packets with different markers and checked stale trigger rejection.
+  It then muxed and published the retained tracks directly. The resulting
+  file matched the control byte for byte, with 41 samples per track.
+
+The retained-snapshot test isolates storage lifetime. The earlier barrier
+experiment covered a live recorder export suspended after final validation.
+These synthetic samples test packet ownership and MP4 structure. The decode
+results above apply to the real encoded fixture.

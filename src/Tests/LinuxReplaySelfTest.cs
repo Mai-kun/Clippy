@@ -1,6 +1,17 @@
 #if LINUX
 namespace Clippy;
 
+internal sealed partial class LinuxVideoPipeline
+{
+    // Supply a format without opening a capture device or starting a supervisor.
+    internal static LinuxVideoPipeline TestStream(System.Diagnostics.Stopwatch clock, StreamFormat format) =>
+        new(clock)
+        {
+            IsHevc = format.Hevc, Vps = format.Vps, Sps = format.Sps, Pps = format.Pps,
+            sourceWidth = format.Width, sourceHeight = format.Height,
+        };
+}
+
 internal sealed partial class LinuxRecorder
 {
     private static LinuxRecorder TestRecorder(string directory, string storage)
@@ -53,6 +64,150 @@ internal sealed partial class LinuxRecorder
                     !sound[i].Bytes.AsSpan().SequenceEqual(payload))
                     return $"at {start}s: wrong payload or PTS for AAC sample {i}";
             }
+        }
+        return null;
+    }
+
+    private void SeedHevcReplay()
+    {
+        // Freeze the export end at zero. Both tracks cross the 32 s Hybrid RAM head.
+        stopwatch.Reset();
+        video = LinuxVideoPipeline.TestStream(stopwatch, ClipBuilderSelfTest.Hevc);
+        videoHistory!.Enter("HEVC");
+        for (byte i = 0; i <= 40; i++)
+        {
+            var marker = (byte)(Generation * 50 + i);
+            videoRing!.Push([0x26, 1, marker], i - 40, true);
+            audioRing!.Push([0xff, 0xf1, 0x4c, 0x80, 0x01, 0x1f, 0xfc, marker], i - 40, true);
+        }
+    }
+
+    private sealed class ExportNotice : INotificationPresenter
+    {
+        public NotificationPayload? Refusal { get; private set; }
+        public void ShowOrUpdate(NotificationPayload payload)
+        {
+            if (payload.Title == "Clip Not Saved") Refusal = payload;
+        }
+        public void Dispose() => NotificationCenter.SetPresenter(null);
+    }
+
+    internal static string? CheckPendingExport()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-pending-");
+        try
+        {
+            foreach (var stage in new[] { "video", "audio", "format" })
+            {
+                using var recorder = TestRecorder(folder.FullName, "hybrid");
+                recorder.SeedHevcReplay();
+                using var notice = new ExportNotice();
+                NotificationCenter.SetPresenter(notice);
+                var reader = stage == "audio" ? recorder.audioSpool! : recorder.videoSpool!;
+                using var reading = new ManualResetEventSlim();
+                using var resumeRead = new ManualResetEventSlim();
+                reader.BeforeReadForTest = () =>
+                {
+                    reading.Set();
+                    resumeRead.Wait(TimeSpan.FromSeconds(15));
+                };
+                var pending = Task.Run(() => recorder.RunExport(180, 0));
+                try
+                {
+                    if (!reading.Wait(TimeSpan.FromSeconds(5)))
+                        return $"{stage}: export never reached the disk tail";
+                    if (!recorder.RunExport(180, 0).StartsWith("ERR busy"))
+                        return $"{stage}: another save entered the export slot";
+                    if (stage == "format")
+                    {
+                        recorder.videoHistory!.Enter("H.264");
+                        recorder.videoHistory.Enter("HEVC");
+                    }
+                    else if (recorder.ChangeRecording(true, 0) != 1)
+                        return $"{stage}: pause failed";
+
+                    // The retired spool must wake the exporter before the disk worker returns.
+                    var reason = stage == "format" ? "The screen capture is restarting" : "Recording changed, try again";
+                    if (!pending.Wait(TimeSpan.FromSeconds(3)) || !pending.Result.StartsWith("ERR") ||
+                        notice.Refusal is not { ForceVisual: true } refusal || refusal.Subtitle != reason ||
+                        folder.EnumerateFiles().Any() || UpdateService.ExportSlot.CurrentCount != 1)
+                        return $"{stage}: expected a prompt refusal ({reason}) with no file and a free slot";
+                }
+                finally
+                {
+                    resumeRead.Set();
+                    reader.Stop(TimeSpan.FromSeconds(5));
+                    pending.GetAwaiter().GetResult();
+                }
+            }
+            return null;
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    internal static string? CheckExportFailure()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-write-");
+        try
+        {
+            using var recorder = TestRecorder(folder.FullName, "hybrid");
+            recorder.SeedHevcReplay();
+            using var notice = new ExportNotice();
+            NotificationCenter.SetPresenter(notice);
+            // A regular file where the destination directory should be. The IPC error alone
+            // also occurs on a recording change, so check the reason sent to the presenter.
+            var blocked = Path.Combine(folder.FullName, "blocked");
+            File.WriteAllText(blocked, "keep");
+            recorder.outputDirectory = blocked;
+            if (!recorder.RunExport(180, 0).StartsWith("ERR") ||
+                notice.Refusal is not { ForceVisual: true } refusal || !refusal.Subtitle.Contains(blocked) ||
+                File.ReadAllText(blocked) != "keep" || folder.EnumerateFiles().Count() != 1)
+                return "the destination error was lost or a file was changed";
+
+            recorder.outputDirectory = folder.FullName;
+            var retry = recorder.RunExport(180, 0);
+            return retry.StartsWith("OK ") && File.Exists(retry[3..]) && folder.EnumerateFiles().Count() == 2
+                ? null : $"could not save the same replay after the failure: {retry}";
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    internal static string? CheckAcceptedExport()
+    {
+        foreach (var storage in new[] { "hybrid", "ram_only" })
+        {
+            var folder = Directory.CreateTempSubdirectory("clippy-accepted-");
+            try
+            {
+                using var recorder = TestRecorder(folder.FullName, storage);
+                recorder.SeedHevcReplay();
+                var control = recorder.RunExport(180, 0);
+                if (!control.StartsWith("OK ")) return $"{storage}: control failed: {control}";
+                var expected = File.ReadAllBytes(control[3..]);
+                if (Mp4BoxWalker.Check(expected) is { } broken) return broken;
+                var tracks = ClipBuilderSelfTest.Tracks(expected);
+                if (tracks.Count != 2 || tracks.Any(t => t.Count != 41))
+                    return $"{storage}: control lost history";
+
+                var history = recorder.videoHistory!;
+                using var saved = history.SliceReplay(history.Generation, recorder.audioRing!, recorder.audioSpool, -180, 0);
+                if (saved is null || recorder.ChangeRecording(true, 0) != 1 || recorder.ChangeRecording(false, 1) != 2)
+                    return $"{storage}: failed to retain a snapshot across Pause and Resume";
+                recorder.SeedHevcReplay();
+                if (recorder.RunExport(180, 0) != "ERR Recording changed, try again")
+                    return $"{storage}: stale request reached the new recording";
+                if ((saved.EvictedBytes > 0) != (storage == "ram_only"))
+                    return $"{storage}: wrong ownership of retired packets";
+                var clip = ClipBuilder.Build(ClipBuilderSelfTest.Hevc, saved.Video, saved.Audio);
+                if (clip is null) return $"{storage}: lost the retained keyframe";
+                var path = Path.Combine(folder.FullName, "retired.mp4");
+                clip.Writer.BuildToFile(path);
+                saved.Dispose();
+                if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(expected) || folder.EnumerateFiles().Count() != 2 ||
+                    saved.Video.Count != 0 || saved.Audio.Count != 0 || UpdateService.ExportSlot.CurrentCount != 1)
+                    return $"{storage}: retirement changed the saved file or left an export unfinished";
+            }
+            finally { folder.Delete(recursive: true); }
         }
         return null;
     }

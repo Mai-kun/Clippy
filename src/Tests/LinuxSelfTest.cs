@@ -41,6 +41,9 @@ internal static partial class LinuxSelfTest
         failures += Check("video: rejected RAM snapshot releases its borrowed range", StaleRamSnapshot);
         failures += Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
         failures += Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
+        failures += Check("export: Pause during a Hybrid read refuses the pending HEVC save", LinuxRecorder.CheckPendingExport);
+        failures += Check("export: a blocked destination reports the I/O error and allows retry", LinuxRecorder.CheckExportFailure);
+        failures += Check("export: HEVC snapshots survive Pause and publish the original tracks", LinuxRecorder.CheckAcceptedExport);
         failures += Check("hotkeys: debounce answers never cross pause or resume", HotkeyGeneration);
         failures += Check("shutdown: no final write while an export is still running", BusyExport);
 
