@@ -24,7 +24,7 @@ Most modern game recorders (Medal, Outplayed) are built on Electron: 300–500 M
 * 📦 **Tiny footprint (~8 MB):** a fully native executable (Native AOT) with no .NET Runtime requirement. The release archive weighs about 4 MB.
 * 🧠 **Only RAM by default.** Clippy keeps replay history in memory without writing temporary video or audio files. Choose **Hybrid (RAM + SSD)** in the tray to use less RAM.
 * 🎬 **Hardware HEVC (H.265) out of the box:** a three-minute clip weighs 110–140 MB at the default 6 Mbps, and about half of that at 3 Mbps.
-* 🎧 **Reference-grade A/V sync:** audio latency locked at -15…-20 ms with exactly 0.0 ms of drift at any recording length.
+* 🎧 **Audio and video sync.** Clippy uses capture timestamps to align both tracks to the clip’s first video keyframe. The offset can vary by device and change over time. Switching audio sources can cause a brief gap.
 * 🪟 **Clean background start:** no flickering black console windows — Clippy boots straight into the system tray, runs on hotkeys (F8 / F9) and announces a saved clip with a small card.
 
 ---
