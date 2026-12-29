@@ -39,6 +39,7 @@ internal static class SmokeTest
         ConfigSelfTest.WithOwnLogs(() =>
         {
             failures += Check("Notification: supported styles and fallback", NotificationTypes);
+            failures += Check("Tray menu: Windows theme selection and native fallback", TrayMenuTheme);
             failures += Check("Export notification: custom sound path resolution", CustomSoundPath);
             failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
             failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
@@ -50,6 +51,21 @@ internal static class SmokeTest
 
         Console.WriteLine(failures == 0 ? "WINDOWS SELFTEST: OK" : $"WINDOWS SELFTEST: FAILED ({failures})");
         return failures;
+    }
+
+    private static void TrayMenuTheme()
+    {
+        static int Mode(string theme, int build, bool? highContrast = false) =>
+            (int?)WindowsMenuTheme.SelectMode(theme, new Version(10, 0, build), highContrast) ?? -1;
+
+        Expect(Mode("system", 18362), 1, "follow the Windows app theme");
+        Expect(Mode("other", 19045), 1, "unknown preference follows Windows");
+        Expect(Mode("dark", 22631), 2, "force dark");
+        Expect(Mode("light", 26100), 3, "force light");
+        Expect(Mode("dark", 17763), -1, "incompatible ordinal on Windows 10 1809");
+        Expect(Mode("light", 99999), -1, "unknown Windows build");
+        Expect(Mode("dark", 26200, true), -1, "high contrast takes precedence");
+        Expect(Mode("light", 26100, null), -1, "unavailable accessibility state");
     }
 
     private static int Check(string name, Action action)

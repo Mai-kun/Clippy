@@ -665,7 +665,9 @@ public sealed partial class TrayIcon : IDisposable
             // foreground ownership and refuses to close on the next click anywhere else.
             GetCursorPos(out var point);
             SetForegroundWindow(window);
-            var id = (uint)TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, point.x, point.y, window, 0);
+            uint id;
+            using (WindowsMenuTheme.Apply(config.TrayTheme))
+                id = (uint)TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, point.x, point.y, window, 0);
             PostMessage(window, WM_NULL, 0, 0);
 
             OnMenuClicked(id);
