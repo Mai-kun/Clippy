@@ -32,6 +32,8 @@ internal static partial class LinuxSelfTest
         failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
         failures += Check("video: a resolution change during a Hybrid read invalidates the snapshot", SnapshotDuringRecovery);
         failures += Check("video: rejected RAM snapshot releases its borrowed range", StaleRamSnapshot);
+        failures += Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
+        failures += Check("hotkeys: debounce answers never cross pause or resume", HotkeyGeneration);
         failures += Check("shutdown: no final write while an export is still running", BusyExport);
 
         Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
@@ -109,6 +111,20 @@ internal static partial class LinuxSelfTest
         using var stale = history.SliceReplay(old, audio, null, 0, 1);
         using var next = video.TryBorrowReplay(audio, 0, 1);
         return stale is null && next?.Video.Count == 1 ? null : "stale snapshot accepted or still held";
+    }
+
+    private static string? HotkeyGeneration()
+    {
+        long generation = 0;
+        using var hotkeys = new LinuxHotkeyService((_, observed) =>
+            observed == 1 ? "ERR paused" : $"OK {observed}", new ClippyConfig(), () => generation);
+        foreach (var answer in new[] { "OK 0", "ERR paused", "OK 2" })
+        {
+            if (hotkeys.Dispatch(LinuxHotkeyService.Trigger.Short, "test") != answer)
+                return "the previous recording supplied the response";
+            generation++;
+        }
+        return null;
     }
 
     private static string? BusyExport()
@@ -655,6 +671,34 @@ internal static partial class LinuxSelfTest
             if (Directory.GetFileSystemEntries(folder, "*.sock", SearchOption.AllDirectories) is [var left, ..])
                 return $"{left} was left behind";
 
+            long generation = 0;
+            using var started = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            using (var blocked = new LinuxHotkeyService((trigger, observed) =>
+            {
+                if (trigger == LinuxHotkeyService.Trigger.Long)
+                {
+                    started.Set();
+                    release.Wait(TimeSpan.FromSeconds(10));
+                }
+                return $"OK generation {observed}";
+            }, new ClippyConfig(), () => Volatile.Read(ref generation)))
+            {
+                blocked.StartIpc();
+                var writing = Task.Run(() => LinuxHotkeyService.SendCommand("LONG"));
+                try
+                {
+                    if (!started.Wait(5000)) return "the first client did not reach the recorder";
+                    Volatile.Write(ref generation, 1);
+                    var second = Task.Run(() => LinuxHotkeyService.SendCommand("SHORT"));
+                    if (!second.Wait(5000) || second.Result != "generation 1")
+                        return "a paused command waited behind a different client's export";
+                    Volatile.Write(ref generation, 2);
+                }
+                finally { release.Set(); }
+                if (writing.Result != "generation 0") return "the accepted export changed generations";
+            }
+
             LinuxHotkeyService.SocketPaths = [former, "/nowhere"];
             using var earlier = new LinuxHotkeyService(trigger => $"OK {trigger}", new ClippyConfig());
             earlier.StartIpc();
@@ -826,7 +870,8 @@ internal static partial class LinuxSelfTest
         panel.AddMethodHandler("/StatusNotifierWatcher", watcher, "RegisterStatusNotifierItem", _ => { registered.Set(); return []; });
         Own(panel, watcher);
         panel.StartDispatch();
-        using var icon = new LinuxTrayIcon(new TraySelfTest.Host(new ClippyConfig(), bus.Folder));
+        var host = new TraySelfTest.Host(new ClippyConfig(), bus.Folder);
+        using var icon = new LinuxTrayIcon(host);
         icon.Start();
         if (!registered.Wait(10_000))
             return "the icon did not register";
@@ -845,6 +890,12 @@ internal static partial class LinuxSelfTest
             if (new DbusReader(reply.Body).ReadSignature() is var got && got != type)
                 return $"{property} has the type '{got}' instead of '{type}'";
         }
+        host.Status = new(RecordingState.Paused);
+        icon.RefreshStatus();
+        using var tip = reader.Call(item, "/StatusNotifierItem", "org.freedesktop.DBus.Properties", "Get", "ss",
+            w => { w.WriteString("org.kde.StatusNotifierItem"); w.WriteString("ToolTip"); }, 5000);
+        if (!Encoding.UTF8.GetString(tip.Body).Contains("Paused"))
+            return "the panel still sees the previous tooltip";
         return null;
     }
 
@@ -860,6 +911,72 @@ internal static partial class LinuxSelfTest
         Own(desktop, "org.freedesktop.ScreenSaver");
         desktop.StartDispatch();
         return LinuxPortal.IsScreenLocked() ? null : "the lock screen went unnoticed";
+    }
+}
+
+internal sealed partial class LinuxRecorder
+{
+    // Exercise both halves of the real transition without opening a display, microphone or portal.
+    internal static string? CheckPause()
+    {
+        foreach (var storage in new[] { "ram_only", "hybrid" })
+        {
+            var config = new ClippyConfig { BufferStorageMode = storage, PlaySoundNotification = false };
+            using var recorder = new LinuxRecorder(new PlatformRecordingOptions(null,
+                Path.Combine(Path.GetTempPath(), "clip.mp4"), config.VideoEncoder, true, false, null, null, config, false, false));
+            recorder.CreateReplay();
+            var video = recorder.videoRing!;
+            var audio = recorder.audioRing!;
+            video.Push([1], 0, true);
+            audio.Push([2], 0, true);
+            video.Push([3], 1, false);
+            using var saved = ClipBuilder.SliceReplay(video, audio, recorder.videoSpool, recorder.audioSpool, 0, 1);
+            if (!UpdateService.ExportSlot.Wait(0)) return "the export slot is busy";
+            try
+            {
+                if (!Task.Run(() => recorder.ChangeRecording(true, 0)).Wait(TimeSpan.FromSeconds(5)))
+                    return "pause waited for a writer";
+            }
+            finally { UpdateService.ExportSlot.Release(); }
+
+            LinuxTrayIcon.IHost host = recorder;
+            if (!host.Status.IsPaused || video.Count != 0 || audio.Count != 0 ||
+                recorder.videoSpool != null || recorder.audioSpool != null ||
+                !recorder.RunExport(10, host.Generation).StartsWith("ERR"))
+                return "pause left replay or export enabled";
+            host.SetVideoEncoding(12, "h264", "libx264");
+            host.RestartAudio();
+            recorder.RetryVideo(0);
+            if (recorder.video != null || recorder.audio != null || recorder.videoRetryTimer != null)
+                return "a settings change or retry restarted capture while paused";
+
+            config.BufferStorageMode = storage == "hybrid" ? "ram_only" : "hybrid";
+            recorder.ChangeRecording(false, 1);
+            recorder.ChangeRecording(true, 0);
+            video.Push([4], 2, true);
+            audio.Push([5], 2, true);
+            if (host.Status.State != RecordingState.Buffering || host.Generation != 2 ||
+                recorder.videoRing?.Count != 0 || recorder.audioRing?.Count != 0 ||
+                (recorder.videoSpool != null) != (storage == "hybrid") ||
+                recorder.Active(0) || recorder.Active(1) || !recorder.Active(2))
+                return "resume inherited packets, stale actions or pending storage settings";
+            if (saved.Video[0].Span[0] != 1 || saved.Audio[0].Span[0] != 2)
+                return "an accepted export lost data";
+
+            var failure = new IOException("injected audio stop failure");
+            try
+            {
+                recorder.ChangeRecording(true, 2, () => throw failure);
+                return "a producer failure was swallowed";
+            }
+            catch (InvalidOperationException ex) when (ex.InnerException == failure) { }
+            if (!host.Status.IsPaused || recorder.videoRing != null || recorder.audioRing != null ||
+                recorder.videoSpool != null || recorder.audioSpool != null)
+                return "a producer failure blocked cleanup or left the tray stuck on pausing";
+            if (recorder.ChangeRecording(false, 3) != 4 || host.Status.State != RecordingState.Buffering)
+                return "resume after a producer failure did not start a fresh generation";
+        }
+        return null;
     }
 }
 #endif

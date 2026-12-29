@@ -49,6 +49,8 @@ internal sealed class LinuxPortal : IDisposable
     // Not readonly: the self-healing retry in StartSession reconnects after the portal restart.
     private LinuxDbus bus;
     private readonly string tokenFile;
+    private readonly object connectionGate = new();
+    private volatile bool disposed;
     private string sessionPath = "";
 
     private LinuxPortal(LinuxDbus bus, string tokenFile)
@@ -98,7 +100,7 @@ internal sealed class LinuxPortal : IDisposable
         {
             return RunSession(pickAgain);
         }
-        catch (Exception ex) when (ex is IOException or TimeoutException && IsBackendMissing(ex) && healsLeft > 0)
+        catch (Exception ex) when (ex is IOException or TimeoutException && !disposed && IsBackendMissing(ex) && healsLeft > 0)
         {
             healsLeft--;
             Console.WriteLine($"Portal: {ex.Message}");
@@ -107,8 +109,17 @@ internal sealed class LinuxPortal : IDisposable
             // The old connection may hold a half-created session against a portal that is now
             // restarting; a clean reconnect is what the retried handshake wants anyway.
             bus.Dispose();
+            if (disposed) throw;
             var fresh = LinuxDbus.Connect();
-            bus = fresh;
+            lock (connectionGate)
+            {
+                if (disposed)
+                {
+                    fresh.Dispose();
+                    throw;
+                }
+                bus = fresh;
+            }
             return RunSession(pickAgain);
         }
     }
@@ -460,6 +471,14 @@ internal sealed class LinuxPortal : IDisposable
             ["session_handle_token"] = ("s", w => w.WriteString(token)),
         };
 
-    public void Dispose() => bus.Dispose();
+    public void Dispose()
+    {
+        lock (connectionGate)
+        {
+            if (disposed) return;
+            disposed = true;
+            bus.Dispose();
+        }
+    }
 }
 #endif

@@ -44,20 +44,25 @@ internal sealed partial class LinuxHotkeyService : IDisposable
     /// </summary>
     private const int DebounceMs = 300;
 
-    private readonly Func<Trigger, string> handle; // returns "OK <path>" / "ERR <reason>"
+    private readonly Func<Trigger, long, string> handle; // returns "OK <path>" / "ERR <reason>"
+    private readonly Func<long> generation;
     private readonly ClippyConfig config;
     private Socket? listener;
     private Thread? acceptThread;
     private volatile bool stopped;
 
     // Per trigger: when it was last dispatched, and what came of it.
-    private readonly (long Ticks, string Answer)[] last = new (long, string)[3];
+    private readonly (long Ticks, string Answer, long Generation)[] last = new (long, string, long)[3];
     private readonly object dispatchGate = new();
 
     public LinuxHotkeyService(Func<Trigger, string> handle, ClippyConfig config)
+        : this((trigger, _) => handle(trigger), config, static () => 0) { }
+
+    public LinuxHotkeyService(Func<Trigger, long, string> handle, ClippyConfig config, Func<long> generation)
     {
         this.handle = handle;
         this.config = config;
+        this.generation = generation;
     }
 
     public void Start()
@@ -77,34 +82,56 @@ internal sealed partial class LinuxHotkeyService : IDisposable
 
     /// <summary>
     /// The debounced funnel every capture source goes through. The debounce window is short on
-    /// purpose: it eats double delivery, not a deliberate second press. handle() runs on the calling
-    /// thread, the way the IPC path needs its return value and the other threads simply drop it. The
-    /// window starts again when it returns, because the presses that waited in this source meanwhile
-    /// come through now, and nobody wants the same clip once more. A dropped request gets the answer of
-    /// the one it repeats.
+    /// purpose: it eats double delivery, not a deliberate second press. IPC needs the answer.
+    /// Input readers must keep draining events during publication so that a key pressed while
+    /// paused cannot sit in an OS queue until after the next resume.
     /// </summary>
-    private string Dispatch(Trigger trigger, string source)
+    internal string Dispatch(Trigger trigger, string source, bool background = false, long? accepted = null)
     {
+        var observed = accepted ?? generation();
+        if (observed != generation())
+            return "ERR Recording changed, try again";
         if (stopped)
             return "ERR Clippy is about to close";
         lock (dispatchGate)
         {
             var now = Environment.TickCount64;
             var since = now - last[(int)trigger].Ticks;
-            if (since < DebounceMs)
+            if (since < DebounceMs && last[(int)trigger].Generation == observed)
             {
                 Console.WriteLine($"Hotkeys: {trigger} from {source} dropped -- the same trigger fired {since} ms ago (debounce {DebounceMs} ms).");
                 return last[(int)trigger].Answer;
             }
-            last[(int)trigger] = (now, "OK the clip is being saved");
+            last[(int)trigger] = (now, "ERR busy: a clip is being written", observed);
         }
 
-        var answer = handle(trigger);
-        lock (dispatchGate)
-            last[(int)trigger] = (Environment.TickCount64, answer);
-        Console.WriteLine($"Hotkeys: {trigger} ({source}) -> {answer}");
-        return answer;
+        if (!background) return Deliver();
+        // The recorder itself refuses overlapping exports. Bound pending work even if
+        // a notification backend or file write blocks a worker indefinitely.
+        if (Interlocked.Increment(ref deliveries) > 2)
+        {
+            Interlocked.Decrement(ref deliveries);
+            return "ERR busy";
+        }
+        _ = Task.Run(() =>
+        {
+            try { if (!stopped) Deliver(); }
+            finally { Interlocked.Decrement(ref deliveries); }
+        });
+        return "OK queued";
+
+        string Deliver()
+        {
+            var answer = handle(trigger, observed);
+            lock (dispatchGate)
+                if (observed == generation())
+                    last[(int)trigger] = (Environment.TickCount64, answer, observed);
+            Console.WriteLine($"Hotkeys: {trigger} ({source}) -> {answer}");
+            return answer;
+        }
     }
+
+    private int deliveries;
 
     /// <summary>
     /// Rebinds both hotkeys live: every backend picks the new keys up without a restart. The
@@ -164,6 +191,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         }
     }
 
+    private int clients;
+
     private void AcceptLoop()
     {
         while (!stopped)
@@ -180,8 +209,18 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                 continue;
             }
 
-            using (connection)
+            // A long publication must not leave a paused request in listen's backlog
+            // until recording resumes. Bound the number of open clients as well.
+            if (Interlocked.Increment(ref clients) > 8)
             {
+                connection.Dispose();
+                Interlocked.Decrement(ref clients);
+                continue;
+            }
+            var observed = generation();
+            _ = Task.Run(() =>
+            {
+                using var client = connection;
                 try
                 {
                     connection.ReceiveTimeout = 3000;
@@ -189,9 +228,9 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                     var command = ReadLine(connection);
                     var answer = command switch
                     {
-                        "SHORT" => Dispatch(Trigger.Short, "command"),
-                        "LONG" => Dispatch(Trigger.Long, "command"),
-                        "STOP" => handle(Trigger.Stop),
+                        "SHORT" => Dispatch(Trigger.Short, "command", accepted: observed),
+                        "LONG" => Dispatch(Trigger.Long, "command", accepted: observed),
+                        "STOP" => handle(Trigger.Stop, generation()),
                         _ => "ERR unknown command",
                     };
                     var response = System.Text.Encoding.UTF8.GetBytes(answer + "\n");
@@ -203,7 +242,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                 {
                     // The client hung up mid-command; nothing on the recorder's side to roll back.
                 }
-            }
+                finally { Interlocked.Decrement(ref clients); }
+            });
         }
     }
 
@@ -473,9 +513,9 @@ internal sealed partial class LinuxHotkeyService : IDisposable
             var shortCode = evdevShortCode;
             var longCode = evdevLongCode;
             if (code == shortCode && shortCode != 0)
-                Dispatch(Trigger.Short, "evdev");
+                Dispatch(Trigger.Short, "evdev", background: true);
             else if (code == longCode && longCode != 0)
-                Dispatch(Trigger.Long, "evdev");
+                Dispatch(Trigger.Long, "evdev", background: true);
         }
     }
 
@@ -664,12 +704,12 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                 if (xShortKeycode != 0 && ev.KeyCode == xShortKeycode)
                 {
                     if (IsNewPress(ev, ref shortKeyDownMs))
-                        Dispatch(Trigger.Short, "X11");
+                        Dispatch(Trigger.Short, "X11", background: true);
                 }
                 else if (xLongKeycode != 0 && ev.KeyCode == xLongKeycode)
                 {
                     if (IsNewPress(ev, ref longKeyDownMs))
-                        Dispatch(Trigger.Long, "X11");
+                        Dispatch(Trigger.Long, "X11", background: true);
                 }
             }
         }
@@ -946,7 +986,7 @@ internal sealed partial class LinuxHotkeyService : IDisposable
                 {
                     var shortcutId = reader.ReadString();
                     if (shortcutId is PortalShortId or PortalLongId)
-                        Dispatch(shortcutId == PortalShortId ? Trigger.Short : Trigger.Long, "portal");
+                        Dispatch(shortcutId == PortalShortId ? Trigger.Short : Trigger.Long, "portal", background: true);
                 }
                 else if (member == "org.freedesktop.DBus.NameOwnerChanged" && reader.ReadString() == PortalDestination)
                 {

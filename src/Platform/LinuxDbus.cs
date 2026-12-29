@@ -294,7 +294,7 @@ internal sealed partial class LinuxDbus : IDisposable
         }
         var headerFields = header.ToBytes();
 
-        var serial = ++this.serial;
+        var serial = Interlocked.Increment(ref this.serial);
         var message = new DbusWriter();
         message.Byte(0x6c); // 'l': little-endian, announced in the fixed header's first byte
         message.Byte(type);
@@ -458,7 +458,17 @@ internal sealed partial class LinuxDbus : IDisposable
         }
     }
 
+    // The health check can announce a new tooltip while the dispatcher is replying to the panel.
+    // Keep an entire message together, including when a short write takes several send calls.
+    private readonly object sendGate = new();
+
     private void SendAll(byte[] data)
+    {
+        lock (sendGate)
+            SendMessage(data);
+    }
+
+    private void SendMessage(byte[] data)
     {
         var offset = 0;
         while (offset < data.Length)
@@ -856,7 +866,7 @@ internal sealed partial class LinuxDbus : IDisposable
             header.Raw(extraHeaderFields);
         var headerFields = header.ToBytes();
 
-        var next = ++serial;
+        var next = Interlocked.Increment(ref serial);
         var message = new DbusWriter();
         message.Byte(0x6c);
         message.Byte(type);
@@ -878,6 +888,7 @@ internal sealed partial class LinuxDbus : IDisposable
         // Ends the wait of whoever is reading, and only then is the descriptor closed: its number goes to
         // the next file that is opened, and a reader still on its way would take the bytes meant for that.
         shutdown(fd, 2 /* SHUT_RDWR */);
+        lock (sendGate)
         lock (receiveGate)
         {
             if (fd < 0)

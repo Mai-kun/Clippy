@@ -131,6 +131,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     private readonly PlatformRecordingOptions options;
     private readonly ClippyConfig config;
+    private readonly string activeStorage;
     // Not readonly: "Select Clips Folder..." re-points the recorder at the chosen directory live.
     private string outputDirectory;
     private readonly string logsDirectory;
@@ -157,6 +158,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     {
         this.options = options;
         config = options.Config;
+        activeStorage = config.BufferStorageMode;
         outputDirectory = Path.GetDirectoryName(options.OutputPath) ?? config.ResolveOutputFolder();
         // The clips folder is only implied by the clip's path; nothing else creates it, and an
         // export that fails on a missing directory would be a miserable way to lose a clip.
@@ -182,9 +184,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         Console.CancelKeyPress += OnCancel;
         try
         {
-            (videoRing, audioRing, videoSpool, audioSpool) = RingBuffer.CreateReplay(
-                config, options.Duration, LinuxVideoPipeline.RamHeadSeconds, NotificationCenter.ReplayLimited);
-            videoHistory = new LinuxVideoHistory(videoRing, videoSpool);
+            CreateReplay();
             var history = DiskSpooler.ReplayHistorySeconds(config, options.Duration);
             var storage = videoSpool is null
                 ? $"Only RAM ({config.MaxBufferMemoryMB} MiB limit)"
@@ -212,7 +212,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // The tray FIRST: the icon is the one promise the process must always keep, portal or
             // no portal. Exports against a not-yet-started video pipeline answer "nothing to
             // export yet" until the capture wakes up.
-            hotkeys = new LinuxHotkeyService(HandleTrigger, config);
+            hotkeys = new LinuxHotkeyService(HandleTrigger, config, () => Generation);
             hotkeys.Start();
 
             if (options.Tray)
@@ -223,17 +223,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                     _ = Task.Run(UpdateService.CheckInBackgroundAsync);
             }
 
-            StartVideo();
-
-            if (options.WithAudio)
-            {
-                lock (audioRestartGate)
-                {
-                    // The tray is up by now, and a click there may have been faster.
-                    if (audio is null)
-                        StartAudio();
-                }
-            }
+            StartCapture(0);
 
             if (options.Duration is { } timeout)
             {
@@ -244,7 +234,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // --export-at exports while the recording is still running, same as on Windows.
             if (options.ExportAt is { } at)
             {
-                midExportTimer = new Timer(_ => RunExport(options.ExportDuration ?? 10),
+                midExportTimer = new Timer(_ => RunExport(options.ExportDuration ?? 10, 0),
                     null, TimeSpan.FromSeconds(at), Timeout.InfiniteTimeSpan);
             }
 
@@ -260,35 +250,11 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             bool historyWarning = false;
             while (!stopped.Wait(tray is null ? Timeout.Infinite : 1000))
             {
-                if (!Monitor.TryEnter(videoRestartGate))
-                    continue;
-                bool resumed = false;
-                try
-                {
-                    if (video is null || video.Restarting)
-                    {
-                        tray!.Tip = failureAt.HasValue ? "Not recording" : "Restarting capture";
-                        continue;
-                    }
-                    // A new pipeline can still be pointing at the old replay history.
-                    if (failureAt is { } failed)
-                    {
-                        if (videoRing.LatestTimestamp is not { } latest || latest <= failed)
-                        {
-                            tray!.Tip = "Restarting capture";
-                            continue;
-                        }
-                        failureAt = null;
-                        resumed = true;
-                    }
-                }
-                finally { Monitor.Exit(videoRestartGate); }
-
-                if (resumed)
-                    NotificationCenter.RecorderNotice("Recording Resumed", "Screen capture is working again.", false);
-                var from = stopwatch.Elapsed.TotalSeconds - Math.Max(config.ShortClipSeconds, config.LongClipSeconds);
-                NotificationCenter.ReportHistory(NotificationCenter.ReducedHistory(videoSpool, audioSpool, from), ref historyWarning);
-                tray!.Tip = historyWarning ? "Recording with reduced replay history" : "Recording";
+                var status = ObserveRecording(reportRecovery: true);
+                if (status.IsPaused) historyWarning = false;
+                else if (status.State is RecordingState.Degraded or RecordingState.Recording)
+                    NotificationCenter.ReportHistory(status.State == RecordingState.Degraded, ref historyWarning);
+                tray!.RefreshStatus();
             }
             Console.WriteLine("Recording stopped.");
 
@@ -306,7 +272,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             {
                 // From the first picture on: it is older than the timer above, and a clip that missed it
                 // would only start at the next keyframe.
-                if (ExportClip(stopwatch.Elapsed.TotalSeconds) is null)
+                if (ExportClip(stopwatch.Elapsed.TotalSeconds, Generation) is null)
                     exitCode = 1;
             }
             else
@@ -323,6 +289,161 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         if (restartExecutable is not null)
             RestartNow(restartExecutable);
         return exitCode;
+    }
+
+    // Even generations capture, odd generations are paused. Queueing a save, a screen picker or a
+    // retry pins it to the current run. Pausing never waits for the export slot or the MP4 writer.
+    private long generation;
+    private long Generation => Volatile.Read(ref generation);
+    private bool Paused => (Generation & 1) != 0;
+    private volatile bool pausing;
+    private bool Active(long observed) => (observed & 1) == 0 && Generation == observed && !disposed && !stopped.IsSet;
+    private readonly object pauseGate = new();
+    private LinuxPortal? openingPortal;
+    private bool pickOnResume;
+
+    private void CreateReplay()
+    {
+        (videoRing, audioRing, videoSpool, audioSpool) = RingBuffer.CreateReplay(
+            config, options.Duration, LinuxVideoPipeline.RamHeadSeconds, NotificationCenter.ReplayLimited,
+            storageMode: activeStorage);
+        videoHistory = new LinuxVideoHistory(videoRing, videoSpool);
+    }
+
+    // Called with pauseGate held and the old generation retired. Always finish
+    // detaching the other producers before reporting the first teardown failure.
+    private void RetireRecording(Action stopAudio)
+    {
+        Exception? error = null;
+        void Attempt(Action stop)
+        {
+            try { stop(); }
+            catch (Exception ex) { error ??= ex; }
+        }
+
+        lock (audioRestartGate)
+        {
+            Attempt(stopAudio);
+            audio = null;
+        }
+        // Interrupt a slow pipeline build before waiting for its restart gate.
+        Attempt(() => video?.Dispose());
+        lock (videoRestartGate)
+        {
+            Attempt(() => openingPortal?.Dispose());
+            openingPortal = null;
+            Attempt(() => videoRetryTimer?.Dispose());
+            videoRetryTimer = null;
+            Attempt(CloseSession);
+            failureAt = null;
+            videoRetries = sessionsWithoutPipeline = 0;
+            lastVideoStart = 0;
+            videoRetry = VideoRetry.Portal;
+            noVideoReason = "Recording has not started yet";
+        }
+        // Wake pending Hybrid readers. The background writers close their files even if I/O
+        // outlives this call. Clear preserves packets already borrowed by an accepted RAM export.
+        Attempt(() => videoRing?.Clear());
+        Attempt(() => audioRing?.Clear());
+        Attempt(() => videoSpool?.Stop(TimeSpan.Zero));
+        Attempt(() => audioSpool?.Stop(TimeSpan.Zero));
+        videoRing = audioRing = null;
+        videoSpool = audioSpool = null;
+        videoHistory = null;
+        PacketBufferPool.Trim();
+        if (error is not null)
+            throw new InvalidOperationException($"Capture cleanup failed: {error.Message}", error);
+    }
+
+    private void StartCapture(long observed)
+    {
+        bool pick;
+        lock (videoRestartGate)
+        {
+            if (!Active(observed)) return;
+            pick = pickOnResume;
+            pickOnResume = false;
+        }
+        StartVideo(observed, pick);
+        lock (audioRestartGate)
+            if (options.WithAudio && Active(observed) && audio is null)
+                StartAudio();
+    }
+
+    void LinuxTrayIcon.IHost.SetPaused(bool paused, long observed)
+    {
+        // Never hold pauseGate across the screen picker. A subsequent pause cancels its result.
+        try
+        {
+            if (ChangeRecording(paused, observed) is { } next && !paused)
+                StartCapture(next);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Recording: could not change recording state ({ex.Message}).");
+            NotificationCenter.RecorderNotice("Could not change recording", ex.Message, notRecording: true);
+        }
+    }
+
+    private long? ChangeRecording(bool paused, long observed, Action? stopAudio = null)
+    {
+        lock (pauseGate)
+        {
+            if (options.Duration is not null || Generation != observed || paused == Paused || disposed || stopped.IsSet) return null;
+            // A late packet from a pipeline that missed its bounded join can only reach its old rings.
+            if (!paused) CreateReplay();
+            pausing = paused;
+            var next = Interlocked.Increment(ref generation);
+            if (paused)
+            {
+                try { RetireRecording(stopAudio ?? (() => audio?.Dispose())); }
+                finally { pausing = false; }
+            }
+            NotificationCenter.RecordingPaused(paused);
+            return next;
+        }
+    }
+
+    long LinuxTrayIcon.IHost.Generation => Generation;
+    bool LinuxTrayIcon.IHost.CanPause => options.Duration is null;
+    RecordingStatus LinuxTrayIcon.IHost.Status => ObserveRecording();
+
+    private RecordingStatus ObserveRecording(bool reportRecovery = false)
+    {
+        if (pausing) return new(RecordingState.Pausing);
+        if (Paused) return new(RecordingState.Paused);
+        if (!Monitor.TryEnter(videoRestartGate)) return new(RecordingState.Recovering);
+        bool resumed = false;
+        try
+        {
+            if (Paused) return new(RecordingState.Paused);
+            if (video is null)
+                return new(failureAt.HasValue ? RecordingState.Unavailable :
+                    videoRetryTimer is not null ? RecordingState.Recovering : RecordingState.Buffering);
+            var now = stopwatch.Elapsed.TotalSeconds;
+            var latest = videoRing!.LatestTimestamp;
+            if (video.Restarting || (failureAt is { } failed && !(latest > failed)))
+                return new(RecordingState.Recovering);
+            if (latest is { } timestamp && now - timestamp > MaxCaptureStalenessSeconds)
+                return new(RecordingState.Unavailable);
+            if (video.Sps is null || video.Pps is null || video.IsHevc && video.Vps is null)
+                return new(RecordingState.Buffering);
+            if (reportRecovery && failureAt.HasValue)
+            {
+                failureAt = null;
+                resumed = true;
+            }
+            var available = videoRing.AvailableSeconds(videoSpool, audioSpool);
+            var from = now - Math.Max(config.ShortClipSeconds, config.LongClipSeconds);
+            return new(NotificationCenter.ReducedHistory(videoSpool, audioSpool, from) ? RecordingState.Degraded :
+                available > 0 ? RecordingState.Recording : RecordingState.Buffering, available);
+        }
+        finally
+        {
+            Monitor.Exit(videoRestartGate);
+            if (resumed && !Paused)
+                NotificationCenter.RecorderNotice("Recording Resumed", "Screen capture is working again.", false);
+        }
     }
 
     /// <summary>What another attempt may use while there is no picture.</summary>
@@ -353,22 +474,26 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// meanwhile, and the portal takes over when it answers. Only the USER ends the retrying, by
     /// dismissing the monitor picker.
     /// </summary>
-    private void StartVideo(bool pickAgain = false)
+    private void StartVideo(long observed, bool pickAgain = false)
     {
         // Enough for a silent handshake already under way. A picker holds the gate much longer, and
         // queueing up behind it would only show the user a second one.
         if (!Monitor.TryEnter(portalGate, TimeSpan.FromSeconds(5)))
         {
             Console.WriteLine("Video: the monitor picker is already open.");
-            if (pickAgain)
+            if (pickAgain && Active(observed))
                 NotificationCenter.Reply("The screen picker is already open.");
+            lock (videoRestartGate)
+                if (Active(observed) && video is null && openingPortal is null)
+                    ScheduleVideoRetry();
             return;
         }
         try
         {
             // A picker that was closed while this one waited has settled the matter.
-            if (pickAgain || videoRetry == VideoRetry.Portal)
-                OpenPortalVideo(pickAgain);
+            lock (videoRestartGate)
+                if (!Active(observed) || (!pickAgain && videoRetry != VideoRetry.Portal)) return;
+            OpenPortalVideo(observed, pickAgain);
         }
         finally
         {
@@ -381,13 +506,22 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// now. That is replaced only once the new session is there, so a dismissed picker or a portal
     /// that is still down costs nothing.
     /// </summary>
-    private void OpenPortalVideo(bool pickAgain)
+    private void OpenPortalVideo(long observed, bool pickAgain)
     {
         LinuxPortal? opened = null;
         LinuxPortal.Session session;
         try
         {
             opened = LinuxPortal.Create(PortalTokenPath);
+            lock (videoRestartGate)
+            {
+                if (!Active(observed))
+                {
+                    opened.Dispose();
+                    return;
+                }
+                openingPortal = opened;
+            }
             session = opened.StartSession(pickAgain);
         }
         catch (Exception ex)
@@ -396,7 +530,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             opened?.Dispose();
             lock (videoRestartGate)
             {
-                if (disposed || sessionFd is not null)
+                openingPortal = null;
+                if (!Active(observed) || sessionFd is not null)
                     return; // the session from before goes on
 
                 // Dismissing the picker means "do not record my screen", so nothing else is captured in
@@ -412,7 +547,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
         lock (videoRestartGate)
         {
-            if (disposed)
+            openingPortal = null;
+            if (!Active(observed))
             {
                 opened.Dispose();
                 LinuxDbus.close(session.PipeWireFd);
@@ -453,13 +589,21 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// <summary>Stops the capture and closes the portal session it may belong to. Under videoRestartGate.</summary>
     private void CloseSession()
     {
-        video?.Dispose();
+        var oldVideo = video;
+        var oldPortal = portal;
         video = null;
-        portal?.Dispose();
         portal = null;
-        if (sessionFd is { } fd)
-            LinuxDbus.close(fd);
-        sessionFd = null;
+        try { oldVideo?.Dispose(); }
+        finally
+        {
+            try { oldPortal?.Dispose(); }
+            finally
+            {
+                if (sessionFd is { } fd)
+                    LinuxDbus.close(fd);
+                sessionFd = null;
+            }
+        }
     }
 
     /// <summary>
@@ -469,7 +613,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// </summary>
     private void ScheduleVideoRetry()
     {
-        if (disposed)
+        var observed = Generation;
+        if (!Active(observed))
             return;
         videoRetryTimer?.Dispose();
         videoRetryTimer = null;
@@ -498,7 +643,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                 WarnNoVideo("The screen capture does not start, still trying");
         }
         var delay = TimeSpan.FromSeconds(Math.Min(60, 3 << Math.Min(videoRetries++, 5)));
-        videoRetryTimer = new Timer(_ => RetryVideo(), null, delay, Timeout.InfiniteTimeSpan);
+        videoRetryTimer = new Timer(_ => RetryVideo(observed), null, delay, Timeout.InfiniteTimeSpan);
     }
 
     private double? failureAt;
@@ -510,16 +655,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         NotificationCenter.RecorderNotice("Not Recording", reason, notRecording: true);
     }
 
-    private void RetryVideo()
+    private void RetryVideo(long observed)
     {
         try
         {
             // The desktop refuses to be recorded behind its lock screen. Asked every few seconds without
             // a longer and longer pause, the recording is back right after the unlock.
+            if (!Active(observed)) return;
             var locked = LinuxPortal.IsScreenLocked();
             lock (videoRestartGate)
             {
-                if (disposed || stopped.IsSet)
+                if (!Active(observed))
                     return;
                 if (locked)
                 {
@@ -534,7 +680,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                     return;
                 }
             }
-            StartVideo();
+            StartVideo(observed);
             lock (videoRestartGate)
             {
                 if (sessionFd is not null)
@@ -587,7 +733,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         {
             lock (videoRestartGate)
             {
-                if (!disposed && video == lost)
+                if (Active(Generation) && video == lost)
                     ReplaceSession();
             }
         }
@@ -609,7 +755,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             var userStopped = watched.WaitClosed();
             lock (videoRestartGate)
             {
-                if (disposed || portal != watched)
+                if (!Active(Generation) || portal != watched)
                     return; // closed from here
             }
             if (userStopped)
@@ -620,7 +766,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             }
             lock (videoRestartGate)
             {
-                if (disposed || portal != watched)
+                if (!Active(Generation) || portal != watched)
                     return;
                 if (!userStopped)
                 {
@@ -643,6 +789,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// <summary>Starts the capture of the portal session that is already open.</summary>
     private bool StartSessionVideo()
     {
+        if (!Active(Generation)) return false;
         runningEncoding = CurrentEncoding;
         var pipeline = new LinuxVideoPipeline(stopwatch);
         pipeline.SessionLost = () => OnSessionLost(pipeline);
@@ -662,7 +809,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// </summary>
     private bool StartDirectVideo()
     {
-        if (OnWayland)
+        if (OnWayland || !Active(Generation))
             return false;
         runningEncoding = CurrentEncoding;
         video = new LinuxVideoPipeline(stopwatch);
@@ -679,7 +826,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// <summary>Under audioRestartGate.</summary>
     private void StartAudio()
     {
-        if (stopped.IsSet)
+        if (!Active(Generation) || !options.WithAudio)
             return; // the tray's thread, while the recorder is leaving
         audio = new LinuxAudioPipeline(stopwatch);
         // The microphone rides on the same track, and only when the config asks for it.
@@ -712,7 +859,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// that arrives from somewhere else while an export is running is refused, never queued: a queue
     /// would silently turn ten key presses into ten delayed exports of the same window.
     /// </summary>
-    private string HandleTrigger(LinuxHotkeyService.Trigger trigger)
+    private string HandleTrigger(LinuxHotkeyService.Trigger trigger, long observed)
     {
         if (trigger == LinuxHotkeyService.Trigger.Stop)
         {
@@ -720,7 +867,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             return "OK stopping";
         }
 
-        return RunExport(trigger == LinuxHotkeyService.Trigger.Short ? config.ShortClipSeconds : config.LongClipSeconds);
+        return RunExport(trigger == LinuxHotkeyService.Trigger.Short ? config.ShortClipSeconds : config.LongClipSeconds, observed);
     }
 
     /// <summary>
@@ -728,8 +875,15 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// it: the X11, evdev, portal and timer triggers run on plain threads, where a full disk or a
     /// vanished clips folder would otherwise end the recorder along with the replay it holds.
     /// </summary>
-    private string RunExport(double seconds)
+    private string RunExport(double seconds, long observed)
     {
+        if (!Active(observed))
+        {
+            if (disposed || stopped.IsSet) return "ERR Recording stopped";
+            var reason = Paused ? "Recording is paused" : "Recording changed, try again";
+            NotSaved(reason);
+            return $"ERR {reason}";
+        }
         if (!UpdateService.ExportSlot.Wait(0))
         {
             NotSaved("Another clip is being saved");
@@ -737,7 +891,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
         try
         {
-            var path = ExportClip(seconds);
+            var path = ExportClip(seconds, observed);
             return path is null ? "ERR export failed, see the console" : $"OK {path}";
         }
         catch (Exception ex)
@@ -770,9 +924,13 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// Step-for-step the ScreenCapture.ExportClip algorithm: staleness, replay snapshot,
     /// ClipBuilder, free space, publication, notifications, quota.
     /// </summary>
-    public string? ExportClip(double durationSeconds)
+    private string? ExportClip(double durationSeconds, long observed)
     {
-        if (video is not { } current || videoRing is null || audioRing is null || videoHistory is null)
+        var history = videoHistory;
+        var sound = audioRing;
+        var soundSpool = audioSpool;
+        if (Generation != observed || Paused) return NotSaved("Recording changed, try again");
+        if (video is not { } current || sound is null || history is null)
         {
             Console.WriteLine("Export: nothing to export yet (recorder not started or no SPS/PPS seen).");
             return NotSaved(video is null ? noVideoReason : "Recording has not started yet");
@@ -784,7 +942,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
         // A capture that has not produced a frame for this long is broken; exporting its ring would
         // hand the user a plausible-looking but stale clip.
-        if (videoRing.LatestTimestamp is { } newest)
+        if (history.Ring.LatestTimestamp is { } newest)
         {
             var staleFor = to - newest;
             if (staleFor > MaxCaptureStalenessSeconds)
@@ -800,16 +958,17 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         // Recheck the history generation and source after selecting both tracks.
         StreamFormat? format;
         long generation;
-        lock (videoHistory.Gate)
+        lock (history.Gate)
         {
-            generation = videoHistory.Generation;
+            generation = history.Generation;
             format = current is { Sps: { } sps, Pps: { } pps } && (!current.IsHevc || current.Vps != null)
                 ? new StreamFormat(sps, pps, current.Vps, current.Width, current.Height)
                 : null;
         }
         if (format is null)
             return NotSaved("Recording has not started yet");
-        using var saved = videoHistory.SliceReplay(generation, audioRing, audioSpool, from, to);
+        using var saved = history.SliceReplay(generation, sound, soundSpool, from, to);
+        if (Generation != observed) return NotSaved("Recording changed, try again");
         if (saved is null || !ReferenceEquals(current, video))
             return NotSaved("The screen capture is restarting");
 
@@ -917,9 +1076,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     string LinuxTrayIcon.IHost.ConfigPath => ClippyConfig.Path;
 
-    string LinuxTrayIcon.IHost.SaveClip(bool shortClip)
+    string LinuxTrayIcon.IHost.SaveClip(bool shortClip, long observed)
     {
-        var answer = RunExport(shortClip ? config.ShortClipSeconds : config.LongClipSeconds);
+        var answer = RunExport(shortClip ? config.ShortClipSeconds : config.LongClipSeconds, observed);
         return answer.StartsWith("OK ", StringComparison.Ordinal) ? answer[3..] : "";
     }
 
@@ -938,6 +1097,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             config.VideoBitrateMbps = bitrateMbps;
             config.VideoCodec = codec;
             config.VideoEncoder = encoder;
+            if (!Active(Generation)) return;
 
             // Compared with what the running pipeline was started with. The tray has written the new
             // values into the config by now, so comparing with that would always find no change.
@@ -974,7 +1134,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     /// <summary>Guards the capture and everything below. Never held while the portal waits for the user.</summary>
     private readonly object videoRestartGate = new();
-    private bool disposed;
+    private volatile bool disposed;
     private VideoRetry videoRetry;
     private int videoRetries;
     private string noVideoReason = "Recording has not started yet"; // for a trigger while video is null
@@ -1021,18 +1181,25 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// selection. Runs on its own thread -- the Start handshake can sit on the picker for up to a
     /// minute, and the tray's dispatch thread must keep serving the menu meanwhile.
     /// </summary>
-    void LinuxTrayIcon.IHost.SelectScreen()
+    void LinuxTrayIcon.IHost.SelectScreen(long observed)
     {
         try
         {
             lock (videoRestartGate)
             {
+                if (Generation != observed || disposed || stopped.IsSet) return;
+                if (Paused)
+                {
+                    pickOnResume = true;
+                    NotificationCenter.Reply("Choose a screen when recording resumes.");
+                    return;
+                }
                 // An explicit wish is worth a fresh start.
                 sessionsWithoutPipeline = 0;
                 videoRetries = 0;
                 videoRetry = VideoRetry.Portal;
             }
-            StartVideo(pickAgain: true);
+            StartVideo(observed, pickAgain: true);
         }
         catch (Exception ex)
         {
@@ -1051,6 +1218,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     {
         lock (audioRestartGate)
         {
+            if (!Active(Generation)) return;
             audio?.Dispose();
             audio = null;
             StartAudio();
@@ -1171,6 +1339,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
     public void Dispose()
     {
+        lock (pauseGate)
+            disposed = true;
         // Audio first, then video, then the spools: the same teardown order as ScreenCapture, so an
         // export still in flight finds the spoolers usable for as long as the encoders could push.
         hotkeys?.Dispose();
@@ -1187,7 +1357,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         video?.Dispose(); // outside the gate: this is what cuts short a start that is holding it
         lock (videoRestartGate)
         {
-            disposed = true;
+            openingPortal?.Dispose();
             videoRetryTimer?.Dispose();
             videoRetryTimer = null;
             CloseSession();

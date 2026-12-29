@@ -22,8 +22,12 @@ internal sealed class LinuxTrayIcon : IDisposable
         ClippyConfig Config { get; }
         string ClipsFolder { get; }
         string ConfigPath { get; }
+        RecordingStatus Status { get; }
+        long Generation { get; }
+        bool CanPause { get; }
+        void SetPaused(bool paused, long observed);
         /// <summary>Saves a clip on the caller's thread; returns the path or an empty string.</summary>
-        string SaveClip(bool shortClip);
+        string SaveClip(bool shortClip, long observed);
 
         /// <summary>
         /// Applies encoder settings (bitrate, codec, encoder), restarting the video pipeline when
@@ -39,7 +43,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         /// Clears the saved portal monitor choice and restarts the video pipeline, so the
         /// portal's screen picker appears again. Can block for up to a minute on the picker.
         /// </summary>
-        void SelectScreen();
+        void SelectScreen(long observed);
         /// <summary>Rebuilds the audio pipeline against the current config (output device and microphone).</summary>
         void RestartAudio();
         /// <summary>The real input devices for the Microphone menu: no *.monitor loopbacks.</summary>
@@ -82,6 +86,9 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdSelectScreen = 1008;       // Select Screen / Monitor...
     private const uint IdSaveShort = 1009;          // Save Last 30 Seconds (F8)
     private const uint IdSaveLong = 1010;           // Save Last 3 Minutes (F9)
+    private const uint IdStatus = 1011;
+    private const uint IdPause = 1012;
+    private const uint IdResume = 1013;
 
     private const uint IdShortClipBase = 1101;      // + index into TraySettings.ShortClips
     private const uint IdLongClipBase = 1201;       // + index into TraySettings.LongClips
@@ -406,8 +413,6 @@ internal sealed class LinuxTrayIcon : IDisposable
         w.EndArray(lengthPosition, contentStart);
     }
 
-    public volatile string Tip = "Starting capture";
-
     private void WriteToolTip(DbusWriter w)
     {
         // The value of the variant is a STRUCT: it must sit on an 8-byte boundary of its own,
@@ -417,7 +422,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         var (lengthPosition, contentStart) = w.BeginArray(8);
         w.EndArray(lengthPosition, contentStart);
         w.String("Clippy");
-        w.String(Tip);
+        w.String(host.Status.Label);
     }
 
     private static string IntrospectXml(string path, string interfaceName) =>
@@ -428,6 +433,7 @@ internal sealed class LinuxTrayIcon : IDisposable
               "<method name='SecondaryActivate'><arg type='i' direction='in'/><arg type='i' direction='in'/></method>" +
               "<method name='ContextMenu'><arg type='i' direction='in'/><arg type='i' direction='in'/></method>" +
               "<method name='Scroll'><arg type='i' direction='in'/><arg type='s' direction='in'/></method>" +
+              "<property name='ToolTip' type='(sa(iiay)ss)' access='read'/><signal name='NewToolTip'/>" +
               $"<property name='Menu' type='o' access='read'/><property name='IconName' type='s' access='read'/>" +
               "<property name='IconPixmap' type='a(iiay)' access='read'/><property name='Id' type='s' access='read'/>" +
               "<property name='Category' type='s' access='read'/><property name='Status' type='s' access='read'/></interface>" +
@@ -481,10 +487,10 @@ internal sealed class LinuxTrayIcon : IDisposable
             return entry;
         }
 
-        // The order mirrors the Windows TrayIcon exactly: the clips block, the settings block,
-        // then logs/updates/restart/exit, with the Linux-only autostart checkbox before Restart.
-        root.Children.Add(new MenuEntry { Id = (int)IdSaveShort, Label = TraySettings.SaveLabel(config.ShortClipSeconds, config.ShortClipHotkey) });
-        root.Children.Add(new MenuEntry { Id = (int)IdSaveLong, Label = TraySettings.SaveLabel(config.LongClipSeconds, config.LongClipHotkey) });
+        var status = host.Status;
+        root.Children.Add(new MenuEntry { Id = (int)IdStatus, Label = status.Label, Enabled = false });
+        Sep();
+        root.Children.AddRange(RecordingActions(status));
         Sep();
         root.Children.Add(new MenuEntry { Id = (int)IdOpenFolder, Label = "Open Clips Folder" });
         root.Children.Add(new MenuEntry { Id = (int)IdOpenLastClip, Label = "Open Last Clip" });
@@ -657,6 +663,18 @@ internal sealed class LinuxTrayIcon : IDisposable
             }
             return entry;
         }
+    }
+
+    private MenuEntry[] RecordingActions(RecordingStatus status)
+    {
+        var config = host.Config;
+        return
+        [
+            new() { Id = (int)IdSaveShort, Label = TraySettings.SaveLabel(config.ShortClipSeconds, config.ShortClipHotkey), Enabled = status.CanSave },
+            new() { Id = (int)IdSaveLong, Label = TraySettings.SaveLabel(config.LongClipSeconds, config.LongClipHotkey), Enabled = status.CanSave },
+            new() { Id = (int)(status.IsPaused ? IdResume : IdPause), Label = status.ToggleLabel,
+                Enabled = host.CanPause && status.State != RecordingState.Pausing },
+        ];
     }
 
     private byte[] ServeGetLayout(DbusReader body)
@@ -869,6 +887,21 @@ internal sealed class LinuxTrayIcon : IDisposable
             case IdSaveLong:
                 SaveClip(shortClip: false);
                 break;
+            case IdPause:
+            case IdResume:
+            {
+                if (!host.CanPause) break;
+                var observed = host.Generation;
+                var pause = id == IdPause;
+                var status = host.Status;
+                if (status.State == RecordingState.Pausing || status.IsPaused == pause) break;
+                _ = Task.Run(() =>
+                {
+                    host.SetPaused(pause, observed);
+                    RefreshStatus();
+                });
+                break;
+            }
             case IdOpenFolder:
                 OpenFolder(host.ClipsFolder);
                 break;
@@ -883,10 +916,13 @@ internal sealed class LinuxTrayIcon : IDisposable
                 _ = Task.Run(PickClipsFolder);
                 break;
             case IdSelectScreen:
+            {
                 // The portal picker can sit for up to a minute; the tray's dispatch thread must
                 // keep serving the menu meanwhile, so the restart runs on its own thread.
-                _ = Task.Run(host.SelectScreen);
+                var observed = host.Generation;
+                _ = Task.Run(() => host.SelectScreen(observed));
                 break;
+            }
             case IdOpenConfig:
                 // Write the defaults out first when the file is gone, so there is something to open.
                 if (!File.Exists(host.ConfigPath))
@@ -1066,12 +1102,17 @@ internal sealed class LinuxTrayIcon : IDisposable
     /// Not on this thread: it is the one that answers the panel, and a long clip takes seconds. The save
     /// shows its own card, whichever way it ends.
     /// </summary>
-    private void SaveClip(bool shortClip) => Task.Run(() =>
+    private void SaveClip(bool shortClip)
     {
-        var path = host.SaveClip(shortClip);
-        if (!string.IsNullOrEmpty(path))
-            Console.WriteLine($"Tray: saved {path}");
-    });
+        var observed = host.Generation;
+        if (!host.Status.CanSave) return;
+        _ = Task.Run(() =>
+        {
+            var path = host.SaveClip(shortClip, observed);
+            if (!string.IsNullOrEmpty(path))
+                Console.WriteLine($"Tray: saved {path}");
+        });
+    }
 
     private static void OpenFolder(string path)
     {
@@ -1125,6 +1166,65 @@ internal sealed class LinuxTrayIcon : IDisposable
     /// BuildMenu returns, so keeping the references is safe.
     /// </summary>
     private Dictionary<int, MenuEntry> broadcastSnapshot = new();
+    private int[]? broadcastRootIds;
+    private readonly object broadcastGate = new();
+    private string? lastTip;
+    private int refreshing;
+
+    /// <summary>Called by the recorder's existing health check. Never enumerate devices for a tick.</summary>
+    public void RefreshStatus()
+    {
+        // A stalled bus or a device enumeration in BumpMenu must never block the
+        // recorder's stop waiter. A missed update is picked up by the next tick.
+        if (!registered || Interlocked.Exchange(ref refreshing, 1) != 0) return;
+        _ = Task.Run(() =>
+        {
+            try { BroadcastStatus(); }
+            finally { Volatile.Write(ref refreshing, 0); }
+        });
+    }
+
+    private void BroadcastStatus()
+    {
+        try
+        {
+            lock (broadcastGate)
+            {
+                if (bus is not { } connection) return;
+                var status = host.Status;
+                var label = status.Label;
+                if (lastTip == label && broadcastSnapshot.TryGetValue((int)IdStatus, out var current) &&
+                    current.Label == label) return;
+                if (lastTip != label)
+                    connection.SendSignal(ItemPath, SniInterface, "NewToolTip");
+                lastTip = label;
+                var row = new MenuEntry { Id = (int)IdStatus, Label = label, Enabled = false };
+                List<MenuEntry> changed = [row];
+                broadcastSnapshot[row.Id] = row;
+                // Resume and Pause have different command IDs. An old panel event
+                // therefore cannot undo an operation just because delivery was slow.
+                var layoutChanged = broadcastSnapshot.Remove((int)(status.IsPaused ? IdPause : IdResume));
+                foreach (var action in RecordingActions(status))
+                {
+                    if (broadcastSnapshot.TryGetValue(action.Id, out var previous) &&
+                        previous.Enabled == action.Enabled && previous.Label == action.Label) continue;
+                    changed.Add(action);
+                    broadcastSnapshot[action.Id] = action;
+                }
+                menuRevision++;
+                if (layoutChanged || status.IsPaused)
+                {
+                    broadcastRootIds = null;
+                    AnnounceLayout(connection);
+                }
+                SendProperties(connection, changed);
+            }
+        }
+        catch (IOException ex)
+        {
+            Console.WriteLine($"Tray: could not refresh recording status ({ex.Message}).");
+        }
+    }
 
     /// <summary>
     /// Pushes a settings change to a menu that may be open RIGHT NOW, without closing it.
@@ -1138,14 +1238,26 @@ internal sealed class LinuxTrayIcon : IDisposable
     /// </summary>
     private void BumpMenu()
     {
-        if (!registered || bus is null)
-            return;
+        if (!registered || bus is not { } connection) return;
+        lock (broadcastGate)
+            BroadcastMenu(connection);
+    }
+
+    private void BroadcastMenu(LinuxDbus connection)
+    {
         menuRevision++;
 
         var propertyUpdates = new List<MenuEntry>();
-        var structureChanged = false;
+        // FlattenMenu excludes the root. A settings click can race a pause
+        // and publish the new command before the next status tick.
+        var root = BuildMenu();
+        var rootIds = root.Children.Select(child => child.Id).ToArray();
+        var structureChanged = broadcastRootIds != null
+            ? !broadcastRootIds.SequenceEqual(rootIds)
+            : broadcastSnapshot.ContainsKey(rootIds.Contains((int)IdPause) ? (int)IdResume : (int)IdPause);
+        broadcastRootIds = rootIds;
         var snapshot = new Dictionary<int, MenuEntry>();
-        foreach (var entry in FlattenMenu(BuildMenu()))
+        foreach (var entry in FlattenMenu(root))
         {
             snapshot[entry.Id] = entry;
             if (!broadcastSnapshot.TryGetValue(entry.Id, out var previous))
@@ -1161,19 +1273,22 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
         broadcastSnapshot = snapshot;
 
-        if (structureChanged)
+        if (structureChanged) AnnounceLayout(connection);
+
+        if (propertyUpdates.Count > 0)
+            SendProperties(connection, propertyUpdates);
+    }
+
+    private void AnnounceLayout(LinuxDbus connection) =>
+        connection.SendSignal(MenuPath, MenuInterface, "LayoutUpdated", "ui", w =>
         {
-            bus.SendSignal(MenuPath, MenuInterface, "LayoutUpdated", "ui", w =>
-            {
-                w.UInt32(menuRevision);
-                w.Int32(0);
-            });
-        }
+            w.UInt32(menuRevision);
+            w.Int32(0);
+        });
 
-        if (propertyUpdates.Count == 0)
-            return;
-
-        bus.SendSignal(MenuPath, MenuInterface, "ItemsPropertiesUpdated", "a(ia{sv})a(ias)", w =>
+    private void SendProperties(LinuxDbus connection, List<MenuEntry> propertyUpdates)
+    {
+        connection.SendSignal(MenuPath, MenuInterface, "ItemsPropertiesUpdated", "a(ia{sv})a(ias)", w =>
         {
             var (updatedLength, updatedStart) = w.BeginArray(8);
             foreach (var entry in propertyUpdates)

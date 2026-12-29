@@ -29,6 +29,7 @@ internal static class TraySelfTest
 #endif
 #if LINUX
         failures += Check("Tray: grouped desktop settings", LinuxGroups);
+        failures += Check("Tray: live recording state", LinuxRecordingMenu);
         failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
         failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
         failures += Check("Tray: the folder dialog asks for a folder and can be cancelled", FolderDialog);
@@ -472,12 +473,28 @@ internal static class TraySelfTest
         public string ClipsFolder => Path.Combine(folder, "clips");
         public string ConfigPath => Path.Combine(folder, "config.json");
         public readonly BlockingCollection<double> Saved = [];
-        public string SaveClip(bool shortClip) { Saved.Add(shortClip ? config.ShortClipSeconds : config.LongClipSeconds); return ""; }
+        public RecordingStatus Status { get; set; } = new(RecordingState.Recording, 90);
+        public long Generation { get; private set; }
+        public bool CanPause { get; set; } = true;
+        public readonly BlockingCollection<bool> Pauses = [];
+        public void SetPaused(bool paused, long observed)
+        {
+            if (Generation != observed) return;
+            Status = new(paused ? RecordingState.Paused : RecordingState.Buffering);
+            Generation++;
+            Pauses.Add(paused);
+        }
+        public string SaveClip(bool shortClip, long observed)
+        {
+            if (Generation == observed)
+                Saved.Add(shortClip ? config.ShortClipSeconds : config.LongClipSeconds);
+            return "";
+        }
         public void SetVideoEncoding(int bitrateMbps, string codec, string encoder) => Asked.Add($"video {bitrateMbps} {codec} {encoder}");
         public int Listed;
         public IReadOnlyList<(string Name, string Description)> ListAudioSinks() { Listed++; return Sinks; }
         public void SetClipsFolder(string path) => Asked.Add($"folder {path}");
-        public void SelectScreen() => Asked.Add("screen");
+        public void SelectScreen(long observed) => Asked.Add("screen");
         public void RestartAudio() => Asked.Add($"audio {config.AudioDevice} {config.MicrophoneDevice} {config.RecordMicrophone}");
         public IReadOnlyList<(string Name, string Description)> ListMicrophones() => [("mic.a", "Webcam"), ("mic.b", "Desk")];
         public void RebindHotkeys(string shortKey, string longKey) => Asked.Add($"keys {shortKey} {longKey}");
@@ -523,6 +540,38 @@ internal static class TraySelfTest
         Expect(Group("Video Settings"), "Video Bitrate|Video Codec|Video Encoder|Select Screen / Monitor...", "video");
         Expect(Group("Audio Settings"), "Audio Device|Microphone", "audio");
         Expect(Group("Advanced"), "Open Config|Select Clips Folder...|Open Logs Folder|Start with System", "advanced");
+    });
+
+    private static void LinuxRecordingMenu() => InFolder(folder =>
+    {
+        var host = new Host(new ClippyConfig(), folder);
+        using var tray = new LinuxTrayIcon(host);
+        var rows = tray.BuildMenu().Children;
+        Expect(string.Join("|", rows.Select(r => r.Separator ? "-" : r.Label)),
+            "Recording — 1:30 available|-|Save Last 30 Seconds (F8)|Save Last 3 Minutes (F9)|Pause Recording|-|" +
+            "Open Clips Folder|Open Last Clip|-|Replay Settings|Video Settings|Audio Settings|Hotkeys|Notifications|Advanced|-|" +
+            TraySettings.UpdateLabel(UpdateService.AvailableTag) + "|Restart|Exit", "top level");
+        Expect(rows[0].Enabled, false, "read-only status");
+        foreach (var pause in new[] { true, false })
+        {
+            var oldAction = rows[4].Id;
+            tray.OnMenuClicked(oldAction);
+            Expect(host.Pauses.TryTake(out var actual, 5000) && actual == pause, true, "toggle reached recorder");
+            tray.OnMenuClicked(oldAction);
+            Expect(host.Pauses.TryTake(out _, 100), false, "delayed duplicate action ignored");
+            rows = tray.BuildMenu().Children;
+            Expect(rows[0].Label, pause ? "Paused" : "Buffering", "current status");
+            Expect(rows[4].Label, pause ? "Resume Recording" : "Pause Recording", "toggle label");
+            Expect(rows[2].Enabled || rows[3].Enabled, false, "save disabled");
+            tray.OnMenuClicked(rows[2].Id);
+            tray.OnMenuClicked(rows[3].Id);
+            Expect(host.Saved.TryTake(out _, 100), false, "forged clicks ignored");
+        }
+        host.Status = new(RecordingState.Degraded, 6);
+        rows = tray.BuildMenu().Children;
+        Expect(rows[2].Enabled && rows[3].Enabled, true, "shorter replay still usable");
+        host.CanPause = false;
+        Expect(tray.BuildMenu().Children[4].Enabled, false, "timed recording cannot discard history");
     });
 
     private static void MenuIsBuiltOnce() => InFolder(folder =>
