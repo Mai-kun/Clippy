@@ -15,6 +15,7 @@ internal sealed class RingBuffer
     private readonly Func<double> maxSeconds;
     private readonly bool isVideo;
     private readonly MemoryBudget? budget;
+    private readonly KeyframeIndex? keyframes;
     private long retainedBytes;
     private long payloadBytes, pushed;
     internal (long Payload, long Allocated, long Packets) Profile
@@ -91,16 +92,19 @@ internal sealed class RingBuffer
         this.maxSeconds = maxSeconds;
         this.isVideo = isVideo;
         this.budget = budget;
+        // Only RAM always exports from its head. Hybrid may have to skip
+        // further ahead when the other track has lost packets.
+        if (isVideo && budget is null) keyframes = new();
         gate = budget ?? new object();
     }
 
     /// <summary>Both platforms use the same history depth, including live clip length changes.</summary>
     public static (RingBuffer Video, RingBuffer Audio, DiskSpooler? VideoSpool, DiskSpooler? AudioSpool)
         CreateReplay(ClippyConfig config, TimeSpan? duration, double ramHeadSeconds,
-            Action? onLimited = null, string? directory = null)
+            Action? onLimited = null, string? directory = null, string? storageMode = null)
     {
         double History() => DiskSpooler.ReplayHistorySeconds(config, duration);
-        if (config.BufferStorageMode != "hybrid")
+        if ((storageMode ?? config.BufferStorageMode) != "hybrid")
         {
             var budget = new MemoryBudget(History, config.MaxBufferMemoryMB * 1024L * 1024, onLimited);
             return (budget.Video, budget.Audio, null, null);
@@ -182,6 +186,31 @@ internal sealed class RingBuffer
         get { lock (gate) return packets.Count > head ? packets[^1].CaptureClockSeconds : null; }
     }
 
+    /// <summary>
+    /// Duration of the longest decodable suffix, without taking an export snapshot.
+    /// As in ClipBuilder.SliceReplay, late or absent sound is allowed. A known loss
+    /// on either track requires a new keyframe, and a degraded pair uses RAM only.
+    /// </summary>
+    internal double AvailableSeconds(DiskSpooler? videoSpool, DiskSpooler? audioSpool)
+    {
+        lock (gate)
+        {
+            if (head == packets.Count) return 0;
+            var first = packets[head].IsKeyframe ? packets[head].CaptureClockSeconds : double.PositiveInfinity;
+            if (videoSpool != null || audioSpool != null)
+            {
+                var sound = audioSpool?.History(double.NegativeInfinity);
+                var video = videoSpool?.History(sound?.LostUntil ?? double.NegativeInfinity);
+                var lost = video?.LostUntil ?? sound?.LostUntil ?? double.NegativeInfinity;
+                if (first <= lost)
+                    first = keyframes?.FirstAfter(lost) ?? double.PositiveInfinity;
+                if (sound?.RamOnly != true && video is { RamOnly: false } disk)
+                    first = Math.Min(first, disk.FirstKeyframe);
+            }
+            return Math.Max(0, packets[^1].CaptureClockSeconds - first);
+        }
+    }
+
     public IReadOnlyList<StoredPacket> Packets
     {
         get { lock (gate) return packets.GetRange(head, Count); }
@@ -220,6 +249,7 @@ internal sealed class RingBuffer
         {
             acquired = trace ? Stopwatch.GetTimestamp() : 0;
             packets.Add(new StoredPacket(rented, length, captureClockSeconds, isKeyframe));
+            if (isKeyframe) keyframes?.Add(captureClockSeconds);
             retainedBytes += rented.LongLength;
             if (ReplayProfile.Enabled)
             {
@@ -269,6 +299,7 @@ internal sealed class RingBuffer
         }
 
         SkipUndecodableVideo();
+        if (head < packets.Count) keyframes?.TrimBefore(packets[head].CaptureClockSeconds);
         Compact();
     }
 
@@ -445,6 +476,7 @@ internal sealed class RingBuffer
             for (var i = head; i < packets.Count; i++)
                 ReturnUnlessBorrowed(packets[i]);
             packets.Clear();
+            keyframes?.Clear();
             head = 0;
             retainedBytes = payloadBytes = 0;
         }
@@ -460,5 +492,44 @@ internal sealed class RingBuffer
             packets.RemoveRange(0, head);
             head = 0;
         }
+    }
+}
+
+/// <summary>Sorted timestamps only. The owning ring or spool supplies the lock.</summary>
+internal sealed class KeyframeIndex
+{
+    private readonly List<double> times = [];
+    private int head;
+
+    public void Add(double time) => times.Add(time);
+
+    public void Clear()
+    {
+        times.Clear();
+        head = 0;
+    }
+
+    public void TrimBefore(double oldest)
+    {
+        while (head < times.Count && times[head] < oldest) head++;
+        if (head > 0 && head * 2 >= times.Count)
+        {
+            times.RemoveRange(0, head);
+            head = 0;
+        }
+    }
+
+    public double FirstAfter(double lost)
+    {
+        if (head == times.Count) return double.PositiveInfinity;
+        if (times[head] > lost) return times[head];
+        int lo = head, hi = times.Count;
+        while (lo < hi)
+        {
+            int mid = lo + (hi - lo) / 2;
+            if (times[mid] <= lost) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo < times.Count ? times[lo] : double.PositiveInfinity;
     }
 }

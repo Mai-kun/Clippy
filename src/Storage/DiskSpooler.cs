@@ -59,6 +59,7 @@ internal sealed class DiskSpooler : IDisposable
 
     // Admission and completion only. Never held across disk access.
     private readonly object pendingGate = new();
+    private readonly KeyframeIndex? keyframes;
     private int pending;
     private long queuedBytes, peakQueuedBytes, writtenBytes, writes;
     internal (long Pending, long Peak, long Bytes, long Writes) Profile
@@ -116,6 +117,7 @@ internal sealed class DiskSpooler : IDisposable
         double segmentSeconds = SegmentSeconds)
     {
         this.streamName = streamName;
+        if (streamName != "audio") keyframes = new();
         maxPendingBytes = (streamName == "audio" ? 1 : 16) * 1024 * 1024;
         this.maxHistorySeconds = maxHistorySeconds;
         this.segmentSeconds = segmentSeconds;
@@ -189,6 +191,17 @@ internal sealed class DiskSpooler : IDisposable
     internal bool Degraded { get { lock (pendingGate) return degraded; } }
     internal double LostUntil { get { lock (pendingGate) return lostUntil; } }
 
+    // Include accepted packets awaiting the writer. An export's FIFO marker
+    // follows them. Invalidate retires the entire index in the same generation.
+    internal (bool RamOnly, double LostUntil, double FirstKeyframe) History(double otherLoss)
+    {
+        lock (pendingGate)
+        {
+            double lost = Math.Max(otherLoss, lostUntil);
+            return (disposed || degraded, lost, keyframes?.FirstAfter(lost) ?? double.PositiveInfinity);
+        }
+    }
+
     public void Evict(StoredPacket packet)
     {
         lock (pendingGate)
@@ -200,6 +213,7 @@ internal sealed class DiskSpooler : IDisposable
                 bytes <= maxPendingBytes - queuedBytes && queue.TryAdd((sequence, packet, null)))
             {
                 pending++;
+                if (packet.IsKeyframe) keyframes?.Add(lastEvicted);
                 queuedBytes += bytes;
                 peakQueuedBytes = Math.Max(peakQueuedBytes, queuedBytes);
                 return;
@@ -217,6 +231,7 @@ internal sealed class DiskSpooler : IDisposable
     {
         droppedThrough = enqueued;
         generation++;
+        keyframes?.Clear();
         if (failure)
         {
             degraded = true;
@@ -349,7 +364,10 @@ internal sealed class DiskSpooler : IDisposable
                         lock (pendingGate)
                         {
                             if (sequence > droppedThrough)
+                            {
+                                keyframes?.TrimBefore(segments[0].Start);
                                 degraded = writeErrorLogged = false;
+                            }
                         }
                     }
                 }

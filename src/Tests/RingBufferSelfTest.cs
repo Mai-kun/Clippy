@@ -24,6 +24,7 @@ internal static class RingBufferSelfTest
         failures += Check("buffer: padding past Length never leaks", PaddingDoesNotLeak);
         failures += Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
         failures += Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
+        failures += Check("replay: available seconds follow export through loss, recovery and restart", AvailableHistory);
         failures += Check("replay: repeated snapshots survive capture resets in both modes", ReplaySnapshotsAcrossResets);
         failures += Check("replay: eviction and reset cannot recycle borrowed packets", BorrowDuringEviction);
         failures += Check("replay: equal-time packets survive cross-track budget eviction", BorrowDuringBudgetEviction);
@@ -132,6 +133,73 @@ internal static class RingBufferSelfTest
         recording.Video.Push([1], 0, true);
         recording.Video.Push([2], 610, true);
         return recording.Video.Count == 2 ? null : "fixed duration recording was trimmed early";
+    }
+
+    private static string? AvailableHistory()
+    {
+        var dir = TestSpoolDirectory();
+        try
+        {
+            // A pending settings change must not change the active storage mode on resume.
+            var config = new ClippyConfig { BufferStorageMode = "hybrid" };
+            var replay = RingBuffer.CreateReplay(config, null, 5, directory: dir, storageMode: "ram_only");
+            using var unexpectedVideo = replay.VideoSpool;
+            using var unexpectedAudio = replay.AudioSpool;
+            if (unexpectedVideo != null || unexpectedAudio != null || config.BufferStorageMode != "hybrid")
+                return "resume applied a pending storage change or overwrote the preference";
+
+            using var vs = new DiskSpooler("video", 12, dir, segmentSeconds: 3);
+            using var ads = new DiskSpooler("audio", 12, dir, segmentSeconds: 3);
+            var video = new RingBuffer(5, true) { OnEvicted = vs.Evict };
+            var audio = new RingBuffer(1, false) { OnEvicted = ads.Evict };
+
+            bool Matches(double expected)
+            {
+                var span = video.AvailableSeconds(vs, ads);
+                using var saved = ClipBuilder.SliceReplay(video, audio, vs, ads, 0, video.NewestSeconds);
+                var actual = saved.Video.Count == 0 ? 0 :
+                    saved.Video[^1].CaptureClockSeconds - saved.Video[0].CaptureClockSeconds;
+                return span == expected && span == actual;
+            }
+
+            if (!Matches(0)) return "empty replay had a duration";
+            for (int i = 0; i <= 13; i++) video.Push([1], i, i % 2 == 0);
+            if (!Matches(13)) return "missing audio shortened a silent clip";
+            // Lose the AAC packet at 10 s. The RAM head starts at 8 s, but the
+            // first usable keyframe is strictly after the loss, at 12 s.
+            for (int i = 0; i <= 12; i++)
+                audio.Push(Rented(i == 10 ? 1024 * 1024 + 1 : 64), 1, i, true);
+            if (!ads.Degraded || !Matches(1)) return "degraded audio crossed a gap in RAM";
+            for (int i = 13; i <= 19; i++)
+            {
+                if (i > 13) video.Push([1], i, i % 2 == 0);
+                audio.Push([1], i, true);
+            }
+            if (ads.Flush() != DiskSpooler.FlushResult.Complete || ads.Degraded || !Matches(7))
+                return "recovered audio crossed a gap on disk";
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+                if (video.AvailableSeconds(vs, ads) != 7) return "a history read changed the duration";
+            if (GC.GetAllocatedBytesForCurrentThread() != before) return "history reads allocated memory";
+
+            vs.Reset(video.NewestSeconds);
+            video.Clear();
+            video.Push([1], 20, false);
+            video.Push([1], 21, false);
+            if (!Matches(0)) return "video restart reused a keyframe from the previous generation";
+            video.Push([1], 22, true);
+            video.Push([1], 23.5, false);
+            if (!Matches(1.5)) return "restarted video lost a fractional second";
+            for (int i = 24; i <= 60; i++) video.Push([1], i, i % 2 == 0);
+            if (vs.Flush() != DiskSpooler.FlushResult.Complete) return "video did not drain";
+            var retained = video.AvailableSeconds(vs, ads);
+            if (retained is < 16 or > 20 || !Matches(retained))
+                return $"segment pruning left {retained} seconds available";
+            video.Clear();
+            audio.Clear();
+            return null;
+        }
+        finally { TryDelete(dir); }
     }
 
     private static string? ReplaySnapshotsAcrossResets()
@@ -366,9 +434,10 @@ internal static class RingBufferSelfTest
         audio.Push([1], 4, true);
         if (video.OldestSeconds != 2 || video.RetainedBytes != mib / 2 || audio.RetainedBytes != 512)
             return "audio did not evict the oldest GOP";
+        if (video.AvailableSeconds(null, null) != 1) return "available history included an evicted GOP";
         video.Push(new byte[mib + 1], 5, false);
         video.Push([1], 6, false);
-        if (video.Count != 0 || video.RetainedBytes != 0)
+        if (video.Count != 0 || video.RetainedBytes != 0 || video.AvailableSeconds(null, null) != 0)
             return "video depends on an oversized packet";
         video.Push([2], 7, true);
         audio.Push(Rented(mib + 1), 1, 8, true);
@@ -1304,6 +1373,8 @@ internal static class RingBufferSelfTest
                     if (i == 300)
                         stuck.Set();
                     ring.Push(Rented(16), 16, i * 0.9, isKeyframe: i % 5 == 0);
+                    if (i == 100 && ring.AvailableSeconds(spool, null) != 90)
+                        error = "history omitted queued packets while the writer was stalled";
                     var from = (i * 0.9) - 30;
                     if (from < 0 || (i < 300 && ring.OldestSeconds > from))
                         continue;
