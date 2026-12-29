@@ -390,19 +390,11 @@ jobs:
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
           name: Clippy ${{ github.ref_name }} — Reliability and Maintenance
           body: |
-            - Windows keeps the graphics device, context and WinRT wrapper together when a recovery attempt fails. Partial replacements are released before retry.
-            - Linux timed recording (`--record`) starts keyboard listeners only with `--hotkeys`. Tray shortcuts, CLI commands and signals keep working.
-            - Self-tests now count passed, failed and skipped checks separately. A skipped release check stops packaging.
-            - The English and Russian guides explain how capture timestamps align audio and video and why offsets can vary by device.
-
-            ### Installation Options
-            - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
-            - **Portable archive (`Clippy-win-x64.zip`):** Standalone zero-install folder. Extract anywhere and launch `Clippy.exe`.
-            - **Linux (`Clippy-linux-x64.tar.gz`):** Native AOT build for Wayland (KDE Plasma, Niri) with PipeWire capture and NVENC. Unpack and run `install.sh` -- installs to `~/.local/share/Clippy` without sudo.
-
-            NVENC + Media Foundation work out of the box with no third-party dependencies (ffmpeg is not required).
-
-            Hotkeys: **F8** — 30 seconds, **F9** — 3 minutes.
-            Clips go to `clips/`, debug logs to `logs/`.
+            - Fixed graphics device resource ownership during failed Windows capture recovery.
+            - Fixed Linux timed recording starting keyboard listeners without --hotkeys.
+            - Improved self-test reporting with separate passed, failed and skipped results.
+            - Missing mandatory release-test prerequisites now prevent successful release verification.
+            - Clarified audio and video synchronization behavior in English and Russian documentation.
+            - Preserved existing recording optimizations, native tray functionality, Only RAM defaults, Hybrid support and configuration compatibility.
           draft: false
-          generate_release_notes: true
+          generate_release_notes: false
