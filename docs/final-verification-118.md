@@ -1,9 +1,10 @@
 # Clippy v1.18.0 final verification
 
-**NO-GO.** The [Windows crash investigation](#windows-crash-investigation)
-and hardware results below supersede the earlier gate assessments. The original
-verification used `075de93dd6a0e8146296a28a9c69664709599f1a`. All previous commits
-remain intact. Versioning and publication remain on hold.
+The [resource lifetime investigation](#windows-recording-resource-lifetime)
+supersedes the memory findings and gate assessments from earlier runs.
+The [Windows crash investigation](#windows-crash-investigation) covers the
+native tray fix and endurance evidence. The original verification used
+`075de93dd6a0e8146296a28a9c69664709599f1a`.
 
 ## Evidence scope
 
@@ -348,3 +349,145 @@ tray coverage, including rendering on supported builds, high contrast and
 navigation. Physical display and audio endpoint loss, controlled Windows A/V
 markers, live Linux PipeWire capture and cross-version upgrade and handoff
 remain unverified. No release package was produced.
+
+## Windows recording resource lifetime
+
+The follow-up to the 18-cycle diagnostic found two independent effects.
+Clippy retained the Windows Media Foundation AAC encoder across recording
+generations. Starting Windows Graphics Capture (WGC) also increased the
+per-process dedicated GPU counter, even in a process with no audio encoder.
+
+### Method
+
+Separate Native AOT test copies ran on Windows build 26300 with a GeForce
+GTX 1660 SUPER. Each case used a fresh process, five warm-up cycles and 30
+measured cycles. Samples were taken 600 ms after each shutdown. Component
+tests held resources for at least 350 ms from cycle start. The full recorder
+used WGC, Direct NVENC H.264, Only RAM and WASAPI loopback. Matched runs
+sampled recording at 1.8 s, then called the actual Pause and Resume paths.
+No forced collections, working set trims or process restarts between cycles.
+
+The table reports least-squares slopes of process private commit in MiB per
+cycle. Small slopes over 30 cycles include ordinary allocator and scheduling
+variation. The graphics controls did not use AAC.
+
+| Component | Before | After AAC fix |
+|---|---:|---:|
+| Idle control | +0.02 | |
+| D3D11 device and immediate context | −0.003 | |
+| Device, texture and view | +0.09 | |
+| WinRT device wrapper | +0.07 | |
+| Capture item alone | +0.01 | |
+| Frame pool | +0.06 | |
+| Unstarted session | −0.04 | |
+| Session started without callbacks or frame acquisition | +0.05 | |
+| WGC with one acquired frame (600 ms minimum) | +0.21 | |
+| Direct NVENC open and close | +0.25 | |
+| Direct NVENC with synthetic frames | −0.01 | |
+| WASAPI alone | +0.11 | |
+| AAC encoder without input | +0.64 | +0.08 |
+| WASAPI and AAC without video | +9.30 | +0.06 |
+| Full recording, matched first 30 cycles | +8.56 | −0.02 |
+
+### Native ownership
+
+WASAPI with AAC alone grew from 68.02 to 338.30 MiB of private commit.
+The private working set grew from 64.34 to 333.69 MiB. With the fix the
+respective ranges from first to last sample were 13.43 to 15.57 MiB and
+9.35 to 12.10 MiB. Before the fix each streamed generation left two private
+regions with 7,077,888 and 1,298,432 committed bytes. All 35 pairs including
+warm-up remained after a further 15 s paused in the full recorder. The
+managed heap slope was only +0.011 MiB per cycle in that run.
+
+The previous code disposed the transform wrapper but left its activation
+object alive. [MFTEnumEx](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenumex)
+transfers the list and each activation reference to the caller.
+[IMFActivate](https://learn.microsoft.com/en-us/windows/win32/api/mfobjects/nf-mfobjects-imfactivate-shutdownobject)
+also requires shutdown of the activated object. The encoder now owns the
+successful activation through worker shutdown, including a slow drain.
+Failed candidates and unused entries are released, the original array is
+freed, and selected and rejected media types are disposed. The regression
+test detected the retained activation on the old path. It checks release,
+continuous timestamps, tone onset and refusal of late packets over 30 real
+AAC generations.
+
+In the matched post-fix run all 69 completed measurements showed one pair
+while live and none after Pause. The test stopped when its fixed 1.8 s
+assertion saw Buffering with 80 audio packets and no video on cycle 70.
+This was a test failure and gives no evidence about when that frame would
+have arrived. A separate 100-cycle run allowed 3.5 s before checking both
+producers and paused for an additional 60 s at the end.
+
+### Full stress run and counter validation
+
+All 105 sessions including warm-up reached Recording with video and audio.
+Each new recording advanced the generation by two across Pause and Resume.
+The previously retained pair appeared exactly once in all 100 live samples
+and zero times in all paused and settling samples. The rings held 0.67–2.13
+MiB live. Replay and packet pool byte counts were zero on every pause.
+The recorder shut down cleanly.
+
+| Metric, MiB unless noted | First pause | Pause 100 | After another 60 s |
+|---|---:|---:|---:|
+| Private commit | 175.96 | 192.18 | 36.04 |
+| Private working set | 66.23 | 80.81 | 23.25 |
+| Estimated managed heap | 7.18 | 7.30 | 5.01 |
+| Process handles / threads | 551 / 26 | 570 / 22 | 445 / 9 |
+| DXGI local / non-local | 32.17 / 8.17 | 23.73 / 8.17 | 0 / 0 |
+| Process dedicated counter | 126.04 | 961.39 | 885.94 |
+| Adapter dedicated / shared | 2421.54 / 184.42 | 2502.73 / 201.01 | 2321.87 / 257.14 |
+
+Private commit varied from 147.35 to 241.96 MiB. Its slope was +0.17 MiB
+per cycle over 100 cycles and −0.28 over the last 50. Total working set
+ranged from 102.24 to 140.48 MiB and settled at 57.61 MiB. The managed heap
+stayed between 4.50 and 10.28 MiB. These measurements support bounded
+usage in the tested workload. The exact owner of every transient allocation
+was not measured.
+
+The meter matched the D3D11 adapter LUID to DXGI node 0 and to the process
+and adapter performance counters on physical adapter 0. WGC start alone,
+without acquiring a frame, took the process dedicated counter from 8.44 to
+143.44 MiB with zero DXGI usage after each stop. The D3D11 and NVENC
+controls did not reproduce this. In the full run the process counter grew
+by 8.48 MiB per cycle. Its settled value was exactly 105 × 8.4375 MiB
+despite zero DXGI usage and lower total dedicated adapter usage than at
+the first pause. Adapter totals include other activity.
+
+The excess is consistent with per-process accounting drift associated with
+WGC start. There was no matching sustained increase in resident GPU usage.
+[Microsoft documents a similar counter issue](https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/gpu-process-memory-counters-report-wrong-value).
+The test cannot attribute the discrepancy to a particular Windows or driver
+implementation. It does establish that the private commit leak occurred
+independently, even with no graphics device in the audio path.
+
+With one frame acquired per session, the WGC-only process counter increased
+by exactly 8.4375 MiB per cycle, finishing at 295.31 MiB for 35 starts.
+Private commit settled to 19.65 MiB and both DXGI segments to zero. The
+D3D11 debug layer and VMMap were unavailable. No driver change or
+system-wide tracing was needed.
+
+### Recording and regression checks after the fix
+
+The Windows Native AOT build passed 140 checks across seven suites, including
+the 30 AAC generations and 500 native HMENU lifetimes. GDI stayed at zero
+and USER at one. The native theme fallback and menu state checks ran without
+automating the desktop. Visual popup navigation, forced themes and a real
+high-contrast desktop remain unverified.
+
+An isolated recorder used the existing paced PCM tone source in place of
+WASAPI, with real WGC, Direct NVENC, Media Foundation and MP4 output.
+H.264 Only RAM and HEVC Hybrid each produced a startup export and two
+post-Resume exports. In both cases the first save paused after snapshot
+validation and before writing. All six MP4s fully decoded with initial
+keyframes, zero starts, strictly increasing PTS and DTS, contiguous AAC
+and the four expected frequencies. No partials remained. The capture
+clocks excluded pre-Resume packets on all four resumed saves.
+
+The first audible sample above the test threshold occurred at 11.45 and
+61.44 ms on startup and 6.25–18.63 ms after Resume, within 10 ms of the
+audio packet offset from video. Maximum absolute end skew was 79.68 ms.
+This checks recorder timing independently of physical endpoint latency.
+All six files were removed after validation. The separate 100-cycle run
+used actual WASAPI. The earlier codec and storage matrix, 23 decodes and
+hour-long recording stand because the fix only changes AAC ownership
+and teardown.
