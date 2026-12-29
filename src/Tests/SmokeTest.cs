@@ -13,20 +13,18 @@ internal static class SmokeTest
 {
     public static int Run()
     {
-        int failures = 0;
-        failures += Check("DXGI: adapters + outputs", Dxgi);
-        failures += Check("D3D11: hardware device", D3D11Device);
-        failures += Check("WASAPI: endpoints + loopback recorder", Wasapi);
-        failures += Check("Media Foundation: startup/shutdown", MediaFoundation);
-        failures += Check("Tray icon: comes back when the taskbar is recreated", TrayIconReturns);
-        failures += Check("Export notification: winmm takes the embedded sounds", EmbeddedSounds);
-        failures += Check("Overlay: layout, fade and drawn pixels", () => Expect(NotificationCardSelfTest.Run(), 0, "failed card checks"));
-        failures += Check("Audio: the timeline stays on the capture clock", () => Expect(AudioTimelineSelfTest.Run(), 0, "failed timeline checks"));
-        failures += Check("Config, quota, logs and updates", () => Expect(ConfigSelfTest.Run(), 0, "failed checks"));
-        failures += Check("Windows: everything that needs no device", () => Expect(RunWithoutDevices(), 0, "failed checks"));
-
-        Console.WriteLine(failures == 0 ? "SMOKE: OK" : $"SMOKE: FAILED ({failures})");
-        return failures;
+        var results = new SelfTestResults();
+        results.Check("DXGI: adapters + outputs", Dxgi);
+        results.Check("D3D11: hardware device", D3D11Device);
+        results.Check("WASAPI: endpoints + loopback recorder", Wasapi);
+        results.Check("Media Foundation: startup/shutdown", MediaFoundation);
+        results.Check("Tray icon: comes back when the taskbar is recreated", TrayIconReturns);
+        results.Check("Export notification: winmm takes the embedded sounds", EmbeddedSounds);
+        NotificationCardSelfTest.RunChecks(results);
+        AudioTimelineSelfTest.RunChecks(results);
+        ConfigSelfTest.WithOwnLogs(() => ConfigSelfTest.RunChecks(results));
+        RunWindowsChecks(results);
+        return results.Finish("SMOKE");
     }
 
     /// <summary>
@@ -35,24 +33,28 @@ internal static class SmokeTest
     /// </summary>
     public static int RunWithoutDevices()
     {
-        int failures = 0;
+        var results = new SelfTestResults();
+        RunWindowsChecks(results);
+        return results.Finish("WINDOWS");
+    }
+
+    private static void RunWindowsChecks(SelfTestResults results)
+    {
         ConfigSelfTest.WithOwnLogs(() =>
         {
-            failures += Check("Notification: supported styles and fallback", NotificationTypes);
-            failures += Check("Tray menu: Windows theme selection and native fallback", TrayMenuTheme);
-            failures += WindowsMenuLifetime.Run();
-            failures += Check("Export notification: custom sound path resolution", CustomSoundPath);
-            failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
-            failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
-            failures += Check("Recovery: detect missing video output even with a live encoder", VideoOutputProgress);
-            failures += Check("Recovery: failed D3D11 replacement keeps a coherent device set", ScreenCapture.WindowsDeviceSelfTest.Run);
-            failures += Check("Recording: pause releases both encoders and resumes with fresh replay", ScreenCapture.WindowsPauseSelfTest.Run);
-            failures += Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
-            failures += Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
+            results.Check("Notification: supported styles and fallback", NotificationTypes);
+            results.Check("Tray menu: Windows theme selection and native fallback", TrayMenuTheme);
+            WindowsMenuLifetime.Run(results);
+            results.Check("Export notification: custom sound path resolution", CustomSoundPath);
+            results.Check("Folder picker: runs on an STA thread", FolderPickerApartment);
+            results.Check("Update: waits for the clip being written", UpdateWaitsForExport);
+            results.Check("Recovery: detect missing video output even with a live encoder", VideoOutputProgress);
+            results.Check("Recovery: failed D3D11 replacement keeps a coherent device set", ScreenCapture.WindowsDeviceSelfTest.Run);
+            results.Check("Recording: pause releases both encoders and resumes with fresh replay", ScreenCapture.WindowsPauseSelfTest.Run);
+            results.Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
+            results.Check("Audio: Media Foundation AAC generations drain and release", AudioPipelineSelfTest.RunAac);
+            results.Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
         });
-
-        Console.WriteLine(failures == 0 ? "WINDOWS SELFTEST: OK" : $"WINDOWS SELFTEST: FAILED ({failures})");
-        return failures;
     }
 
     private static void TrayMenuTheme()
@@ -82,21 +84,6 @@ internal static class SmokeTest
                 using var scope = WindowsMenuTheme.Apply(theme);
                 if (scope is not null) throw new InvalidOperationException("Unexpected theme override");
             }
-        }
-    }
-
-    private static int Check(string name, Action action)
-    {
-        try
-        {
-            action();
-            Console.WriteLine($"[ OK ] {name}");
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
-            return 1;
         }
     }
 
@@ -168,10 +155,7 @@ private static void FolderPickerApartment()
     {
         using var tray = new TrayIcon(new ClippyConfig(), Path.GetTempPath, () => { });
         if (!tray.Start())
-        {
-            Console.WriteLine("       skipped: this session has no taskbar to put an icon in");
-            return;
-        }
+            throw new SelfTestSkippedException("this session has no taskbar to put an icon in");
 
         if (!tray.HasIconAfterTaskbarCreatedForTest(iconLost: true))
             throw new InvalidOperationException("the icon was not added again after TaskbarCreated");

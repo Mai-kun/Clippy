@@ -8,7 +8,8 @@ namespace Clippy;
 /// <summary>Exercise native menu ownership without starting a tray thread or displaying a popup.</summary>
 internal static class WindowsMenuLifetime
 {
-    internal static int Run() => ConfigSelfTest.Check("Tray: destroying menus releases USER and GDI objects", Measure);
+    internal static void Run(SelfTestResults results) =>
+        results.Check("Tray: destroying menus releases USER and GDI objects", Measure);
 
     private static void Measure()
     {

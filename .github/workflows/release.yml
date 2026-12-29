@@ -102,6 +102,8 @@ jobs:
       # rearranging underneath them. ffprobe comes from the runner's PATH (the FFmpeg step above), so
       # nothing here has to preserve a copy.
       - name: Verify the selftests
+        env:
+          CLIPPY_REQUIRE_ALL_TESTS: '1'
         shell: pwsh
         run: |
           # A green build that cannot write an MP4 is not a release. These run against the
@@ -290,6 +292,8 @@ jobs:
              publish-linux/
 
       - name: Verify the selftests
+        env:
+          CLIPPY_REQUIRE_ALL_TESTS: '1'
         run: |
           test -x publish-linux/Clippy || { echo "publish-linux/Clippy is missing"; exit 1; }
           # The same selftests the Windows binary passes: they run against the published

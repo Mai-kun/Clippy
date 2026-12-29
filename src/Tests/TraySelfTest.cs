@@ -11,30 +11,28 @@ namespace Clippy;
 /// </summary>
 internal static class TraySelfTest
 {
-    internal static int RunChecks()
+    internal static void RunChecks(SelfTestResults results)
     {
-        var failures = 0;
-        failures += Check("Tray: every key and bitrate offered is one the config accepts", Choices);
-        failures += Check("Tray: only decodable history is offered", RecordingLabels);
-        failures += Check("Tray: a key that saves the other clip is refused", TakenKeys);
-        failures += Check("Tray: a storage limit names what it deletes", LimitTexts);
-        failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
-        failures += Check("Tray: replay storage changes on Restart and a pending change can be cancelled", ReplayStorage);
-        failures += Check("Tray: only encoders that can run are offered", Encoders);
-        failures += Check("Tray: a clip can be saved from the menu", SaveRows);
-        failures += Check("Tray: the last clip is the newest one", LastClip);
-        failures += Check("Tray: an update is announced once and stays in the menu", UpdateRow);
+        results.Check("Tray: every key and bitrate offered is one the config accepts", Choices);
+        results.Check("Tray: only decodable history is offered", RecordingLabels);
+        results.Check("Tray: a key that saves the other clip is refused", TakenKeys);
+        results.Check("Tray: a storage limit names what it deletes", LimitTexts);
+        results.Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
+        results.Check("Tray: replay storage changes on Restart and a pending change can be cancelled", ReplayStorage);
+        results.Check("Tray: only encoders that can run are offered", Encoders);
+        results.Check("Tray: a clip can be saved from the menu", SaveRows);
+        results.Check("Tray: the last clip is the newest one", LastClip);
+        results.Check("Tray: an update is announced once and stays in the menu", UpdateRow);
 #if WINDOWS
-        failures += Check("Tray: native groups and recording actions follow the recorder", WindowsMenu);
+        results.Check("Tray: native groups and recording actions follow the recorder", WindowsMenu);
 #endif
 #if LINUX
-        failures += Check("Tray: grouped desktop settings", LinuxGroups);
-        failures += Check("Tray: live recording state", LinuxRecordingMenu);
-        failures += Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
-        failures += Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
-        failures += Check("Tray: the folder dialog asks for a folder and can be cancelled", FolderDialog);
+        results.Check("Tray: grouped desktop settings", LinuxGroups);
+        results.Check("Tray: live recording state", LinuxRecordingMenu);
+        results.Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
+        results.Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
+        results.Check("Tray: the folder dialog asks for a folder and can be cancelled", FolderDialog);
 #endif
-        return failures;
     }
 
     private static void RecordingLabels()
@@ -177,10 +175,7 @@ internal static class TraySelfTest
         Expect(FfmpegLocator.IsIn(programs, null), true, "ffmpeg is found next to the program");
 
         if (File.Exists(Path.Combine(AppContext.BaseDirectory, name)))
-        {
-            Console.WriteLine($"       skipped the menu without ffmpeg: {name} is next to the program");
-            return;
-        }
+            throw new SelfTestSkippedException($"cannot test the menu without ffmpeg, {name} is next to the program");
 
         // The encoder and codec rows: * is the mark, - is grey.
         string Menu(string encoder)

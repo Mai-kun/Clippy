@@ -24,19 +24,18 @@ internal static class AudioPipelineSelfTest
     /// </summary>
     private static readonly bool HasAacEncoder = File.Exists(Path.Combine(Environment.SystemDirectory, "mfaacenc.dll"));
 
+    public static void RunAac()
+    {
+        if (!HasAacEncoder)
+            throw new SelfTestSkippedException("this Windows has no Media Foundation AAC encoder");
+        EncoderGaps();
+        EncoderOverflow();
+        RetireEncoder();
+        ReplacedPair();
+    }
+
     public static void Run()
     {
-        if (HasAacEncoder)
-        {
-            EncoderGaps();
-            EncoderOverflow();
-            RetireEncoder();
-            ReplacedPair();
-        }
-        else
-        {
-            Console.WriteLine("[SKIP] audio encoder: this Windows has no Media Foundation");
-        }
         PacketPeaks();
         LimiterLevels();
         GainChanges();

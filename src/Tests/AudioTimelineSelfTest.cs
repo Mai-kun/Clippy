@@ -11,34 +11,23 @@ internal static class AudioTimelineSelfTest
 
     public static int Run()
     {
-        var failures = 0;
-#if WINDOWS
-        failures += Check("timeline: gaps of 50 ms to 8 h keep every packet at its capture time", TimelineGaps);
-        failures += Check("timeline: losses add up to no shift", TimelineLoss);
-        failures += Check("timeline: a day of drift is corrected, jitter and bad stamps do nothing", TimelineClock);
-#else
-        failures += Check("clock: a day of drift is made up in steps nobody hears", ClockDrift);
-        failures += Check("clock: a hole in the sound is stepped over", ClockGap);
-        failures += Check("clock: a burst that was held up is not a hole", ClockHeldUpBurst);
-        failures += Check("clock: a restart anchors anew and never goes back", ClockRestart);
-#endif
-        Console.WriteLine(failures == 0 ? "AUDIO TIMELINE SELFTEST: OK" : $"AUDIO TIMELINE SELFTEST: FAILED ({failures})");
-        return failures;
+        var results = new SelfTestResults();
+        RunChecks(results);
+        return results.Finish("AUDIO TIMELINE");
     }
 
-    private static int Check(string name, Action test)
+    internal static void RunChecks(SelfTestResults results)
     {
-        try
-        {
-            test();
-            Console.WriteLine($"[ OK ] {name}");
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] {name}: {ex.Message}");
-            return 1;
-        }
+#if WINDOWS
+        results.Check("timeline: gaps of 50 ms to 8 h keep every packet at its capture time", TimelineGaps);
+        results.Check("timeline: losses add up to no shift", TimelineLoss);
+        results.Check("timeline: a day of drift is corrected, jitter and bad stamps do nothing", TimelineClock);
+#else
+        results.Check("clock: a day of drift is made up in steps nobody hears", ClockDrift);
+        results.Check("clock: a hole in the sound is stepped over", ClockGap);
+        results.Check("clock: a burst that was held up is not a hole", ClockHeldUpBurst);
+        results.Check("clock: a restart anchors anew and never goes back", ClockRestart);
+#endif
     }
 
     private static void Require(bool condition, string failure)

@@ -9,47 +9,35 @@ internal static class Mp4WriterSelfTest
 {
     public static int Run()
     {
-        var failures = 0;
-        // A Windows CI agent ships without ffmpeg or ffprobe, and the deep checks below shell out to
-        // ffprobe to read real PTS back out of the file. Without them those checks are not applicable,
-        // and reporting them as failures would mean a green build is impossible on a clean runner.
-        // The pure checks (box structure, size accounting, aligner rules) still run everywhere.
-        var deep = FfmpegLocator.ProbeAvailable;
-        if (!deep)
-            Console.WriteLine("[SKIP] ffprobe not found in PATH or app directory; " +
-                              "skipping deep PTS verification");
-
-        failures += Check("mp4: box structure is self-consistent", BoxStructureIsValid, always: true);
-        failures += Check("mp4: PTS match the capture clock", PtsMatchCaptureClock, deep);
-        failures += Check("mp4: mutation check (halved timestamps must fail)", PtsMutationIsCaught, deep);
-        failures += Check("mp4: two-track box structure", TwoTrackBoxStructure, always: true);
-        failures += Check("mp4: mdat size accounting", MdatSizeAccounting, always: true);
-        failures += Check("mp4: preflight uses the exact two-track file plus reserve and permits retry", ClipFreeSpace, always: true);
-        failures += Check("mp4: a clip past 4 GB or 71 minutes is refused, not broken", RefusesWhatDoesNotFit, always: true);
-        failures += Check("mp4: both tracks survive in one file", BothTracksSurvive, deep);
-        failures += Check("mp4: audio PTS match the capture clock", AudioPtsMatch, deep);
-        failures += Check("mp4: audio mutation check (halved timestamps must fail)", AudioMutationIsCaught, deep);
-    failures += Check("mp4: both tracks share one zero when video starts late", SharedZeroVideoLate, always: true);
-    failures += Check("mp4: both tracks share one zero when audio starts late", SharedZeroAudioLate, always: true);
-    failures += Check("mp4: mutation check (no shared zero must fail)", SharedZeroMutationIsCaught, always: true);
-    failures += Check("mp4: HEVC writes hvc1 with a complete hvcC record", HevcSampleEntryAndConfig, always: true);
-    failures += Check("mp4: avcC of a High profile stream is complete", AvcConfigIsComplete, always: true);
-    failures += Check("mp4: ffprobe reads the HEVC track back as hevc", HevcProbeReadsHevc);
-    failures += Check("mp4: stss lists exactly the keyframes", KeyframeTableIsExact, always: true);
-    failures += Check("mp4: esds declares AAC-LC with the fixture's layout", AudioConfigIsLc, always: true);
-    failures += Check("mp4: ffprobe sees AAC-LC and the real keyframes", ProbeSeesLcAndKeyframes);
-        return failures + ClipBuilderSelfTest.Run();
+        var results = new SelfTestResults();
+        results.Check("mp4: box structure is self-consistent", BoxStructureIsValid);
+        results.Check("mp4: PTS match the capture clock", PtsMatchCaptureClock);
+        results.Check("mp4: mutation check (halved timestamps must fail)", PtsMutationIsCaught);
+        results.Check("mp4: two-track box structure", TwoTrackBoxStructure);
+        results.Check("mp4: mdat size accounting", MdatSizeAccounting);
+        results.Check("mp4: preflight uses the exact two-track file plus reserve and permits retry", ClipFreeSpace);
+        results.Check("mp4: a clip past 4 GB or 71 minutes is refused, not broken", RefusesWhatDoesNotFit);
+        results.Check("mp4: both tracks survive in one file", BothTracksSurvive);
+        results.Check("mp4: audio PTS match the capture clock", AudioPtsMatch);
+        results.Check("mp4: audio mutation check (halved timestamps must fail)", AudioMutationIsCaught);
+        results.Check("mp4: both tracks share one zero when video starts late", SharedZeroVideoLate);
+        results.Check("mp4: both tracks share one zero when audio starts late", SharedZeroAudioLate);
+        results.Check("mp4: mutation check (no shared zero must fail)", SharedZeroMutationIsCaught);
+        results.Check("mp4: HEVC writes hvc1 with a complete hvcC record", HevcSampleEntryAndConfig);
+        results.Check("mp4: avcC of a High profile stream is complete", AvcConfigIsComplete);
+        results.Check("mp4: ffprobe reads the HEVC track back as hevc", HevcProbeReadsHevc);
+        results.Check("mp4: stss lists exactly the keyframes", KeyframeTableIsExact);
+        results.Check("mp4: esds declares AAC-LC with the fixture's layout", AudioConfigIsLc);
+        results.Check("mp4: ffprobe sees AAC-LC and the real keyframes", ProbeSeesLcAndKeyframes);
+        ClipBuilderSelfTest.Run(results);
+        return results.Finish("MP4");
     }
 
-    /// <summary>
-    /// Runs ffprobe and returns its stdout, or null when ffprobe cannot be launched at all.
-    ///
-    /// The null return is what makes the SKIP path reachable: ProbeAvailable checks once up front,
-    /// but PATH can still be broken per-call, and an unhandled Win32Exception here would surface as
-    /// an opaque process failure instead of a test result.
-    /// </summary>
-    private static string? RunProbe(IEnumerable<string> arguments)
+    private static string RunProbe(IEnumerable<string> arguments)
     {
+        if (!FfmpegLocator.ProbeAvailable)
+            throw new SelfTestSkippedException("ffprobe is missing or cannot be started");
+
         var startInfo = new System.Diagnostics.ProcessStartInfo
         {
             FileName = FfmpegLocator.ProbeExecutable,
@@ -60,17 +48,24 @@ internal static class Mp4WriterSelfTest
         foreach (var argument in arguments)
             startInfo.ArgumentList.Add(argument);
 
+        System.Diagnostics.Process process;
         try
         {
-            using var process = System.Diagnostics.Process.Start(startInfo)!;
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            return output;
+            process = System.Diagnostics.Process.Start(startInfo)
+                ?? throw new SelfTestSkippedException("ffprobe could not be started");
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
-            Console.WriteLine($"[SKIP] ffprobe could not be started ({ex.GetType().Name}: {ex.Message})");
-            return null;
+            throw new SelfTestSkippedException($"ffprobe could not be started ({ex.Message})");
+        }
+
+        using (process)
+        {
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException($"ffprobe exited with code {process.ExitCode}");
+            return output;
         }
     }
 
@@ -182,38 +177,6 @@ internal static class Mp4WriterSelfTest
         }
 
         return null;
-    }
-
-    /// <param name="always">
-    /// False for the checks that need ffprobe. They are skipped rather than failed when it is absent:
-    /// a missing tool means the property went unverified, which is a different statement from it being
-    /// wrong, and failing would make a correct build look broken on any machine without ffmpeg.
-    /// </param>
-    private static int Check(string name, Func<string?> test, bool always = false)
-    {
-        if (!always && !FfmpegLocator.ProbeAvailable)
-        {
-            Console.WriteLine($"[SKIP] {name}");
-            return 0;
-        }
-
-        try
-        {
-            var error = test();
-            if (error is null)
-            {
-                Console.WriteLine($"[ OK ] {name}");
-                return 0;
-            }
-
-            Console.WriteLine($"[FAIL] {name}: {error}");
-            return 1;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
-            return 1;
-        }
     }
 
     private static string TypeName(int type) => type switch
@@ -395,7 +358,7 @@ internal static class Mp4WriterSelfTest
         foreach (var track in new[] { "v:0", "a:0" })
         {
             var duration = ReadDuration(path, track);
-            if (duration <= 0)
+            if (!double.IsFinite(duration) || duration <= 0)
                 return $"track {track} reports duration {duration} instead of a real value";
         }
 
@@ -412,7 +375,7 @@ internal static class Mp4WriterSelfTest
         var actual = ReadPacketTimes(path, "a:0");
         var audioFrames = SplitAdts(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "mp4-selftest-audio.aac")));
         if (actual.Count != audioFrames.Count)
-            return $"ffprobe reports {actual.Count} audio packets, expected {audioFrames.Count}";
+            throw new InvalidDataException($"ffprobe reports {actual.Count} audio packets, expected {audioFrames.Count}");
 
         var sampleRate = 44100.0; // read from the fixture ADTS header via ffprobe, not assumed
         var perFrame = 1024.0 / sampleRate;
@@ -444,8 +407,7 @@ internal static class Mp4WriterSelfTest
         if (error is null)
             return "halving the audio timestamps still passed: the audio PTS check is not comparing";
 
-        BothTracksSurvive();
-        return null;
+        return AudioPtsMatch();
     }
 
     private static List<byte[]> SplitAdts(byte[] data)
@@ -463,13 +425,12 @@ internal static class Mp4WriterSelfTest
             "-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time",
             "-of", "csv=p=0", path,
         });
-        if (output is null)
-            return [];
 
         return output.Split(['\n', '\r'], StringSplitOptions.RemoveEmptyEntries)
             .Select(line => line.Trim().TrimEnd(','))
-            .Where(line => double.TryParse(line, System.Globalization.CultureInfo.InvariantCulture, out _))
-            .Select(line => double.Parse(line, System.Globalization.CultureInfo.InvariantCulture))
+            .Select(line => double.TryParse(line, System.Globalization.CultureInfo.InvariantCulture, out var time) && double.IsFinite(time)
+                ? time
+                : throw new InvalidDataException($"invalid ffprobe timestamp '{line}'"))
             .ToList();
     }
 
@@ -480,8 +441,6 @@ internal static class Mp4WriterSelfTest
             "-v", "error", "-select_streams", stream, "-show_entries", "stream=duration",
             "-of", "csv=p=0", path,
         });
-        if (output is null)
-            return -1;
 
         var text = output.Trim().TrimEnd(',');
         return double.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : -1;
@@ -758,8 +717,6 @@ internal static class Mp4WriterSelfTest
 
         var profile = RunProbe(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=profile", "-of", "csv=p=0", path]);
         var flags = RunProbe(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=flags", "-of", "csv=p=0", path]);
-        if (profile is null || flags is null)
-            return "ffprobe could not be started";
         if (profile.Trim() != "LC")
             return $"ffprobe reports the audio profile as '{profile.Trim()}', expected LC";
 
@@ -775,8 +732,6 @@ internal static class Mp4WriterSelfTest
 
         var probe = RunProbe(["-v", "error", "-select_streams", "v:0", "-show_entries",
             "stream=codec_name,codec_tag_string,profile,width,height", "-of", "default=nw=1", path]);
-        if (probe is null)
-            return "ffprobe could not be started";
 
         var text = probe.Trim().Replace('\n', ' ');
         if (!text.Contains("codec_name=hevc"))
@@ -813,9 +768,9 @@ internal static class Mp4WriterSelfTest
         // The real check: read the timestamps back and compare against the values we handed in.
         // Without this the test only asserted that a file could be written, which is exactly the
         // "green because the test is broken" trap.
-        var actual = ReadPacketTimes(outPath);
+        var actual = ReadPacketTimes(outPath, "v:0");
         if (actual.Count != samples.Count)
-            return $"ffprobe reports {actual.Count} packets, expected {samples.Count}";
+            throw new InvalidDataException($"ffprobe reports {actual.Count} packets, expected {samples.Count}");
 
         var worst = 0.0;
         for (var i = 0; i < samples.Count; i++)
@@ -833,23 +788,6 @@ internal static class Mp4WriterSelfTest
 
     /// <summary>Set by the mutation check: halves every timestamp, so a correct comparison must fail.</summary>
     internal static bool HalveDeltasForTest;
-
-    private static List<double> ReadPacketTimes(string path)
-    {
-        var output = RunProbe(new[]
-        {
-            "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
-            "-of", "csv=p=0", path,
-        });
-        if (output is null)
-            return [];
-
-        return output.Split(['\n', '\r'], StringSplitOptions.RemoveEmptyEntries)
-            .Select(line => line.Trim().TrimEnd(','))
-            .Where(line => double.TryParse(line, System.Globalization.CultureInfo.InvariantCulture, out _))
-            .Select(line => double.Parse(line, System.Globalization.CultureInfo.InvariantCulture))
-            .ToList();
-    }
 
     /// <summary>Proves the PTS comparison has teeth by corrupting the timestamps on purpose.</summary>
     private static string? PtsMutationIsCaught()
@@ -869,8 +807,7 @@ internal static class Mp4WriterSelfTest
             return "halving every timestamp still passed: the PTS comparison is not actually comparing";
 
         // Restore the good file so a later ffprobe run does not see the corrupted one.
-        PtsMatchCaptureClock();
-        return null;
+        return PtsMatchCaptureClock();
     }
 
     /// <summary>Splits an Annex B stream into per-access-unit NAL groups with their times.</summary>

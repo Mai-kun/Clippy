@@ -12,39 +12,28 @@ internal static class NotificationCardSelfTest
 
     public static int Run()
     {
-        var failures = 0;
-        failures += Check("Layout: the paddings are even with and without a bar, at every scale", Paddings);
-        failures += Check("Layout: a long message wraps instead of widening the card", LongMessage);
-        failures += Check("Layout: breaking a text loses and overflows nothing", Wrapping);
-        failures += Check("Fade: in, hold, out, gone", FadeLifecycle);
-        failures += Check("Fade: a new text in the middle of a fade ends up opaque", FadeInterrupted);
-        failures += Check("Update card: says what is new, not how to install", UpdateSummary);
-        failures += Check("Saved card: the length rounds to the nearest second", SavedCard);
-        failures += Check("Recorder cards: a recorder that saves nothing says so in Sound Only mode too", RecorderCards);
-        failures += Check("Sounds: a saved clip and a refused one have a whole one each", Sounds);
-#if WINDOWS
-        failures += Check("Windows: the toast and Sound Only show no card", OtherStyles);
-        failures += Check("Windows: the card lands in the corner of the monitor it was given", Placement);
-        failures += Check("Windows: border, paddings and bar as drawn", Pixels);
-        failures += Check("Windows: every card is opaque, whatever was shown before it", Sequence);
-#endif
-        Console.WriteLine(failures == 0 ? "CARD SELFTEST: OK" : $"CARD SELFTEST: FAILED ({failures})");
-        return failures;
+        var results = new SelfTestResults();
+        RunChecks(results);
+        return results.Finish("CARD");
     }
 
-    private static int Check(string name, Action test)
+    internal static void RunChecks(SelfTestResults results)
     {
-        try
-        {
-            test();
-            Console.WriteLine($"[ OK ] {name}");
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] {name}: {ex.Message}");
-            return 1;
-        }
+        results.Check("Layout: the paddings are even with and without a bar, at every scale", Paddings);
+        results.Check("Layout: a long message wraps instead of widening the card", LongMessage);
+        results.Check("Layout: breaking a text loses and overflows nothing", Wrapping);
+        results.Check("Fade: in, hold, out, gone", FadeLifecycle);
+        results.Check("Fade: a new text in the middle of a fade ends up opaque", FadeInterrupted);
+        results.Check("Update card: says what is new, not how to install", UpdateSummary);
+        results.Check("Saved card: the length rounds to the nearest second", SavedCard);
+        results.Check("Recorder cards: a recorder that saves nothing says so in Sound Only mode too", RecorderCards);
+        results.Check("Sounds: a saved clip and a refused one have a whole one each", Sounds);
+#if WINDOWS
+        results.Check("Windows: the toast and Sound Only show no card", OtherStyles);
+        results.Check("Windows: the card lands in the corner of the monitor it was given", Placement);
+        results.Check("Windows: border, paddings and bar as drawn", Pixels);
+        results.Check("Windows: every card is opaque, whatever was shown before it", Sequence);
+#endif
     }
 
     private static void Expect<T>(T actual, T expected, string label)

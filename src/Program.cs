@@ -92,8 +92,7 @@ if (args.Contains("--test-linux"))
 #if LINUX
     return Clippy.LinuxSelfTest.Run();
 #else
-    Console.WriteLine("Linux-only test.");
-    return 0;
+    return SelfTestResults.Unsupported("LINUX", "Linux-only test.");
 #endif
 }
 
@@ -102,8 +101,7 @@ if (args.Contains("--test-windows"))
 #if WINDOWS
     return Clippy.SmokeTest.RunWithoutDevices();
 #else
-    Console.WriteLine("Windows-only test.");
-    return 0;
+    return SelfTestResults.Unsupported("WINDOWS", "Windows-only test.");
 #endif
 }
 

@@ -14,57 +14,42 @@ internal static partial class LinuxSelfTest
 {
     public static int Run()
     {
-        var failures = 0;
-        failures += Check("devices: a stalled probe cannot hold a restart lock", () =>
+        var results = new SelfTestResults();
+        results.Check("devices: a stalled probe cannot hold a restart lock", () =>
         {
             var clock = Stopwatch.StartNew();
             if (LinuxProcess.Probe("/bin/sleep", ["10"], 100) is not null || clock.Elapsed.TotalSeconds > 5)
                 return "Probe ignored its deadline";
             return LinuxProcess.Probe("/bin/echo", ["two words"])?.Trim() == "two words" ? null : "Lost probe output";
         });
-        failures += Check("supervisor: a first build that fails is tried again", FailedFirstBuildIsRetried);
-        failures += Check("supervisor: a caller with a fallback gets its answer at once", FailedFirstBuildIsFinal);
-        failures += Check("dbus: a slow handshake is waited for, a dead one is given up", BusHandshake);
-        failures += Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
-        failures += Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
-        failures += Check("portal: the lock screen is recognised", LockScreen);
-        failures += Check("tray: a panel that reads one property at a time gets its value", TrayProperties);
-        failures += Check("ipc: clients of this and of an earlier version reach each other's recorder", CommandSocket);
-        failures += Check("hotkeys: timed recording only starts key listeners with --hotkeys and always accepts IPC", LinuxRecorder.CheckHotkeyModes);
-        failures += Check("hotkeys: the portal's shortcuts save clips, and come back with a new portal", PortalKeys);
-        failures += Check("hotkeys: SIGUSR1 and SIGUSR2 save a clip on an ordinary thread", SignalsSaveClips);
-        failures += Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
-        failures += Check("overlay: a card is shown, also after the X server was started again", OverlayCard);
-        failures += Check("sound: only the copy of the built-in one is deleted after playing", SoundFiles);
-        failures += Check("video: the encoders on the CPU give a picture back at once", SoftwareEncodersKeepUp);
-        failures += Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
-        failures += Check("video: a resolution change during a Hybrid read invalidates the snapshot", SnapshotDuringRecovery);
-        failures += Check("video: rejected RAM snapshot releases its borrowed range", StaleRamSnapshot);
-        failures += Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
-        failures += Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
-        failures += Check("export: Pause during a Hybrid read refuses the pending HEVC save", LinuxRecorder.CheckPendingExport);
-        failures += Check("export: a blocked destination reports the I/O error and allows retry", LinuxRecorder.CheckExportFailure);
-        failures += Check("export: HEVC snapshots survive Pause and publish the original tracks", LinuxRecorder.CheckAcceptedExport);
-        failures += Check("hotkeys: debounce answers never cross pause or resume", HotkeyGeneration);
-        failures += Check("shutdown: no final write while an export is still running", BusyExport);
+        results.Check("supervisor: a first build that fails is tried again", FailedFirstBuildIsRetried);
+        results.Check("supervisor: a caller with a fallback gets its answer at once", FailedFirstBuildIsFinal);
+        results.Check("dbus: a slow handshake is waited for, a dead one is given up", BusHandshake);
+        results.Check("dbus: closing the connection ends a wait on it", BusCloseEndsWait);
+        results.Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
+        results.Check("portal: the lock screen is recognised", LockScreen);
+        results.Check("tray: a panel that reads one property at a time gets its value", TrayProperties);
+        results.Check("ipc: clients of this and of an earlier version reach each other's recorder", CommandSocket);
+        results.Check("hotkeys: timed recording only starts key listeners with --hotkeys and always accepts IPC", LinuxRecorder.CheckHotkeyModes);
+        results.Check("hotkeys: the portal's shortcuts save clips, and come back with a new portal", PortalKeys);
+        results.Check("hotkeys: SIGUSR1 and SIGUSR2 save a clip on an ordinary thread", SignalsSaveClips);
+        results.Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
+        results.Check("overlay: a card is shown, also after the X server was started again", OverlayCard);
+        results.Check("sound: only the copy of the built-in one is deleted after playing", SoundFiles);
+        results.Check("video: libx264 gives a picture back at once", () => SoftwareEncoderKeepsUp("libx264", false));
+        results.Check("video: libx265 gives a picture back at once", () => SoftwareEncoderKeepsUp("libx265", true));
+        results.Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
+        results.Check("video: a resolution change during a Hybrid read invalidates the snapshot", SnapshotDuringRecovery);
+        results.Check("video: rejected RAM snapshot releases its borrowed range", StaleRamSnapshot);
+        results.Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
+        results.Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
+        results.Check("export: Pause during a Hybrid read refuses the pending HEVC save", LinuxRecorder.CheckPendingExport);
+        results.Check("export: a blocked destination reports the I/O error and allows retry", LinuxRecorder.CheckExportFailure);
+        results.Check("export: HEVC snapshots survive Pause and publish the original tracks", LinuxRecorder.CheckAcceptedExport);
+        results.Check("hotkeys: debounce answers never cross pause or resume", HotkeyGeneration);
+        results.Check("shutdown: no final write while an export is still running", BusyExport);
 
-        Console.WriteLine(failures == 0 ? "LINUX SELFTEST: OK" : $"LINUX SELFTEST: FAILED ({failures})");
-        return failures;
-    }
-
-    private static int Check(string name, Func<string?> test)
-    {
-        try
-        {
-            var error = test();
-            Console.WriteLine(error is null ? $"[ OK ] {name}" : $"[FAIL] {name}: {error}");
-            return error is null ? 0 : 1;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
-            return 1;
-        }
+        return results.Finish("LINUX");
     }
 
     private static string? SnapshotDuringRecovery()
@@ -213,77 +198,73 @@ internal static partial class LinuxSelfTest
     /// A clip is cut from the pictures that have left the encoder, and a still screen has one picture a
     /// second: an encoder that keeps ten in hand is ten seconds behind.
     /// </summary>
-    private static string? SoftwareEncodersKeepUp()
+    private static string? SoftwareEncoderKeepsUp(string encoder, bool hevc)
     {
         const int width = 640, height = 360, pictures = 30;
         // Two in the encoder, and the newest one in the parser, which cannot tell yet that it is whole.
         const int expected = pictures - 3;
-        foreach (var (encoder, hevc) in new[] { ("libx264", false), ("libx265", true) })
+        Process ffmpeg;
+        try
         {
-            Process ffmpeg;
+            ffmpeg = Process.Start(new ProcessStartInfo(FfmpegLocator.Executable,
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{width}x{height}", "-framerate", "60", "-i", "pipe:0",
+                .. FfmpegArguments.Codec(encoder, 6), .. FfmpegArguments.KeyframeEverySecond, "-vf", FfmpegArguments.ToYuv,
+                "-f", hevc ? "hevc" : "h264", "pipe:1",
+            ])
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            })!;
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            throw new SelfTestSkippedException($"ffmpeg could not be started ({ex.Message})");
+        }
+
+        using (ffmpeg)
+        {
+            var errors = ffmpeg.StandardError.ReadToEndAsync();
+            var got = 0;
+            var reader = Task.Run(() =>
+            {
+                var parser = new AnnexBParser(hevc);
+                var buffer = new byte[8 * 1024];
+                while (ffmpeg.StandardOutput.BaseStream.Read(buffer) is > 0 and var read)
+                {
+                    parser.Append(buffer.AsSpan(0, read), 0, (nal, _, _) =>
+                    {
+                        if (AnnexBParser.IsPicture(nal, hevc))
+                            Interlocked.Increment(ref got);
+                    });
+                }
+            });
             try
             {
-                ffmpeg = Process.Start(new ProcessStartInfo(FfmpegLocator.Executable,
-                [
-                    "-hide_banner", "-loglevel", "error",
-                    "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{width}x{height}", "-framerate", "60", "-i", "pipe:0",
-                    .. FfmpegArguments.Codec(encoder, 6), .. FfmpegArguments.KeyframeEverySecond, "-vf", FfmpegArguments.ToYuv,
-                    "-f", hevc ? "hevc" : "h264", "pipe:1",
-                ])
+                var picture = new byte[width * height * 4];
+                for (var i = 0; i < pictures; i++)
                 {
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                })!;
-            }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                Console.WriteLine("[SKIP] there is no ffmpeg here");
-                return null;
-            }
-
-            using (ffmpeg)
-            {
-                var errors = ffmpeg.StandardError.ReadToEndAsync();
-                var got = 0;
-                var reader = Task.Run(() =>
-                {
-                    var parser = new AnnexBParser(hevc);
-                    var buffer = new byte[8 * 1024];
-                    while (ffmpeg.StandardOutput.BaseStream.Read(buffer) is > 0 and var read)
-                    {
-                        parser.Append(buffer.AsSpan(0, read), 0, (nal, _, _) =>
-                        {
-                            if (AnnexBParser.IsPicture(nal, hevc))
-                                Interlocked.Increment(ref got);
-                        });
-                    }
-                });
-                try
-                {
-                    var picture = new byte[width * height * 4];
-                    for (var i = 0; i < pictures; i++)
-                    {
-                        Array.Fill(picture, (byte)(i * 8));
-                        ffmpeg.StandardInput.BaseStream.Write(picture);
-                    }
-                    ffmpeg.StandardInput.BaseStream.Flush();
+                    Array.Fill(picture, (byte)(i * 8));
+                    ffmpeg.StandardInput.BaseStream.Write(picture);
                 }
-                catch (IOException)
-                {
-                    // It has ended, and its own words say more than this exception.
-                }
-                SpinWait.SpinUntil(() => Volatile.Read(ref got) >= expected || ffmpeg.HasExited, 10_000);
-                var ended = ffmpeg.HasExited;
-                ffmpeg.Kill();
-                reader.Wait();
-                if (ended && errors.Result.Contains("Unknown encoder"))
-                    Console.WriteLine($"[SKIP] this ffmpeg has no {encoder}");
-                else if (ended)
-                    return $"{encoder} ended: {errors.Result.Trim()}";
-                else if (got < expected)
-                    return $"{encoder} gave back {got} of {pictures} pictures";
+                ffmpeg.StandardInput.BaseStream.Flush();
             }
+            catch (IOException)
+            {
+                // It has ended, and its own words say more than this exception.
+            }
+            SpinWait.SpinUntil(() => Volatile.Read(ref got) >= expected || ffmpeg.HasExited, 10_000);
+            var ended = ffmpeg.HasExited;
+            ffmpeg.Kill();
+            reader.Wait();
+            if (ended && errors.Result.Contains("Unknown encoder"))
+                throw new SelfTestSkippedException($"this ffmpeg has no {encoder}");
+            else if (ended)
+                return $"{encoder} ended: {errors.Result.Trim()}";
+            else if (got < expected)
+                return $"{encoder} gave back {got} of {pictures} pictures";
         }
         return null;
     }
@@ -392,7 +373,7 @@ internal static partial class LinuxSelfTest
         return wait.Wait(2000) ? wait.Result : "still waiting";
     });
 
-    /// <summary>A real message bus of this test's own, or null on a machine without dbus-daemon.</summary>
+    /// <summary>A real message bus of this test's own.</summary>
     private sealed class PrivateBus : IDisposable
     {
         private readonly string? address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
@@ -406,7 +387,7 @@ internal static partial class LinuxSelfTest
             Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", $"unix:path={folder}/bus");
         }
 
-        public static PrivateBus? Start()
+        public static PrivateBus Start()
         {
             var folder = Directory.CreateTempSubdirectory("clippy-linux-test-").FullName;
             try
@@ -416,11 +397,10 @@ internal static partial class LinuxSelfTest
                     Thread.Sleep(50);
                 return new PrivateBus(folder, daemon);
             }
-            catch (System.ComponentModel.Win32Exception)
+            catch (System.ComponentModel.Win32Exception ex)
             {
-                Console.WriteLine("[SKIP] there is no dbus-daemon here");
                 Directory.Delete(folder);
-                return null;
+                throw new SelfTestSkippedException($"dbus-daemon could not be started ({ex.Message})");
             }
         }
 
@@ -488,7 +468,7 @@ internal static partial class LinuxSelfTest
             setenv("DISPLAY", $"127.0.0.1:{server.StandardOutput.ReadLine()}", 1);
         }
 
-        public static PrivateDisplay? Start()
+        public static PrivateDisplay Start()
         {
             try
             {
@@ -499,10 +479,9 @@ internal static partial class LinuxSelfTest
                         RedirectStandardError = true,
                     })!);
             }
-            catch (System.ComponentModel.Win32Exception)
+            catch (System.ComponentModel.Win32Exception ex)
             {
-                Console.WriteLine("[SKIP] there is no Xvfb here");
-                return null;
+                throw new SelfTestSkippedException($"Xvfb could not be started ({ex.Message})");
             }
         }
 
@@ -528,13 +507,8 @@ internal static partial class LinuxSelfTest
     private static string? X11Keys()
     {
         if (!NativeLibrary.TryLoad("libXtst.so.6", out _))
-        {
-            Console.WriteLine("[SKIP] there is no libXtst here to press keys with");
-            return null;
-        }
+            throw new SelfTestSkippedException("there is no libXtst here to press keys with");
         using var display = PrivateDisplay.Start();
-        if (display is null)
-            return null;
 
         const nuint f8 = 0xFFC5, f9 = 0xFFC6, leftShift = 0xFFE1;
         var saved = 0;
@@ -599,17 +573,12 @@ internal static partial class LinuxSelfTest
             return "a missing task counted as a card";
 
         using var display = PrivateDisplay.Start();
-        if (display is null)
-            return null;
 
         using (var card = new LinuxOverlayNotification())
         {
             card.Start();
             if (!card.IsReady)
-            {
-                Console.WriteLine("[SKIP] the card cannot be drawn here, see above");
-                return null;
-            }
+                throw new SelfTestSkippedException("the card cannot be drawn here, see above");
         }
 
         // The hotkeys, the capture and the updater each report from a thread of their own.
@@ -753,8 +722,6 @@ internal static partial class LinuxSelfTest
     private static string? PortalKeys()
     {
         using var bus = PrivateBus.Start();
-        if (bus is null)
-            return null;
 
         const string shortcuts = "org.freedesktop.portal.GlobalShortcuts";
         const string sessionPath = "/org/freedesktop/portal/desktop/session/keys";
@@ -806,8 +773,6 @@ internal static partial class LinuxSelfTest
     private static string? PortalSession()
     {
         using var bus = PrivateBus.Start();
-        if (bus is null)
-            return null;
 
         const string screenCast = "org.freedesktop.portal.ScreenCast";
         const string sessionPath = "/org/freedesktop/portal/desktop/session/test";
@@ -871,8 +836,6 @@ internal static partial class LinuxSelfTest
     private static string? TrayProperties()
     {
         using var bus = PrivateBus.Start();
-        if (bus is null)
-            return null;
 
         const string watcher = "org.kde.StatusNotifierWatcher";
         using var panel = LinuxDbus.Connect();
@@ -914,8 +877,6 @@ internal static partial class LinuxSelfTest
     private static string? LockScreen()
     {
         using var bus = PrivateBus.Start();
-        if (bus is null)
-            return null;
 
         using var desktop = LinuxDbus.Connect();
         desktop.Hello();

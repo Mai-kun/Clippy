@@ -10,43 +10,21 @@ internal static class ParserSelfTest
 {
     public static int Run()
     {
-        var failures = 0;
-        failures += Check("H264: NAL split and IDR detection", H264SplitAndIdr);
-        failures += Check("H264: escaped start code inside payload", H264EscapedStartCode);
-        failures += Check("H264: split across chunk boundary", H264ChunkBoundary);
-        failures += Check("H264: split inside a 4-byte start code", H264SplitInsideStartCode);
-        failures += Check("H264: a picture has the time of its own arrival", PictureTimes);
-        failures += Check("SPS: the size of the pictures", PictureSizes);
-        failures += Check("HEVC: NAL type from the 2-byte header, IRAP = keyframe", HevcNalTypes);
-        failures += Check("HEVC: parameter sets are not pictures", HevcParameterSets);
-        failures += Check("HEVC: split across chunk boundary", HevcChunkBoundary);
-        failures += Check("ADTS: frame split and lengths", AdtsSplitAndLengths);
-        failures += Check("ADTS: frame split across chunk boundary", AdtsChunkBoundary);
-        failures += Check("ADTS: false sync inside payload ignored", AdtsFalseSync);
+        var results = new SelfTestResults();
+        results.Check("H264: NAL split and IDR detection", H264SplitAndIdr);
+        results.Check("H264: escaped start code inside payload", H264EscapedStartCode);
+        results.Check("H264: split across chunk boundary", H264ChunkBoundary);
+        results.Check("H264: split inside a 4-byte start code", H264SplitInsideStartCode);
+        results.Check("H264: a picture has the time of its own arrival", PictureTimes);
+        results.Check("SPS: the size of the pictures", PictureSizes);
+        results.Check("HEVC: NAL type from the 2-byte header, IRAP = keyframe", HevcNalTypes);
+        results.Check("HEVC: parameter sets are not pictures", HevcParameterSets);
+        results.Check("HEVC: split across chunk boundary", HevcChunkBoundary);
+        results.Check("ADTS: frame split and lengths", AdtsSplitAndLengths);
+        results.Check("ADTS: frame split across chunk boundary", AdtsChunkBoundary);
+        results.Check("ADTS: false sync inside payload ignored", AdtsFalseSync);
 
-        Console.WriteLine(failures == 0 ? "PARSER SELFTEST: OK" : $"PARSER SELFTEST: FAILED ({failures})");
-        return failures;
-    }
-
-    private static int Check(string name, Func<string?> test)
-    {
-        try
-        {
-            var error = test();
-            if (error is null)
-            {
-                Console.WriteLine($"[ OK ] {name}");
-                return 0;
-            }
-
-            Console.WriteLine($"[FAIL] {name}: {error}");
-            return 1;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
-            return 1;
-        }
+        return results.Finish("PARSER");
     }
 
     private static readonly byte[] Sc3 = [0x00, 0x00, 0x01];

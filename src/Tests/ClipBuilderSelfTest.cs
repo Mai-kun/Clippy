@@ -19,23 +19,21 @@ internal static class ClipBuilderSelfTest
     internal static readonly StreamFormat Hevc = new(
         Convert.FromHexString("420101016000000300900000030000030078A0"), [0x44, 1, 1], [0x40, 1, 1], 320, 240);
 
-    public static int Run()
+    internal static void Run(SelfTestResults results)
     {
-        var failures = 0;
-        failures += Check("clip: never shorter than asked for while the history holds more", NeverTooShort);
-        failures += Check("clip: starts with a keyframe, and loses nothing behind it", StartsWithKeyframe);
-        failures += Check("clip: Only RAM preserves equal-time NAL order and audio alignment", ReplaySnapshot);
-        failures += Check("clip: failed audio reads shorten both tracks through recovery", HybridReadFailure);
-        failures += Check("clip: HEVC pictures are told from the other units", HevcPictures);
-        failures += Check("clip: sound from before the first picture is dropped", EarlySound);
-        failures += Check("clip: a late start of the sound is filled with silence", LateSound);
-        failures += Check("clip: no sound gives a clip without a sound track", NoSound);
-        failures += Check("clip: nothing that can be decoded gives no clip", NoKeyframe);
-        failures += Check("clip: only streams of the same kind can share one", SameFormat);
-        failures += Check("clip: a write that fails leaves no file behind", FailedWrite);
-        failures += Check("clip: publication cannot replace a file created after name selection", PublishCollision);
-        failures += Check("clip: interrupted saves stay outside the quota and leave user files alone", InterruptedSave);
-        return failures;
+        results.Check("clip: never shorter than asked for while the history holds more", NeverTooShort);
+        results.Check("clip: starts with a keyframe, and loses nothing behind it", StartsWithKeyframe);
+        results.Check("clip: Only RAM preserves equal-time NAL order and audio alignment", ReplaySnapshot);
+        results.Check("clip: failed audio reads shorten both tracks through recovery", HybridReadFailure);
+        results.Check("clip: HEVC pictures are told from the other units", HevcPictures);
+        results.Check("clip: sound from before the first picture is dropped", EarlySound);
+        results.Check("clip: a late start of the sound is filled with silence", LateSound);
+        results.Check("clip: no sound gives a clip without a sound track", NoSound);
+        results.Check("clip: nothing that can be decoded gives no clip", NoKeyframe);
+        results.Check("clip: only streams of the same kind can share one", SameFormat);
+        results.Check("clip: a write that fails leaves no file behind", FailedWrite);
+        results.Check("clip: publication cannot replace a file created after name selection", PublishCollision);
+        results.Check("clip: interrupted saves stay outside the quota and leave user files alone", InterruptedSave);
     }
 
     /// <summary>
@@ -410,21 +408,5 @@ internal static class ClipBuilderSelfTest
         }
 
         return string.Join('+', units);
-    }
-
-    private static int Check(string name, Func<string?> test)
-    {
-        string? error;
-        try
-        {
-            error = test();
-        }
-        catch (Exception ex)
-        {
-            error = $"{ex.GetType().Name}: {ex.Message}";
-        }
-
-        Console.WriteLine(error is null ? $"[ OK ] {name}" : $"[FAIL] {name}: {error}");
-        return error is null ? 0 : 1;
     }
 }

@@ -14,69 +14,47 @@ internal static class RingBufferSelfTest
 
     public static int Run()
     {
-        var failures = 0;
-        failures += Check("video: buffer never exceeds maxDuration", VideoRespectsMaxDuration);
-        failures += Check("video: head is always a keyframe after trim", VideoHeadIsKeyframe);
-        failures += Check("video: boundary packet is deterministic", BoundaryIsDeterministic);
-        failures += Check("video: mutation check (trim disabled must fail)", TrimMutationIsCaught);
-        failures += Check("audio: trim leaves no time gap", AudioTrimHasNoGaps);
-        failures += Check("slice: honours the requested range", SliceRespectsRange);
-        failures += Check("buffer: padding past Length never leaks", PaddingDoesNotLeak);
-        failures += Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
-        failures += Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
-        failures += Check("replay: available seconds follow export through loss, recovery and restart", AvailableHistory);
-        failures += Check("replay: repeated snapshots survive capture resets in both modes", ReplaySnapshotsAcrossResets);
-        failures += Check("replay: eviction and reset cannot recycle borrowed packets", BorrowDuringEviction);
-        failures += Check("replay: equal-time packets survive cross-track budget eviction", BorrowDuringBudgetEviction);
-        failures += Check("replay: rapid snapshots during a video-only restart", ReplayDuringRestart);
-        failures += Check("replay: one memory budget, VBR spikes and oversized packets", ReplayBudget);
-        failures += Check("replay: concurrent capture cannot overwrite snapshots", ReplayConcurrency);
-        failures += Check("spool: cleanup keeps clips and unrelated files", SpoolCleanup);
-        failures += Check("spool: stalled writes, oversized packets and overflow bound the continuous tail", SpoolQueueLimits);
-        failures += Check("buffer: oldest and newest time read during pushes", ConcurrentPushAndTimes);
-        failures += Check("pool: fine-grained buckets minimize slack and reuse buffers", PacketBufferPoolReuseAndSlack);
-        failures += Check("pool: trim drops cached buffers", PacketBufferPoolTrim);
-        failures += Check("spool: evicted packets survive on disk and rejoin the head", SpoolRoundTripsEvictedPackets);
-        failures += Check("spool: segments older than the history limit are deleted", SpoolPrunesOldSegments);
-        failures += Check("spool: a longer clip setting deepens the history of a running recorder", SpoolHistoryFollowsSettings);
-        failures += Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
-        failures += Check("spool: distinct NAL units can share a timestamp across tiers", SpoolEqualTimes);
-        failures += Check("spool: the files are out of reach and go away by themselves", SpoolLeavesNothingBehind);
-        failures += Check("spool: later writes cannot extend the flush", SpoolDeadlineSelfTest.Watermark);
-        failures += Check("spool: timeout leaves writer ownership intact", SpoolDeadlineSelfTest.WriteTimeout);
-        failures += Check("spool: a stalled read returns the RAM snapshot", SpoolDeadlineSelfTest.ReadTimeout);
-        failures += Check("spool: reset invalidates a stalled read", SpoolDeadlineSelfTest.Reset);
-        failures += Check("spool: timed-out shutdown retains writer ownership", SpoolShutdownSelfTest.StalledWriter);
-        failures += Check("spool: unavailable directory respects retry cooldown and restores a continuous tail", SpoolFaultSelfTest.UnavailableDirectory);
-        failures += Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
-        failures += Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
-        failures += Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);
-        failures += Check("limiter: 60 fps from every faster screen, and no burst after a pause", LimiterReachesTheFullRate);
-        failures += Check("repeater: fill short gaps and ease off during WGC inactivity", StillScreenRepeats);
+        var results = new SelfTestResults();
+        results.Check("video: buffer never exceeds maxDuration", VideoRespectsMaxDuration);
+        results.Check("video: head is always a keyframe after trim", VideoHeadIsKeyframe);
+        results.Check("video: boundary packet is deterministic", BoundaryIsDeterministic);
+        results.Check("video: mutation check (trim disabled must fail)", TrimMutationIsCaught);
+        results.Check("audio: trim leaves no time gap", AudioTrimHasNoGaps);
+        results.Check("slice: honours the requested range", SliceRespectsRange);
+        results.Check("buffer: padding past Length never leaks", PaddingDoesNotLeak);
+        results.Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
+        results.Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
+        results.Check("replay: available seconds follow export through loss, recovery and restart", AvailableHistory);
+        results.Check("replay: repeated snapshots survive capture resets in both modes", ReplaySnapshotsAcrossResets);
+        results.Check("replay: eviction and reset cannot recycle borrowed packets", BorrowDuringEviction);
+        results.Check("replay: equal-time packets survive cross-track budget eviction", BorrowDuringBudgetEviction);
+        results.Check("replay: rapid snapshots during a video-only restart", ReplayDuringRestart);
+        results.Check("replay: one memory budget, VBR spikes and oversized packets", ReplayBudget);
+        results.Check("replay: concurrent capture cannot overwrite snapshots", ReplayConcurrency);
+        results.Check("spool: cleanup keeps clips and unrelated files", SpoolCleanup);
+        results.Check("spool: stalled writes, oversized packets and overflow bound the continuous tail", SpoolQueueLimits);
+        results.Check("buffer: oldest and newest time read during pushes", ConcurrentPushAndTimes);
+        results.Check("pool: fine-grained buckets minimize slack and reuse buffers", PacketBufferPoolReuseAndSlack);
+        results.Check("pool: trim drops cached buffers", PacketBufferPoolTrim);
+        results.Check("spool: evicted packets survive on disk and rejoin the head", SpoolRoundTripsEvictedPackets);
+        results.Check("spool: segments older than the history limit are deleted", SpoolPrunesOldSegments);
+        results.Check("spool: a longer clip setting deepens the history of a running recorder", SpoolHistoryFollowsSettings);
+        results.Check("spool: hybrid slice under eviction has no duplicate or gap", SpoolHybridSliceUnderEviction);
+        results.Check("spool: distinct NAL units can share a timestamp across tiers", SpoolEqualTimes);
+        results.Check("spool: the files are out of reach and go away by themselves", SpoolLeavesNothingBehind);
+        results.Check("spool: later writes cannot extend the flush", SpoolDeadlineSelfTest.Watermark);
+        results.Check("spool: timeout leaves writer ownership intact", SpoolDeadlineSelfTest.WriteTimeout);
+        results.Check("spool: a stalled read returns the RAM snapshot", SpoolDeadlineSelfTest.ReadTimeout);
+        results.Check("spool: reset invalidates a stalled read", SpoolDeadlineSelfTest.Reset);
+        results.Check("spool: timed-out shutdown retains writer ownership", SpoolShutdownSelfTest.StalledWriter);
+        results.Check("spool: unavailable directory respects retry cooldown and restores a continuous tail", SpoolFaultSelfTest.UnavailableDirectory);
+        results.Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
+        results.Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
+        results.Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);
+        results.Check("limiter: 60 fps from every faster screen, and no burst after a pause", LimiterReachesTheFullRate);
+        results.Check("repeater: fill short gaps and ease off during WGC inactivity", StillScreenRepeats);
 
-        Console.WriteLine(failures == 0 ? "RING SELFTEST: OK" : $"RING SELFTEST: FAILED ({failures})");
-        return failures;
-    }
-
-    private static int Check(string name, Func<string?> test)
-    {
-        try
-        {
-            var error = test();
-            if (error is null)
-            {
-                Console.WriteLine($"[ OK ] {name}");
-                return 0;
-            }
-
-            Console.WriteLine($"[FAIL] {name}: {error}");
-            return 1;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
-            return 1;
-        }
+        return results.Finish("RING");
     }
 
     private static byte[] Rented(int size = 64) => PacketBufferPool.Rent(size);

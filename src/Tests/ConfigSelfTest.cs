@@ -10,10 +10,9 @@ internal static class ConfigSelfTest
 {
     public static int Run()
     {
-        var failures = 0;
-        WithOwnLogs(() => failures = RunChecks());
-        Console.WriteLine(failures == 0 ? "CONFIG SELFTEST: OK" : $"CONFIG SELFTEST: FAILED ({failures})");
-        return failures;
+        var results = new SelfTestResults();
+        WithOwnLogs(() => RunChecks(results));
+        return results.Finish("CONFIG");
     }
 
     /// <summary>
@@ -28,53 +27,37 @@ internal static class ConfigSelfTest
         finally { LogPaths.LogsDirectory = logs; }
     });
 
-    private static int RunChecks()
+    internal static void RunChecks(SelfTestResults results)
     {
-        var failures = 0;
-        failures += Check("Config: a change leaves the rest of the file alone", ChangeKeepsTheFile);
-        failures += Check("Config: replay defaults, migration and explicit Hybrid survive reload", ReplaySettings);
-        failures += Check("Config: tray theme defaults, normalization and fallback", TrayThemeSettings);
-        failures += Check("Config: a broken file is kept and reported", BrokenFile);
-        failures += Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
-        failures += Check("Config: the storage limit never moves to another folder", LimitStaysWithItsFolder);
-        failures += Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
-        failures += TraySelfTest.RunChecks();
-        failures += Check("Clip naming: ISO stamp sorts chronologically and never collides", ClipNaming);
-        failures += Check("Logs: no file grows past the size ceiling", LogSizeCap);
-        failures += Check("Logs: a session log that cannot be written is given up quietly", LogThatCannotBeWritten);
-        failures += Check("Logs: threads that log at once lose no line", LogTogether);
-        failures += Check("Logs: a crash is recorded although the disk or the console failed before", CrashLogKeepsTrying);
-        failures += Check("Logs: rotation removes our own old logs and nothing else", LogRotation);
-        failures += Check("Update: a check that failed does not claim to be up to date", UpdateCheckFailure);
-        failures += Check("Update: only a newer release with the file for this copy is offered", ReleaseAnswers);
-        failures += Check("Update: a file that differs from its checksum is refused", DownloadChecksum);
-        failures += Check("Update: a stalled download fails, a slow one does not", DownloadStall);
+        results.Check("Self-tests: skip, failure and strict exit accounting", SelfTestReportingTests.Run);
+        results.Check("Config: a change leaves the rest of the file alone", ChangeKeepsTheFile);
+        results.Check("Config: replay defaults, migration and explicit Hybrid survive reload", ReplaySettings);
+        results.Check("Config: tray theme defaults, normalization and fallback", TrayThemeSettings);
+        results.Check("Config: a broken file is kept and reported", BrokenFile);
+        results.Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
+        results.Check("Config: the storage limit never moves to another folder", LimitStaysWithItsFolder);
+        results.Check("Quota: trims our own clips, never anyone else's video", QuotaOwnClipsOnly);
+        TraySelfTest.RunChecks(results);
+        results.Check("Clip naming: ISO stamp sorts chronologically and never collides", ClipNaming);
+        results.Check("Logs: no file grows past the size ceiling", LogSizeCap);
+        results.Check("Logs: a session log that cannot be written is given up quietly", LogThatCannotBeWritten);
+        results.Check("Logs: threads that log at once lose no line", LogTogether);
+        results.Check("Logs: a crash is recorded although the disk or the console failed before", CrashLogKeepsTrying);
+        results.Check("Logs: rotation removes our own old logs and nothing else", LogRotation);
+        results.Check("Update: a check that failed does not claim to be up to date", UpdateCheckFailure);
+        results.Check("Update: only a newer release with the file for this copy is offered", ReleaseAnswers);
+        results.Check("Update: a file that differs from its checksum is refused", DownloadChecksum);
+        results.Check("Update: a stalled download fails, a slow one does not", DownloadStall);
 #if WINDOWS
-        failures += Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeySelfTest.HeldKeys);
-        failures += Check("Hotkey: a keypad digit is the same key without Num Lock", HotkeySelfTest.NumPadKeys);
-        failures += Check("Update: the portable script replaces the program and only the program", PortableApply);
-        failures += Check("Update: the portable script puts the old version back when a file is in use", PortableRollback);
+        results.Check("Hotkey: holding the key saves one clip, and a lost key-up is survived", HotkeySelfTest.HeldKeys);
+        results.Check("Hotkey: a keypad digit is the same key without Num Lock", HotkeySelfTest.NumPadKeys);
+        results.Check("Update: the portable script replaces the program and only the program", PortableApply);
+        results.Check("Update: the portable script puts the old version back when a file is in use", PortableRollback);
 #endif
 #if LINUX
-        failures += Check("Update: a new version that does not run here is noticed", NewVersionMustStart);
-        failures += Check("Instance lock: neither kept by a child process nor inherited from the old updater", InstanceLock);
+        results.Check("Update: a new version that does not run here is noticed", NewVersionMustStart);
+        results.Check("Instance lock: neither kept by a child process nor inherited from the old updater", InstanceLock);
 #endif
-        return failures;
-    }
-
-    internal static int Check(string name, Action test)
-    {
-        try
-        {
-            test();
-            Console.WriteLine($"[ OK ] {name}");
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
-            return 1;
-        }
     }
 
     internal static void Expect<T>(T actual, T expected, string label)
