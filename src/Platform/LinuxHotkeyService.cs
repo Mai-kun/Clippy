@@ -65,10 +65,8 @@ internal sealed partial class LinuxHotkeyService : IDisposable
         this.generation = generation;
     }
 
-    public void Start()
+    public void StartKeyListeners()
     {
-        StartIpc();
-        StartSignals();
         StartEvdev();
         WatchX11();
         StartPortal();

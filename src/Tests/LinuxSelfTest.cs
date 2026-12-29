@@ -30,6 +30,7 @@ internal static partial class LinuxSelfTest
         failures += Check("portal: the lock screen is recognised", LockScreen);
         failures += Check("tray: a panel that reads one property at a time gets its value", TrayProperties);
         failures += Check("ipc: clients of this and of an earlier version reach each other's recorder", CommandSocket);
+        failures += Check("hotkeys: timed recording only starts key listeners with --hotkeys and always accepts IPC", LinuxRecorder.CheckHotkeyModes);
         failures += Check("hotkeys: the portal's shortcuts save clips, and come back with a new portal", PortalKeys);
         failures += Check("hotkeys: SIGUSR1 and SIGUSR2 save a clip on an ordinary thread", SignalsSaveClips);
         failures += Check("hotkeys: one clip per key press, with Shift too, and after the X server was started again", X11Keys);
@@ -927,6 +928,41 @@ internal static partial class LinuxSelfTest
 
 internal sealed partial class LinuxRecorder
 {
+    // Exercise the real startup decision and IPC without grabbing keys or contacting a desktop.
+    internal static string? CheckHotkeyModes()
+    {
+        var folder = Directory.CreateTempSubdirectory("clippy-keys-");
+        var paths = LinuxHotkeyService.SocketPaths;
+        try
+        {
+            LinuxHotkeyService.SocketPaths = [Path.Combine(folder.FullName, "ipc"), Path.Combine(folder.FullName, "old")];
+            var config = new ClippyConfig();
+            var timed = new PlatformRecordingOptions(TimeSpan.FromSeconds(10), Path.Combine(folder.FullName, "clip.mp4"),
+                config.VideoEncoder, false, false, null, null, config, false, false);
+            foreach (var mode in new[]
+            {
+                timed, timed with { Tray = true },
+                timed with { Hotkeys = true }, timed with { Tray = true, Hotkeys = true },
+                timed with { Duration = null, Tray = true, Hotkeys = true }
+            })
+            {
+                using var recorder = new LinuxRecorder(mode);
+                var starts = 0;
+                recorder.StartTriggers(() => starts++);
+                if (starts != (mode.Hotkeys ? 1 : 0))
+                    return $"started key listeners {starts} times with Hotkeys={mode.Hotkeys}, Tray={mode.Tray}";
+                if (LinuxHotkeyService.SendCommand("STOP") != "stopping" || !recorder.stopped.IsSet)
+                    return "the recorder stopped accepting --stop";
+            }
+            return null;
+        }
+        finally
+        {
+            LinuxHotkeyService.SocketPaths = paths;
+            folder.Delete(recursive: true);
+        }
+    }
+
     // Exercise both halves of the real transition without opening a display, microphone or portal.
     internal static string? CheckPause()
     {

@@ -170,6 +170,16 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         logsDirectory = LogPaths.ResolveDirectory(config);
     }
 
+    private void StartTriggers(Action? startKeys = null)
+    {
+        hotkeys = new LinuxHotkeyService(HandleTrigger, config, () => Generation);
+        // --record can still be controlled by CLI and signals without grabbing the user's keys.
+        hotkeys.StartIpc();
+        hotkeys.StartSignals();
+        if (options.Hotkeys)
+            (startKeys ?? hotkeys.StartKeyListeners)();
+    }
+
     public int Run()
     {
         // The .desktop entry is what makes the portal picker say "Clippy" instead of "an
@@ -212,8 +222,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             // The tray FIRST: the icon is the one promise the process must always keep, portal or
             // no portal. Exports against a not-yet-started video pipeline answer "nothing to
             // export yet" until the capture wakes up.
-            hotkeys = new LinuxHotkeyService(HandleTrigger, config, () => Generation);
-            hotkeys.Start();
+            StartTriggers();
 
             if (options.Tray)
             {
@@ -1266,9 +1275,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     /// <summary>The tray picked a new hotkey pair: push it into every live capture backend at once.</summary>
     void LinuxTrayIcon.IHost.RebindHotkeys(string shortKey, string longKey)
     {
-        if (hotkeys is null)
+        if (!options.Hotkeys || hotkeys is null)
         {
-            Console.WriteLine("Settings: no hotkey service to rebind; takes effect next session.");
+            Console.WriteLine("Settings: no active key listeners to rebind; takes effect next session.");
             return;
         }
         hotkeys.Rebind(shortKey, longKey);
