@@ -209,7 +209,15 @@ internal sealed class MfAudioEncoder : IAudioEncoder
 
         samples.CopyTo(buf);
 
-        if (!queue.TryAdd((buf, samples.Length, seconds, lostPacket)))
+        bool accepted;
+        try { accepted = queue.TryAdd((buf, samples.Length, seconds, lostPacket)); }
+        catch (InvalidOperationException) when (disposed)
+        {
+            // A final callback raced CompleteAdding during a pause.
+            Recycle(buf);
+            return;
+        }
+        if (!accepted)
         {
             droppedSamples += samples.Length / (sourceChannels * SourceBytesPerSample);
             lostPacket = true;
@@ -336,7 +344,7 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             sourceBytesPerSample: format.BitsPerSample / 8,
             masterZeroSeconds);
 
-        encoder.worker = new Thread(encoder.Pump) { IsBackground = true, Name = "clippy-mft-audio" };
+        encoder.worker = new Thread(encoder.RunWorker) { IsBackground = true, Name = "clippy-mft-audio" };
         encoder.worker.Start();
         return encoder;
     }
@@ -775,9 +783,31 @@ internal sealed class MfAudioEncoder : IAudioEncoder
         disposed = true;
 
         queue.CompleteAdding();
-        worker?.Join(TimeSpan.FromSeconds(10));
-        PrintSampleAccounting();
+        if (worker?.Join(TimeSpan.FromSeconds(10)) == false)
+            UpdateService.LogDiagnostic("Audio: the AAC worker is still draining its retired stream.");
+    }
 
+    // A timeout in Dispose is not permission to release an MFT still in ProcessOutput.
+    // The worker is the sole owner after Start, even across a pause and immediate resume.
+    private void RunWorker()
+    {
+        try
+        {
+            Pump();
+            PrintSampleAccounting();
+        }
+        catch (Exception ex)
+        {
+            StopAccepting(ex.Message);
+        }
+        finally
+        {
+            ReleaseTransform();
+        }
+    }
+
+    private void ReleaseTransform()
+    {
         // The worker has already drained the look-ahead; this is the documented shutdown handshake.
         // MFShutdown while an MFT is still live is undefined, so the order here is not negotiable.
         try
@@ -789,8 +819,8 @@ internal sealed class MfAudioEncoder : IAudioEncoder
             // Already torn down by the OS; nothing left to release.
         }
 
-        transform.Dispose();
-        MediaFactory.MFShutdown();
+        try { transform.Dispose(); }
+        finally { MediaFactory.MFShutdown(); }
     }
 }
 

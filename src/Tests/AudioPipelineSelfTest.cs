@@ -30,6 +30,7 @@ internal static class AudioPipelineSelfTest
         {
             EncoderGaps();
             EncoderOverflow();
+            RetireEncoder();
             ReplacedPair();
         }
         else
@@ -142,6 +143,24 @@ internal static class AudioPipelineSelfTest
             Require(allocated < 32 * 1024 * 1024, $"a {gap}s gap allocated {allocated / 1048576.0:F1} MB");
             Console.WriteLine($"       encoder: {gap,6:F0} s gap, sound back at {firstLoud:F3}s for {resumed:F3}s, " +
                               $"{packets.Count} frames, {allocated / 1048576.0:F1} MB allocated, {watch.ElapsedMilliseconds} ms");
+        }
+    }
+
+    private static void RetireEncoder()
+    {
+        var tone = TonePacket();
+        for (int i = 0; i < 3; i++)
+        {
+            using var encoder = MfAudioEncoder.Start(Stereo, 0);
+            var ring = new RingBuffer(2, isVideo: false);
+            encoder.StartDrain(ring);
+            for (int packet = 0; packet < 25; packet++)
+                encoder.Write(tone, Position(packet * PacketSeconds));
+            encoder.Dispose();
+            Require(ring.Count > 0, "retired AAC generation never drained");
+            ring.Clear();
+            encoder.Write(tone, Position(1));
+            Require(encoder.QueuedPackets == 0 && ring.Count == 0, "retired AAC encoder accepted a late packet");
         }
     }
 
