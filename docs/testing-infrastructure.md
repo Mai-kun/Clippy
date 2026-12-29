@@ -38,6 +38,33 @@ managed Windows output for `logic`. For installer coverage append `--installer P
 builds to this harness. The guest account may be SYSTEM. Do not double-click the XML
 template or open the generated configuration.
 
+### Rehearse a Windows binary upgrade
+
+Use the published installer as the baseline and a separate test-only Inno installer
+made from exactly the AOT directory passed to the launcher. Inspect the directory
+first. The installer includes files recursively. Do not include an active profile,
+personal files or an installed recorder. For a managed local packaging step, use
+BuildMgr with ISCC, the project's unchanged `installer/clippy.iss`, an absolute
+`/DPublishDir`, a private output directory and a distinct test filename.
+
+```powershell
+python src/tools/isolated/run.py sandbox --bin artifacts/isolated-aot `
+    --installer artifacts/published-v1.17.0/assets/Clippy-Setup.exe `
+    --upgrade-installer artifacts/isolated/upgrade-rehearsal-075de93.exe
+```
+
+This mode runs only the installer rehearsal. It rejects identical installers,
+requires a different installed executable after replacement, checks it against
+the staged build, and compares bridge, example, saved config and sentinel bytes.
+Inside the guest the installed binary receives an intentionally out-of-range
+recording duration. The expected rejection must reflect the configured bitrate,
+so `configRead: 1` with that diagnostic means the candidate read the file before
+capture. Uninstall must preserve the test data. Review the two file versions in
+the guest report before claiming a cross-version upgrade. This check bypasses
+online discovery, update download and handoff from a running process.
+
+### Execution and cleanup
+
 * `audit` reads Windows, firmware, hypervisor, optional feature, Sandbox package,
   CLI, adapters, connected devices, primary display and bounds. Check both snapshots.
   The controller refresh rate is not a measurement of every panel.
