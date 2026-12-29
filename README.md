@@ -129,7 +129,7 @@ In Only RAM, `MaxBufferMemoryMB` limits the allocated video and audio packet buf
 
 Hybrid allows up to 16 MiB of pending video buffers and 1 MiB of audio, with at most 4,096 packets per track including the write in progress. After a replay disk error, Clippy waits for 30 seconds of recording before trying to write new packets. The history fills again without changing your storage setting.
 
-Total process memory also includes the encoders, up to 16 MiB of reusable packet buffers and temporary export data. For a short clip Clippy copies only the packets from the selected keyframe to the end of the clip.
+Total process memory also includes the encoders, up to 16 MiB of reusable packet buffers and temporary export data. Only RAM reads the selected packets directly during export. If capture evicts them before the save finishes, those buffers stay in memory until the export releases them. A stalled save can hold up to one additional replay limit of packet arrays. [Export memory measurements](docs/storage-export-optimization.md)
 
 ### HEVC (H.265) codec efficiency
 
