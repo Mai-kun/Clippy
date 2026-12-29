@@ -152,6 +152,8 @@ A plain Windows PC may not play HEVC clips, and that includes the PC of a friend
 
 ## System tray menu
 
+Pausing preserves saved clips. If Clippy has already taken a snapshot for a save, it can finish writing the file while paused.
+
 Right-click the tray icon. The first row shows recording health and the replay time you can save. Windows also shows this in the icon tooltip. Double-click on Windows to open the clips folder. Left-click on Linux to save a short clip.
 
 **Pause Recording** stops video and audio and clears replay history. **Resume Recording** starts fresh. Restarting Clippy also starts recording. The save keys (F8 and F9 by default) cannot save while paused or before new history is ready. If only part of the requested replay is available, Clippy saves it and shows the actual and requested durations.
@@ -182,7 +184,7 @@ Use **Replay Settings** for durations and storage, **Video Settings** and **Audi
 | **Ignore Discord Sound** | Windows only, on by default: the people you talk to in Discord are not in the clip, and while Discord runs the rest is recorded from all outputs at once. Works for the Discord app, not for Discord in a browser. A game started from inside Discord is left out with it |
 | **Start with System** | Linux only: start Clippy when you log in |
 | **Open Logs Folder** | open the `logs` folder next to the program |
-| **Check for Updates** | check GitHub for a new version and install it. When available, the row shows the version, e.g. **Update to v1.17.0** |
+| **Check for Updates** | check GitHub for a new version and install it. When available, the row shows the version, e.g. **Update to v1.18.0** |
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
 

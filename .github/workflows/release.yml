@@ -384,20 +384,13 @@ jobs:
           # published a zip and no installer without failing a single step.
           fail_on_unmatched_files: true
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
-          name: Clippy ${{ github.ref_name }} — Storage & Export Optimization
+          name: Clippy ${{ github.ref_name }} — Recording Controls and Native Tray
           body: |
-            - Significantly reduced temporary memory allocations when saving Only RAM clips on Windows and Linux.
-            - Clippy now reads selected replay packets directly while writing the MP4, avoiding full payload copies.
-            - Added regression checks for packet eviction, recording resets and failed exports.
-            - Preserved recording settings, atomic MP4 publication and Hybrid storage behavior.
-
-            In controlled benchmarks using identical encoded packet streams:
-
-            - Export allocations for a three-minute clip at 20 Mbps decreased from approximately 447 MiB to 13 MiB.
-            - Peak private committed memory in the same benchmark decreased from 978 MiB to 509 MiB.
-            - Export times improved across all tested configurations.
-
-            Actual memory savings and export performance depend on clip length, bitrate, storage speed and system load.
+            - Pause audio and video from the tray on Windows and Linux. Resume starts a fresh replay. Saves already in progress can finish.
+            - Check recording status and available replay time in the tray. Shortened clips show both the saved and requested durations.
+            - Find settings in native submenus. On Windows, copy a diagnostic summary from Advanced or set TrayTheme in config.json. Unsupported builds and high contrast keep the native appearance.
+            - Fixed Windows AAC encoder memory retention across recording restarts and a crash in native menu theme detection.
+            - Only RAM remains the default. Existing Hybrid settings, hotkeys and saved clips carry over.
 
             ### Installation Options
             - **Installer (`Clippy-Setup.exe`):** Recommended. Installs Clippy with desktop/start menu shortcuts, autostart support, and silent one-click updates.
