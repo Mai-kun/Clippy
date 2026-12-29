@@ -388,13 +388,10 @@ jobs:
           # published a zip and no installer without failing a single step.
           fail_on_unmatched_files: true
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
-          name: Clippy ${{ github.ref_name }} — Reliability and Maintenance
+          name: Clippy ${{ github.ref_name }} — Discord Audio Reliability
           body: |
-            - Fixed graphics device resource ownership during failed Windows capture recovery.
-            - Fixed Linux timed recording starting keyboard listeners without --hotkeys.
-            - Improved self-test reporting with separate passed, failed and skipped results.
-            - Missing mandatory release-test prerequisites now prevent successful release verification.
-            - Clarified audio and video synchronization behavior in English and Russian documentation.
-            - Preserved existing recording optimizations, native tray functionality, Only RAM defaults, Hybrid support and configuration compatibility.
+            - Fixed a Windows audio handoff that could discard the first packets from a replacement source.
+            - When Ignore Discord Sound is enabled, Clippy suspends system sound and retries if it cannot check for Discord or start the required exclusion stream. Video and microphone recording can continue.
+            - Discord detection checks one desktop process tree every two seconds. Previously recorded audio remains in replay history. Source startup delays can still cause short gaps.
           draft: false
           generate_release_notes: false
