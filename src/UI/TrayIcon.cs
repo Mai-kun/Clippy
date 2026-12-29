@@ -68,6 +68,7 @@ public sealed partial class TrayIcon : IDisposable
     private const uint IDC_SAVE_LONG = 1010;
     private const uint IDC_STATUS = 1011;
     private const uint IDC_TOGGLE_RECORDING = 1012;
+    private const uint IDC_DIAGNOSTICS = 1013;
 
     // One id per selectable value across the settings submenus. They are grouped by hundreds so a
     // mis-numbered id lands in an obvious neighbourhood rather than silently colliding with an
@@ -701,7 +702,8 @@ public sealed partial class TrayIcon : IDisposable
         Submenu(menu, "Advanced",
             new(IDC_OPEN_CONFIG, "Open Config", false),
             new(IDC_PICK_FOLDER, "Select Clips Folder...", false),
-            new(IDC_OPEN_LOGS, "Open Logs Folder", false));
+            new(IDC_OPEN_LOGS, "Open Logs Folder", false),
+            new(IDC_DIAGNOSTICS, "Copy Diagnostics", false));
         AppendMenu(menu, MF_SEPARATOR, 0, "");
         AppendMenu(menu, MF_STRING, IDC_CHECK_UPDATES, TraySettings.UpdateLabel(UpdateService.AvailableTag));
         AppendMenu(menu, MF_STRING, IDC_RESTART, "Restart");
@@ -795,6 +797,9 @@ public sealed partial class TrayIcon : IDisposable
                 break;
             case IDC_OPEN_LOGS:
                 OpenFolder(LogPaths.LogsDirectory);
+                break;
+            case IDC_DIAGNOSTICS:
+                NotificationCenter.Reply(CopyDiagnostics() ? "Diagnostics copied." : "Could not copy diagnostics. Try again.");
                 break;
             case IDC_CHECK_UPDATES:
                 _ = Task.Run(() => UpdateService.CheckAndReportAsync(userInitiated: true));

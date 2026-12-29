@@ -326,7 +326,17 @@ internal static class TraySelfTest
         Expect(groups["Video Settings"], "Video Bitrate | Video Codec | Video Encoder", "video");
         Expect(groups["Audio Settings"], "Audio Device | Microphone (now off) | Ignore Discord Sound", "audio");
         Expect(groups["Hotkeys"], "Short Clip Hotkey (now F8) | Long Clip Hotkey (now F9)", "keys");
-        Expect(groups["Advanced"], "Open Config | Select Clips Folder... | Open Logs Folder", "advanced");
+        Expect(groups["Advanced"], "Open Config | Select Clips Folder... | Open Logs Folder | Copy Diagnostics", "advanced");
+        var sensitive = new ClippyConfig
+        {
+            OutputFolder = @"C:\Users\private", LogsFolder = "private", AudioDevice = "private",
+            MicrophoneDevice = "private", VideoCodec = "private", VideoEncoder = "private",
+            BufferStorageMode = "private",
+        };
+        using var sample = new TrayIcon(sensitive, () => throw new InvalidOperationException(), () => { });
+        var report = sample.Diagnostics();
+        Expect(report.Contains("private", StringComparison.OrdinalIgnoreCase), false, "diagnostics omit personal strings");
+        Expect(menu.Tray.Diagnostics().Contains("Recording — 3:10 available"), true, "diagnostics use live status");
         Expect(rows[0].Enabled, false, "status is informational");
 
         menu.Click(rows.Single(r => r.Enabled && r.Label == "Pause Recording").Id);
