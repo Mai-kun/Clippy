@@ -2,6 +2,7 @@
 # One scenario per invocation. Use a published profiling-capable build, never an install folder.
 # Only explicitly scheduled exports persist temporarily in the new, isolated run directory.
 param(
+    [switch]$ApprovedDedicatedDesktop,
     [Parameter(Mandatory)][string]$OutDir,
     [string]$Bin,
     [ValidateSet('reference','ram_only','hybrid')][string]$Mode = 'reference',
@@ -19,6 +20,7 @@ param(
     [switch]$NoGpu,
     [ValidateRange(500,5000)][int]$IntervalMs = 1000
 )
+if (!$ApprovedDedicatedDesktop) { throw 'Desktop test blocked. Obtain separate approval for a dedicated desktop.' }
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $OutDir) { throw 'Use an unused output directory.' }
 if ($StressExports -and ($Export -or $Mode -eq 'reference' -or $Seconds -notin 350,1800,3600)) { throw 'Use -StressExports with 350, 1800 or 3600 seconds, without -Export.' }

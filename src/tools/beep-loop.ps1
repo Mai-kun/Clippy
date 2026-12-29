@@ -1,7 +1,8 @@
 # Audio marker for the A/V test. Must be its own PROCESS: a PowerShell background job dies with the
 # shell that created it, and the loopback then receives nothing (measured: 0 buffers).
 #   powershell -File beep-loop.ps1 -Count 15 -GapMs 4700
-param([int]$Count = 15, [int]$GapMs = 4700, [int]$InitialDelayMs = 0)
+param([int]$Count = 15, [int]$GapMs = 4700, [int]$InitialDelayMs = 0, [switch]$ApprovedDedicatedDesktop)
+if (!$ApprovedDedicatedDesktop) { throw 'Desktop test blocked. Obtain separate approval for a dedicated desktop.' }
 
 $wav = "$env:TEMP\av.wav"
 # ALWAYS verify a generated test media file with `ffprobe -show_entries format=duration` immediately

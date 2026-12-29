@@ -1,6 +1,7 @@
 #requires -Version 7.4
 # One prebuilt recorder and one prebuilt source per run. Never change the display mode.
 param(
+    [switch]$ApprovedDedicatedDesktop,
     [Parameter(Mandatory)][string]$Source,
     [Parameter(Mandatory)][string]$Bin,
     [Parameter(Mandatory)][string]$OutDir,
@@ -16,6 +17,7 @@ param(
     [switch]$WithoutCounters,
     [ValidateRange(0,30)][int]$PauseReaderSeconds = 0
 )
+if (!$ApprovedDedicatedDesktop) { throw 'Desktop test blocked. Obtain separate approval for a dedicated desktop.' }
 $ErrorActionPreference = 'Stop'
 if ($Markers -and $Motion -eq 'static') { throw 'Static control has no markers.' }
 if (Test-Path -LiteralPath $OutDir) { throw 'Use an unused output directory.' }
@@ -27,11 +29,12 @@ $start.UseShellExecute = $false
 foreach ($arg in $Motion, ($Seconds + 10), $log) { $start.ArgumentList.Add("$arg") }
 if ($Markers) { $start.ArgumentList.Add('markers') }
 if ($Fullscreen) { $start.ArgumentList.Add('fullscreen') }
+$start.ArgumentList.Add('--approved-dedicated-desktop')
 $pattern = [Diagnostics.Process]::Start($start)
 try {
     Start-Sleep -Seconds 2
     if ($pattern.HasExited) { throw "Pattern exited early. Check $log" }
-    & "$PSScriptRoot/benchmark-clippy.ps1" -Bin $Bin -OutDir $dir -Mode $Mode -Codec $Codec `
+    & "$PSScriptRoot/benchmark-clippy.ps1" -ApprovedDedicatedDesktop -Bin $Bin -OutDir $dir -Mode $Mode -Codec $Codec `
         -Seconds $Seconds -Latency:$Latency -StressExports:$StressExports -KeepClips:$KeepClips `
         -PauseReaderSeconds $PauseReaderSeconds -WithoutCounters:$WithoutCounters
     $pattern.WaitForExit()

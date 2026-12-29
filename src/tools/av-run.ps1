@@ -10,9 +10,11 @@
 # Flash and beep are driven from ONE loop on purpose. Sleep-then-play in two places drifts, and the
 # whole measurement is a 20 ms quantity; a separate timer would put its own error into the answer.
 param(
+    [switch]$ApprovedDedicatedDesktop,
     [string]$Exe = "$env:TEMP\aotchk\Clippy.exe",
     [int]$Seconds = 40
 )
+if (!$ApprovedDedicatedDesktop) { throw 'Desktop test blocked. Obtain separate approval for a dedicated desktop.' }
 
 $ErrorActionPreference = 'Continue'
 $wav = "$env:TEMP\av.wav"
@@ -20,7 +22,6 @@ $clips = Join-Path (Split-Path $Exe) 'clips'
 $log = "$env:TEMP\avtest.log"
 
 "=== A/V test $(Get-Date -Format o) ===" | Set-Content $log
-Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
 Start-Sleep 1
 
 # Markers run in THIS process, not in a job. A Start-Job child has no interactive window station:

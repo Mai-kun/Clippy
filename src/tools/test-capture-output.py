@@ -19,6 +19,8 @@ import time
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--approved-dedicated-desktop", action="store_true", required=True,
+                        help="Requires separate approval for a dedicated test desktop")
     parser.add_argument("bin", type=Path)
     parser.add_argument("source", type=Path)
     parser.add_argument("out", type=Path)
@@ -44,7 +46,8 @@ def main():
             CheckForUpdates=False, MaxClipsFolderSizeGB=0, NotificationType="none",
             PlaySoundNotification=False)), encoding="utf-8")
         env = dict(os.environ, TEMP=directory, TMP=directory, CLIPPY_PROFILE="1", CLIPPY_LATENCY="1")
-        pattern = subprocess.Popen([args.source.resolve(), "animated", "28", output / "source.csv"])
+        pattern = subprocess.Popen([args.source.resolve(), "animated", "28", output / "source.csv",
+                                    "--approved-dedicated-desktop"])
         try:
             time.sleep(1)
             if pattern.poll() is not None:

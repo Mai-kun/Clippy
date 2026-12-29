@@ -1,6 +1,6 @@
 // Standalone Windows workload. Keep outside Clippy's **/*.cs compilation glob.
 // C:/Users/Admin/AppData/Local/BuildMgr/buildmgr.exe run --agent codex C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:x64 /optimize+ /out:$env:TEMP\source.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll src\tools\latency-source.cs.txt
-// & "$env:TEMP/source.exe" animated 370 "$env:TEMP/source.csv" markers
+// Only after separate approval on a dedicated test desktop, append --approved-dedicated-desktop.
 //   animated | fast | static   seconds   new-log-path   [markers] [fullscreen]
 // Top-right 640x360 by default. Use fullscreen only on a dedicated desktop.
 // Capture the same physical display at the same refresh in each trial. Compare
@@ -119,6 +119,8 @@ sealed class Source : Form
     [STAThread]
     static int Main(string[] args)
     {
+        if (args.Length == 0 || args[args.Length - 1] != "--approved-dedicated-desktop") return 3;
+        Array.Resize(ref args, args.Length - 1);
         Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
         int seconds;
         bool markers = Array.IndexOf(args, "markers", Math.Min(3, args.Length)) >= 0;
