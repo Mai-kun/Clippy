@@ -15,6 +15,7 @@ internal static class TraySelfTest
     {
         var failures = 0;
         failures += Check("Tray: every key and bitrate offered is one the config accepts", Choices);
+        failures += Check("Tray: only decodable history is offered", RecordingLabels);
         failures += Check("Tray: a key that saves the other clip is refused", TakenKeys);
         failures += Check("Tray: a storage limit names what it deletes", LimitTexts);
         failures += Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
@@ -29,6 +30,18 @@ internal static class TraySelfTest
         failures += Check("Tray: the folder dialog asks for a folder and can be cancelled", FolderDialog);
 #endif
         return failures;
+    }
+
+    private static void RecordingLabels()
+    {
+        foreach (var state in new[] { RecordingState.Buffering, RecordingState.Recovering,
+                                      RecordingState.Paused, RecordingState.Unavailable })
+            Expect(new RecordingStatus(state, 30).CanSave, false, state.ToString());
+        Expect(new RecordingStatus(RecordingState.Paused).ToggleLabel, "Resume Recording", "paused action");
+        Expect(new RecordingStatus(RecordingState.Recording, 190.99).Label, "Recording — 3:10 available", "floor");
+        Expect(new RecordingStatus(RecordingState.Degraded, 1).CanSave, true, "shorter RAM clip");
+        Expect(new RecordingStatus(RecordingState.Degraded).CanSave, false, "empty RAM");
+        Expect(new RecordingStatus(RecordingState.Recording).Label, "Buffering", "waiting for keyframe");
     }
 
     /// <summary>
