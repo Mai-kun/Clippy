@@ -45,6 +45,7 @@ internal static class SmokeTest
             failures += Check("Folder picker: runs on an STA thread", FolderPickerApartment);
             failures += Check("Update: waits for the clip being written", UpdateWaitsForExport);
             failures += Check("Recovery: detect missing video output even with a live encoder", VideoOutputProgress);
+            failures += Check("Recovery: failed D3D11 replacement keeps a coherent device set", ScreenCapture.WindowsDeviceSelfTest.Run);
             failures += Check("Recording: pause releases both encoders and resumes with fresh replay", ScreenCapture.WindowsPauseSelfTest.Run);
             failures += Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
             failures += Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);

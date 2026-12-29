@@ -158,14 +158,9 @@ internal sealed partial class ScreenCapture
 
     private void ReleaseDevice()
     {
-        ReleaseStagingTexture();
         pixels = [];
-        direct3DDevice?.Dispose();
-        d3d11Context?.Dispose();
-        d3d11Device?.Dispose();
-        direct3DDevice = null;
-        d3d11Context = null;
-        d3d11Device = null;
+        try { ReleaseStagingTexture(); }
+        finally { ReleaseDeviceSet(ref d3d11Device, ref d3d11Context, ref direct3DDevice); }
     }
 
     // The health timer samples actual encoded history. Opening the menu never waits for a

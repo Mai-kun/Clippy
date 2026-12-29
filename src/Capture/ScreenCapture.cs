@@ -1137,17 +1137,13 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         if (deviceLost)
         {
-            var newDevice = CreateD3D11Device(target.Size.Width, target.Size.Height, out var newContext);
-            var (oldDevice, oldContext, oldDirect3D) = (d3d11Device, d3d11Context, direct3DDevice);
-            ReleaseStagingTexture();
-            d3d11Device = newDevice;
-            d3d11Context = newContext;
-            direct3DDevice = CaptureInterop.CreateDirect3DDevice(newDevice);
-            oldDirect3D?.Dispose();
-            oldContext?.Dispose();
-            oldDevice?.Dispose();
+            var size = target.Size;
+            void Open(out ID3D11Device device, out ID3D11DeviceContext context) =>
+                CreateD3D11Device(size.Width, size.Height, out device, out context);
 
-            RestartVideoPipeline(target.Size.Width, target.Size.Height);
+            ReplaceDevice(ref d3d11Device, ref d3d11Context, ref direct3DDevice,
+                Open, CaptureInterop.CreateDirect3DDevice, ReleaseStagingTexture);
+            RestartVideoPipeline(size.Width, size.Height);
         }
 
         if (Paused || stopped.IsSet)
@@ -1157,6 +1153,54 @@ internal sealed partial class ScreenCapture : IDisposable
             return;
         session!.StartCapture();
         deviceLost = false;
+    }
+
+    private delegate void OpenDevice<TDevice, TContext>(out TDevice device, out TContext context);
+
+    // Recover has detached the old callbacks and holds sync. A failed preparation leaves
+    // the lost set owned for retry or shutdown, never for capture. The out parameters let
+    // us release even a partial result if adapter selection or the NVENC probe throws.
+    private static void ReplaceDevice<TDevice, TContext, TWrapper>(
+        ref TDevice? device, ref TContext? context, ref TWrapper? wrapper,
+        OpenDevice<TDevice, TContext> open, Func<TDevice, TWrapper> wrap, Action releaseStaging)
+        where TDevice : class, IDisposable
+        where TContext : class, IDisposable
+        where TWrapper : class, IDisposable
+    {
+        TDevice? nextDevice = null;
+        TContext? nextContext = null;
+        TWrapper? nextWrapper = null;
+        try
+        {
+            open(out nextDevice, out nextContext);
+            if (nextDevice is null || nextContext is null)
+                throw new InvalidOperationException("D3D11 returned an incomplete device or context.");
+            nextWrapper = wrap(nextDevice) ?? throw new InvalidOperationException("Missing WinRT graphics device.");
+            releaseStaging();
+
+            // Only non-throwing assignments here. After the swap the locals own the old set.
+            (device, nextDevice) = (nextDevice, device);
+            (context, nextContext) = (nextContext, context);
+            (wrapper, nextWrapper) = (nextWrapper, wrapper);
+        }
+        finally
+        {
+            ReleaseDeviceSet(ref nextDevice, ref nextContext, ref nextWrapper);
+        }
+    }
+
+    private static void ReleaseDeviceSet<TDevice, TContext, TWrapper>(
+        ref TDevice? device, ref TContext? context, ref TWrapper? wrapper)
+        where TDevice : class, IDisposable
+        where TContext : class, IDisposable
+        where TWrapper : class, IDisposable
+    {
+        using var oldDevice = device;
+        using var oldContext = context;
+        using var oldWrapper = wrapper;
+        device = null;
+        context = null;
+        wrapper = null;
     }
 
     private void LogFrameTiming()
@@ -1445,7 +1489,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// <summary>Has to come before the device it was created on goes.</summary>
     private void ReleaseStagingTexture()
     {
-        stagingTexture?.Dispose();
+        using var texture = stagingTexture;
         stagingTexture = null;
     }
 
@@ -1480,7 +1524,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// taken if NVENC opens there, because not every NVIDIA chip has it. Windows then copies the pictures
     /// across.
     /// </remarks>
-    private ID3D11Device CreateD3D11Device(int width, int height, out ID3D11DeviceContext context)
+    private void CreateD3D11Device(int width, int height, out ID3D11Device device, out ID3D11DeviceContext context)
     {
         nvidiaRefusal = null;
         if (WantsDirect || !FfmpegLocator.Present)
@@ -1498,26 +1542,28 @@ internal sealed partial class ScreenCapture : IDisposable
                     if (i == 0)
                         break;
 
-                    if (OpenAdapter(adapter, out var nvidia, out context).Failure)
-                        continue;
-                    nvidiaRefusal = WhyNoNvenc(nvidia, width, height);
-                    if (nvidiaRefusal is null)
+                    if (OpenAdapter(adapter, out device, out context).Success)
                     {
-                        UpdateService.LogDiagnostic($"Capture: using {description.Description}, which is not the default adapter, for its NVENC.");
-                        return nvidia;
+                        nvidiaRefusal = WhyNoNvenc(device, width, height);
+                        if (nvidiaRefusal is null)
+                        {
+                            UpdateService.LogDiagnostic($"Capture: using {description.Description}, which is not the default adapter, for its NVENC.");
+                            return;
+                        }
                     }
 
-                    context.Dispose();
-                    nvidia.Dispose();
+                    // This adapter was rejected. Drop ownership before trying another.
+                    using var rejectedDevice = device;
+                    using var rejectedContext = context;
+                    device = null!;
+                    context = null!;
                 }
             }
         }
 
-        var result = OpenAdapter(null, out var device, out context);
+        var result = OpenAdapter(null, out device, out context);
         if (result.Failure)
             throw new InvalidOperationException($"D3D11CreateDevice failed: {result.Description}");
-
-        return device;
     }
 
     private static SharpGen.Runtime.Result OpenAdapter(IDXGIAdapter1? adapter, out ID3D11Device device, out ID3D11DeviceContext context) =>
