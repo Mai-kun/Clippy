@@ -1,6 +1,6 @@
 # Clippy v1.18.0 final verification
 
-**NO-GO.** The source under test is `075de93dd6a0e8146296a28a9c69664709599f1a`.
+**NO-GO.** The original verification used `075de93dd6a0e8146296a28a9c69664709599f1a`.
 The original 23 commits above v1.17.0 remain intact. Later changes are confined to
 verification and documentation. No release version, package, tag or publication.
 
@@ -161,7 +161,9 @@ pause, separate from the F9 result.
   The HEVC Hybrid IPC request returned a generic error just after pause with
   no partial file left. The result is consistent with the generation check
   during snapshot acquisition. No log proves the exact refusal or that a
-  borrowed snapshot had already been accepted. Keep that distinction open.
+  borrowed snapshot had already been accepted. The [subsequent export
+  investigation](export-pause-118.md) established a pre-acceptance refusal
+  from the absence of the muxer's entry messages.
 * In the HEVC Hybrid case a test-owned regular file blocked creation of the
   spool directory. The audio writer reported I/O failure and the label changed
   to Hybrid degraded with 31 seconds available. Clearing the fault allowed
@@ -206,3 +208,58 @@ shutdown. No visible host client, test window, host input, display changes,
 system features, installed Clippy changes or new runtime dependencies were
 required. No continuous host focus telemetry was collected. The version bump,
 release rebuilds and package checks await release-critical evidence.
+
+## Application regression follow-up
+
+The [audio repeat](audio-resume-118.md#regression-coverage) and [export
+tests](export-pause-118.md#permanent-regression-checks) confirmed the earlier
+findings. The changes in `16ae8b6` and `bfc4ed1` cover tests and evidence.
+Recorder startup, replay storage, muxing, native tray code and configuration
+remain unchanged.
+
+Both x64 Release builds succeeded through BuildMgr. Windows Native AOT
+reported the SharpGen.Runtime trimming warning IL2104. The managed Linux
+cross-build reported CA1416 for two existing Unix file-mode calls.
+The Linux suites ran in the private WSL environment with the existing
+native bridge. The tone repeat used the earlier Linux AOT build without
+the bridge to exercise the FFmpeg fallback.
+
+| Device-free suite | Windows | Linux |
+|---|---:|---:|
+| Parsers | 12 | 12 |
+| Ring | 38 | 38 |
+| MP4 with ffprobe | 32 | 32 |
+| Audio timeline | 3 | 4 |
+| Card | 13 | 9 |
+| Config | 32 | 34 |
+| Platform | 10 | 25 |
+| **Passed** | **140** | **154** |
+
+No reported skips. The Linux platform suite was rerun after adding the
+write-failure control. All ten mocked launcher tests passed. No Windows
+desktop interaction or Sandbox run was performed. Hidden native menu
+construction and destruction again left GDI at 0 and USER at 1.
+
+Older profiles without `TrayTheme` use `system`. Invalid theme values fall
+back to `system` and produce a diagnostic. The native menu stays on its
+standard path for unknown Windows builds, high or unknown contrast state,
+or missing theme exports. The config tests cover preservation of explicit
+Hybrid mode, hotkeys, comments and unknown fields. No migration is required.
+
+### Manual Windows verification checklist
+
+Use a dedicated Windows machine with Explorer, a primary display, NVIDIA
+hardware, a working audio endpoint and a test profile. All items remain open.
+
+- [ ] Load a pre-theme profile. Verify saved hotkeys, storage mode, tray
+  navigation, readable system/light/dark menus and high-contrast fallback.
+- [ ] Verify WGC, WASAPI and the actual encoder in the logs for H.264 and
+  HEVC in Only RAM and Hybrid. Exercise both short and long saves.
+- [ ] Use changing picture and sound markers. Compare startup with several
+  Resumes, saving within five seconds. Check onset, sync, fresh history,
+  producer shutdown and disabled saves while paused.
+- [ ] Race a long HEVC/Hybrid save with Pause after the disk tail fills.
+  Verify a clear refusal before acceptance or one complete MP4 after it.
+  Check for leftover parts, fully decode the clips and inspect timestamps.
+- [ ] Check capture and audio recovery, then run a 60-minute mixed session.
+  Record resource trends, tray responsiveness and clean exit while paused.
