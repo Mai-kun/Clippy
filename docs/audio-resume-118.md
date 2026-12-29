@@ -81,3 +81,28 @@ They cannot measure acoustic latency or frame-exact sync from a constant tone,
 or predict behavior of native PipeWire, hardware audio devices or WASAPI.
 The private event logs, analysis scripts and per-clip hashes are under
 `artifacts/isolated/audio-resume/` and are excluded from Git.
+
+## Regression coverage
+
+Repeated the continuous FFmpeg tone case without the observer on the same
+Linux AOT binary. The harness supplied `ram`, which falls back to the default
+`ram_only`. All four clips decoded with a 440 Hz tone, a leading keyframe,
+increasing PTS/DTS and contiguous AAC timestamps. Times are milliseconds
+from the first retained picture.
+
+| Event | First captured AAC | First audible sample |
+|---|---:|---:|
+| Startup | 538.460 | 559.773 |
+| Resume 1 | 1593.632 | 1614.965 |
+| Resume 2 | 1189.030 | 1210.342 |
+| Resume 3 | 717.969 | 739.282 |
+
+The largest track end difference was 29.438 ms. The padding again matched
+the logged arrival gap within 1 ms. The source of the wait was measured in
+the earlier instrumented runs. This repeat measures the file and recorder log.
+
+`--test-linux` now drives the recorder's replay transitions with synthetic
+packets. It checks the muxed AAC payloads and timestamps after identical
+800 ms delays on startup and Resume, a 1.984122 s delay and no delay.
+The test includes two frames arriving together and a final 122 µs padding
+packet. It needs no sound server or display for this check.

@@ -40,6 +40,7 @@ internal static partial class LinuxSelfTest
         failures += Check("video: a resolution change during a Hybrid read invalidates the snapshot", SnapshotDuringRecovery);
         failures += Check("video: rejected RAM snapshot releases its borrowed range", StaleRamSnapshot);
         failures += Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
+        failures += Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
         failures += Check("hotkeys: debounce answers never cross pause or resume", HotkeyGeneration);
         failures += Check("shutdown: no final write while an export is still running", BusyExport);
 

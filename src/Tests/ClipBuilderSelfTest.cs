@@ -14,7 +14,7 @@ internal static class ClipBuilderSelfTest
     private const string Stereo44 = "FFF15080011FFC";
     private const string Silence = "211004608C1C";
 
-    private static readonly StreamFormat H264 = new([0x67, 66, 0, 40, 1], [0x68, 1], null, 320, 240);
+    internal static readonly StreamFormat H264 = new([0x67, 66, 0, 40, 1], [0x68, 1], null, 320, 240);
 
     private static readonly StreamFormat Hevc = new(
         Convert.FromHexString("420101016000000300900000030000030078A0"), [0x44, 1, 1], [0x40, 1, 1], 320, 240);
@@ -360,7 +360,7 @@ internal static class ClipBuilderSelfTest
     }
 
     /// <summary>The samples of each track, found through the tables a player would use.</summary>
-    private static List<List<(double Milliseconds, byte[] Bytes)>> Tracks(byte[] file)
+    internal static List<List<(double Milliseconds, byte[] Bytes)>> Tracks(byte[] file)
     {
         var tracks = new List<List<(double, byte[])>>();
         var from = 0;
