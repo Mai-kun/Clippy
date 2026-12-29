@@ -137,35 +137,7 @@ internal sealed class LinuxAudioPipeline : IDisposable
         return sinks;
     }
 
-    private static string? RunPactl(params string[] arguments)
-    {
-        try
-        {
-            var startInfo = new ProcessStartInfo { FileName = "pactl", RedirectStandardOutput = true };
-            startInfo.Environment["LC_ALL"] = "C";
-            startInfo.Environment["LANG"] = "C";
-            foreach (var argument in arguments)
-                startInfo.ArgumentList.Add(argument);
-            using var process = Process.Start(startInfo);
-            if (process is null)
-                return null;
-            // Drain while waiting. A blocked sound server must not hold the restart
-            // gate during pause, or the menu lock while enumerating devices.
-            var output = process.StandardOutput.ReadToEndAsync();
-            if (!process.WaitForExit(5000))
-            {
-                process.Kill();
-                return null;
-            }
-            return process.ExitCode == 0
-                ? output.WaitAsync(TimeSpan.FromSeconds(1)).GetAwaiter().GetResult()
-                : null;
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException or TimeoutException)
-        {
-            return null;
-        }
-    }
+    private static string? RunPactl(params string[] arguments) => LinuxProcess.Probe("pactl", arguments);
 
     /// <summary>
     /// The microphone source for the mix, for a configured device. Empty means the default

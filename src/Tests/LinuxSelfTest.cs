@@ -15,6 +15,13 @@ internal static partial class LinuxSelfTest
     public static int Run()
     {
         var failures = 0;
+        failures += Check("devices: a stalled probe cannot hold a restart lock", () =>
+        {
+            var clock = Stopwatch.StartNew();
+            if (LinuxProcess.Probe("/bin/sleep", ["10"], 100) is not null || clock.Elapsed.TotalSeconds > 5)
+                return "Probe ignored its deadline";
+            return LinuxProcess.Probe("/bin/echo", ["two words"])?.Trim() == "two words" ? null : "Lost probe output";
+        });
         failures += Check("supervisor: a first build that fails is tried again", FailedFirstBuildIsRetried);
         failures += Check("supervisor: a caller with a fallback gets its answer at once", FailedFirstBuildIsFinal);
         failures += Check("dbus: a slow handshake is waited for, a dead one is given up", BusHandshake);

@@ -1,5 +1,6 @@
 #if LINUX
 using System.Runtime.InteropServices;
+using System.Diagnostics;
 
 namespace Clippy;
 
@@ -20,6 +21,33 @@ namespace Clippy;
 /// </summary>
 internal static partial class LinuxProcess
 {
+    // These device queries can run under a capture restart lock. Drain both pipes
+    // concurrently and bound the read as well as the wait for the child.
+    internal static string? Probe(string name, string[] arguments, int timeoutMs = 5000)
+    {
+        try
+        {
+            var start = new ProcessStartInfo(name) { RedirectStandardOutput = true, RedirectStandardError = true };
+            start.Environment["LC_ALL"] = "C";
+            foreach (var argument in arguments)
+                start.ArgumentList.Add(argument);
+            using var child = Process.Start(start);
+            if (child is null) return null;
+            var output = child.StandardOutput.ReadToEndAsync();
+            _ = child.StandardError.BaseStream.CopyToAsync(Stream.Null);
+            if (!child.WaitForExit(timeoutMs))
+            {
+                child.Kill();
+                return null;
+            }
+            return child.ExitCode == 0 ? output.WaitAsync(TimeSpan.FromSeconds(1)).GetAwaiter().GetResult() : null;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException or TimeoutException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// Replaces this process with <paramref name="path"/> run with <paramref name="arguments"/>
     /// (argv[0] is the path itself) and the current environment. Returns true only when exec

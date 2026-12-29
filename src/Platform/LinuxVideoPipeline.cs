@@ -211,29 +211,14 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                      ("xdpyinfo", "", @"dimensions:\s+(\d+)x(\d+)"),
                  })
         {
-            try
-            {
-                var probe = Process.Start(new ProcessStartInfo(fileName, arguments)
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                });
-                if (probe is null)
-                    continue;
-                var output = probe.StandardOutput.ReadToEnd();
-                probe.WaitForExit(5000);
-                var match = Regex.Match(output, pattern);
-                if (match.Success &&
-                    int.TryParse(match.Groups[1].Value, out var width) &&
-                    int.TryParse(match.Groups[2].Value, out var height) &&
-                    width > 0 && height > 0)
-                    return (width, height);
-            }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                // No such tool on PATH: the next probe decides.
-            }
+            var output = LinuxProcess.Probe(fileName, arguments.Length == 0 ? [] : [arguments]);
+            if (output is null) continue;
+            var match = Regex.Match(output, pattern);
+            if (match.Success &&
+                int.TryParse(match.Groups[1].Value, out var width) &&
+                int.TryParse(match.Groups[2].Value, out var height) &&
+                width > 0 && height > 0)
+                return (width, height);
         }
         Console.WriteLine("Video: could not probe the screen size (xrandr/xdpyinfo); assuming 1920x1080.");
         return (1920, 1080);
