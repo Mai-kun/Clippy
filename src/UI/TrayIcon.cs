@@ -691,7 +691,8 @@ public sealed partial class TrayIcon : IDisposable
         var whenRecording = MF_STRING | (saveClip is null || !status.CanSave ? MF_GRAYED : 0);
         AppendMenu(menu, whenRecording, IDC_SAVE_SHORT, TraySettings.SaveLabel(config.ShortClipSeconds, config.ShortClipHotkey));
         AppendMenu(menu, whenRecording, IDC_SAVE_LONG, TraySettings.SaveLabel(config.LongClipSeconds, config.LongClipHotkey));
-        AppendMenu(menu, MF_STRING | (toggleRecording is null ? MF_GRAYED : 0), IDC_TOGGLE_RECORDING, status.ToggleLabel);
+        AppendMenu(menu, MF_STRING | (toggleRecording is null || status.State == RecordingState.Pausing ? MF_GRAYED : 0),
+            IDC_TOGGLE_RECORDING, status.ToggleLabel);
         AppendMenu(menu, MF_SEPARATOR, 0, "");
         AppendMenu(menu, MF_STRING, IDC_OPEN_FOLDER, "Open Clips Folder");
         AppendMenu(menu, MF_STRING, IDC_OPEN_LAST_CLIP, "Open Last Clip");

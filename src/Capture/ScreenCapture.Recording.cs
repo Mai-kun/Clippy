@@ -7,6 +7,7 @@ internal sealed partial class ScreenCapture
     // No export takes either lock. Even generations record, odd ones are paused.
     private readonly object lifecycle = new();
     private volatile int generation;
+    private volatile bool pausing;
     private bool Paused => (generation & 1) != 0;
     private bool IsActive(int current) =>
         (current & 1) == 0 && current == generation && !disposed && !stopped.IsSet;
@@ -52,6 +53,7 @@ internal sealed partial class ScreenCapture
     {
         // An encoder may need to drain its pipes. Never do that on the tray message pump.
         var observed = generation;
+        if (pausing) return;
         _ = Task.Run(() =>
         {
             try
@@ -76,16 +78,15 @@ internal sealed partial class ScreenCapture
             if (!Paused)
             {
                 // Block new submissions before waiting for a frame already in the encoder.
+                pausing = true;
                 generation++;
                 PublishStatus(generation);
                 repeatTimer?.Change(Timeout.Infinite, Timeout.Infinite);
                 audioTimer?.Change(Timeout.Infinite, Timeout.Infinite);
-                using (new CaptureSync(sync, SyncOperation.Shutdown))
-                    captureLost = deviceLost = true;
 
                 try
                 {
-                    try { DrainEncoders(); }
+                    try { StopForPause(); }
                     finally
                     {
                         try { CloseCapture(); }
@@ -99,6 +100,8 @@ internal sealed partial class ScreenCapture
                     audioEncoder = null;
                     ClearReplay();
                     PacketBufferPool.Trim();
+                    pausing = false;
+                    PublishStatus(generation);
                 }
             }
             else
@@ -128,6 +131,30 @@ internal sealed partial class ScreenCapture
         }
     }
 
+    private void StopForPause()
+    {
+        // Audio has its own producers and is protected by lifecycle. Release the microphone
+        // and loopback even if a frame callback is stuck writing pixels under sync.
+        try
+        {
+            try { audio?.Dispose(); }
+            finally { audioEncoder?.Dispose(); }
+        }
+        finally
+        {
+            // Give an ordinary frame time to finish. A blocked synchronous pipe write cannot
+            // observe cancellation until its reader exits. No pending picture is needed on pause.
+            if (!Monitor.TryEnter(sync, TimeSpan.FromMilliseconds(100)))
+            {
+                (encoder as FfmpegVideoEncoder)?.CancelForPause();
+                Monitor.Enter(sync);
+            }
+            try { captureLost = deviceLost = true; }
+            finally { Monitor.Exit(sync); }
+            encoder?.Dispose();
+        }
+    }
+
     private void ReleaseDevice()
     {
         ReleaseStagingTexture();
@@ -154,6 +181,7 @@ internal sealed partial class ScreenCapture
 
     private RecordingStatus ObserveRecording()
     {
+        if (pausing) return new(RecordingState.Pausing);
         if (Paused) return new(RecordingState.Paused);
         if (problem == NotStarted) return new(RecordingState.Buffering);
         // Health already checked Failed under sync. Repeating that check here can race the

@@ -123,6 +123,9 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
     /// </summary>
     public bool Failed => disposed || ffmpeg.HasExited;
 
+    // Called outside the frame lock so the thread holding it can finish its pipe write.
+    internal void CancelForPause() => ffmpeg.CancelForPause();
+
     /// <summary>
     /// True if the NVIDIA driver is importable at all.
     ///

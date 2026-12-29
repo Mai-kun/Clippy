@@ -696,6 +696,8 @@ internal sealed partial class ScreenCapture : IDisposable
         }
         catch (Exception ex)
         {
+            if (Paused || callbacks != sender)
+                return; // Closing the child encoder can break a pending pipe write.
             Console.WriteLine($"[wgc] frame callback threw ({ex.GetType().Name}: {ex.Message}). " +
                 "Skipping this frame; recording continues.");
 
@@ -1054,6 +1056,8 @@ internal sealed partial class ScreenCapture : IDisposable
             // From here on the new item can be lost as well.
             captureLost = false;
             RestoreCapture(target);
+            if (!IsActive(current))
+                return;
             previousOutput = videoRing?.LatestTimestamp;
             recovery.Opened(stopwatch.Elapsed.TotalSeconds, previousOutput);
             capturedMonitor = monitor;
@@ -1146,7 +1150,11 @@ internal sealed partial class ScreenCapture : IDisposable
             RestartVideoPipeline(target.Size.Width, target.Size.Height);
         }
 
+        if (Paused || stopped.IsSet)
+            return;
         OpenCapture(target);
+        if (Paused || stopped.IsSet)
+            return;
         session!.StartCapture();
         deviceLost = false;
     }
@@ -1204,7 +1212,14 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             // Its last pictures go into the ring, and must not end up behind those of the new one.
             encoder?.Dispose();
+            if (Paused || stopped.IsSet)
+                return;
             var replacement = StartVideoEncoder(videoPath, newWidth, newHeight);
+            if (Paused || stopped.IsSet)
+            {
+                replacement.Dispose();
+                return;
+            }
 
             // A track has one size and one set of parameters for its whole life, so the history goes unless
             // the new pictures are of the same kind. That is certain only for the direct encoder: ffmpeg
@@ -1583,12 +1598,11 @@ internal sealed partial class ScreenCapture : IDisposable
             }
 
             capture.Sink = opened.Write;
-            using (new CaptureSync(sync, SyncOperation.Audio))
-            {
-                if (stopped.IsSet)
-                    return;
-                (audio, audioEncoder) = (capture, opened);
-            }
+            // lifecycle serializes startup with pause and shutdown. Taking the video lock here
+            // would also keep pause out of lifecycle for the duration of a blocked pipe write.
+            if (stopped.IsSet)
+                return;
+            (audio, audioEncoder) = (capture, opened);
             capture.Start();
             if (device != config.AudioDevice)
                 capture.SwitchDevice(config.AudioDevice);

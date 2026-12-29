@@ -6,13 +6,17 @@ internal sealed partial class ScreenCapture
     // Exercise the real transition and status code without opening a monitor, endpoint or tray.
     internal static class WindowsPauseSelfTest
     {
-        private sealed class TestEncoder : IVideoEncoder, IAudioEncoder
+        private sealed class TestEncoder(ManualResetEventSlim? closed = null) : IVideoEncoder, IAudioEncoder
         {
             public StreamFormat? Format { get; } = new([1], [2], null, 16, 16);
             public bool Failed { get; private set; }
             public void StartDrain(RingBuffer target) { }
             public void Write(ReadOnlySpan<byte> samples, long qpcPosition) { }
-            public void Dispose() => Failed = true;
+            public void Dispose()
+            {
+                Failed = true;
+                closed?.Set();
+            }
         }
 
         public static void Run()
@@ -38,8 +42,9 @@ internal sealed partial class ScreenCapture
         {
             var video = capture.videoRing!;
             var audio = capture.audioRing!;
+            using var audioStopped = new ManualResetEventSlim();
             var pictures = new TestEncoder();
-            var sound = new TestEncoder();
+            var sound = new TestEncoder(audioStopped);
             capture.encoder = pictures;
             capture.audioEncoder = sound;
             capture.captureLost = false;
@@ -62,7 +67,17 @@ internal sealed partial class ScreenCapture
                 throw new InvalidOperationException("The export slot was unavailable.");
             try
             {
-                if (!Task.Run(() => capture.ChangeRecording(before)).Wait(TimeSpan.FromSeconds(5)))
+                Task pause;
+                lock (capture.sync) // Model a frame blocked in a synchronous ffmpeg pipe write.
+                {
+                    pause = Task.Run(() => capture.ChangeRecording(before));
+                    if (!audioStopped.Wait(TimeSpan.FromSeconds(5)))
+                        throw new InvalidOperationException("A stalled frame kept the audio encoder alive.");
+                    if (capture.ObserveRecording().State != RecordingState.Pausing ||
+                        capture.ExportRefusal(before) is null || pictures.Failed)
+                        throw new InvalidOperationException("Pause was advertised as complete before video stopped.");
+                }
+                if (!pause.Wait(TimeSpan.FromSeconds(5)))
                     throw new InvalidOperationException("Pause waited for a clip to finish writing.");
             }
             finally

@@ -22,6 +22,7 @@ internal sealed class FfmpegProcess : IDisposable
     private readonly StreamWriter log;
     private readonly Queue<string> lastLines = new();
     private Thread? reader;
+    private volatile bool cancelled;
 
     /// <param name="name">What it encodes, for the log.</param>
     public FfmpegProcess(string name, IEnumerable<string> arguments, string logPath)
@@ -47,6 +48,21 @@ internal sealed class FfmpegProcess : IDisposable
     public Stream Input => process.StandardInput.BaseStream;
 
     public bool HasExited => process.HasExited;
+
+    // A pause discards pending frames. Terminate only this encoder child, never the
+    // caller's other processes. The normal owner still closes and joins the pipes.
+    internal void CancelForPause()
+    {
+        try
+        {
+            cancelled = true;
+            process.Kill();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+        {
+            // A concurrent resize can already have retired this encoder.
+        }
+    }
 
     /// <summary>Starts an ffmpeg. A bare Win32Exception names neither ffmpeg nor what to do about it.</summary>
     public static Process Launch(IEnumerable<string> arguments, bool redirectInput)
@@ -128,7 +144,7 @@ internal sealed class FfmpegProcess : IDisposable
             log.Dispose();
         }
 
-        if (!ended || process.ExitCode != 0)
+        if (!ended || (!cancelled && process.ExitCode != 0))
         {
             lock (log)
                 UpdateService.LogDiagnostic($"{name}: ffmpeg {(ended ? $"ended with code {process.ExitCode}" : "hung and was stopped")}. " +
