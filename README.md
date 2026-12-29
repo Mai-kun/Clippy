@@ -82,6 +82,7 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 |---|---|---|
 | `OutputFolder` | `clips` | Folder for saved clips |
 | `LogsFolder` | `logs` | Folder for the logs of ffmpeg. At startup only the 10 newest session logs are kept; no other file in the folder is touched. Clippy's own logs are always in `logs` next to the program |
+| `TrayTheme` | `system` | Config only. After **Restart**, Windows requests the system (`system`), light (`light`) or dark (`dark`) menu appearance. High contrast and unsupported builds keep native defaults. The Linux desktop controls rendering. |
 | `BufferStorageMode` | `ram_only` | Replay storage, either `ram_only` or `hybrid` |
 | `MaxBufferMemoryMB` | `1024` | Shared video and audio buffer limit in MiB for Only RAM (1–4096) |
 | `ShortClipSeconds` | `30` | Short clip length (F8), greater than 0 and up to 1800 seconds |
@@ -151,7 +152,11 @@ A plain Windows PC may not play HEVC clips, and that includes the PC of a friend
 
 ## System tray menu
 
-Right-click the tray icon next to the clock for the menu. On Windows a double-click opens the clips folder, and the text under the mouse pointer says whether Clippy is recording and, if not, why; on Linux a left click saves a short clip.
+Right-click the tray icon. The first row shows recording health and the replay time you can save. Windows also shows this in the icon tooltip. Double-click on Windows to open the clips folder. Left-click on Linux to save a short clip.
+
+**Pause Recording** stops video and audio and clears replay history. **Resume Recording** starts fresh. Restarting Clippy also starts recording. The save keys (F8 and F9 by default) cannot save while paused or before new history is ready. If only part of the requested replay is available, Clippy saves it and shows the actual and requested durations.
+
+Use **Replay Settings** for durations and storage, **Video Settings** and **Audio Settings** for capture, and **Hotkeys** and **Notifications** for feedback and controls. **Advanced** contains the config file, folders and platform-specific actions.
 
 | Menu item | What it does |
 |---|---|
@@ -160,6 +165,7 @@ Right-click the tray icon next to the clock for the menu. On Windows a double-cl
 | **Open Last Clip** | play the freshest clip in your default player |
 | **Select Clips Folder...** | pick the clips folder via the system dialog |
 | **Select Screen / Monitor...** | Linux only: choose another screen to record |
+| **Copy Diagnostics** | Windows only. Copy recording status and startup preferences without paths or device names |
 | **Open Config** | open the settings file, `config.json`, in a text editor |
 | **Short Clip Duration** | short clip length: 15 / 30 / 60 seconds |
 | **Long Clip Duration** | long clip length: 1 / 2 / 3 / 5 minutes |
