@@ -84,6 +84,32 @@ class Isolation(unittest.TestCase):
         self.assertIn("guest.ps1", copied)
         self.assertFalse({"config.json", "secret.txt", "clip.mp4", "extra.dll"} & copied.keys())
 
+    def test_upgrade_requires_two_distinct_installers_in_guest(self):
+        baseline = self.root / "old.exe"
+        upgrade = self.root / "new.exe"
+        baseline.write_bytes(b"old")
+        for guest, old in [(True, None), (True, baseline), (False, baseline)]:
+            with self.assertRaises(ValueError):
+                run.stage(self.root, self.payload, guest, old, upgrade)
+        for name in ("Clippy.exe", "config.example.json", "clippy_nvenc.dll"):
+            (self.root / name).touch()
+        upgrade.write_bytes(b"old")
+        with self.assertRaisesRegex(ValueError, "distinct installers"):
+            run.stage(self.root, self.payload, True, baseline, upgrade)
+        upgrade.write_bytes(b"candidate")
+        with self.assertRaises(ValueError):
+            run.stage(self.root, self.payload, False, baseline, upgrade)
+        copied = run.stage(self.root, self.payload, True, baseline, upgrade)
+        self.assertNotEqual(copied["setup.exe"], copied["upgrade.exe"])
+        self.assertFalse(any(name.startswith("mp4-selftest-") for name in copied))
+
+    def test_upgrade_requests_only_installer_probe_and_still_cleans_up(self):
+        self.report["inputs"] = {"setup.exe": "old", "upgrade.exe": "new"}
+        with patch.object(run, "wsb", self.cli):
+            self.assertEqual(run.sandbox(self.payload, self.root, self.report, 1), 1)
+        self.assertTrue(self.calls[-2][-1].endswith("guest.ps1 -UpgradeOnly"))
+        self.assertEqual(self.calls[-1], ("stop", "--id", self.report["sandboxId"]))
+
     def test_cleanup_failure_is_visible(self):
         def stop_failed(*args, **kwargs):
             if args[0] == "stop":

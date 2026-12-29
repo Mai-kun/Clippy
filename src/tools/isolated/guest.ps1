@@ -1,4 +1,6 @@
 # Windows PowerShell 5.1 in a fresh Sandbox only. No desktop connection required.
+param([switch]$UpgradeOnly)
+
 $ErrorActionPreference = 'Stop'
 if ($PSScriptRoot -ne 'C:\ClippyInput' -or !(Test-Path C:\ClippyResults) -or
     !([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -or $env:USERNAME -eq 'WDAGUtilityAccount')) {
@@ -18,7 +20,7 @@ $r = [ordered]@{
     encoder = @{}
 }
 
-function Invoke-Probe([string]$name, [string]$arguments, [string]$exe = "$work\Clippy.exe") {
+function Invoke-Probe([string]$name, [string]$arguments, [string]$exe = "$work\Clippy.exe", [int]$expectedExit = 0) {
     $p = Start-Process -WindowStyle Hidden -FilePath $exe -ArgumentList $arguments -PassThru `
         -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err"
     # Keep a process handle open before waiting. Windows PowerShell 5.1 can
@@ -28,10 +30,71 @@ function Invoke-Probe([string]$name, [string]$arguments, [string]$exe = "$work\C
     $p.WaitForExit()
     if ($null -eq $p.ExitCode) { throw "Missing exit code for $name" }
     $r[$name] = $p.ExitCode
-    if ($p.ExitCode) { $r.failed += $name }
+    if ($p.ExitCode -ne $expectedExit) { $r.failed += $name }
+}
+
+function Invoke-UpgradeRehearsal {
+    $r.scope = 'silent installer binary replacement only'
+    $r.unsupported = @()
+    $app = 'C:\Installed'
+    $exe = "$app\Clippy.exe"
+    $config = "$app\config.json"
+    $clip = "$app\clips\renamed-highlight.mp4"
+    $silent = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /DIR=$app"
+    Invoke-Probe install "$silent /TASKS=!autostart,!desktopicon /LOG=$out\install.txt" "$work\setup.exe"
+    if ($r.install -or !(Test-Path "$app\unins000.exe")) { throw 'Baseline install failed' }
+    $r.previousVersion = (Get-Item $exe).VersionInfo.FileVersion
+    $r.previousHash = (Get-FileHash $exe).Hash
+    $candidate = (Get-FileHash "$work\Clippy.exe").Hash
+    if ($candidate -eq $r.previousHash) { throw 'Baseline already contains the candidate executable' }
+
+    # No TrayTheme in the old file. A renamed sentinel checks byte preservation only.
+    @{
+        BufferStorageMode='hybrid'; ShortClipHotkey='F6'; LongClipHotkey='F7'
+        VideoBitrateMbps=20; CheckForUpdates=$false; NotificationType='none'
+        PlaySoundNotification=$false; OutputFolder='clips'
+    } | ConvertTo-Json | Set-Content $config -Encoding Ascii
+    $null = New-Item -ItemType Directory "$app\clips" -Force
+    'test-owned clip sentinel' | Set-Content $clip -Encoding Ascii
+    $configHash = (Get-FileHash $config).Hash
+    $clipHash = (Get-FileHash $clip).Hash
+
+    Invoke-Probe upgrade "$silent /LOG=$out\upgrade.txt" "$work\upgrade.exe"
+    if ($r.upgrade) { throw 'Upgrade installer failed' }
+    $r.version = (Get-Item $exe).VersionInfo.FileVersion
+    $r.installedHash = (Get-FileHash $exe).Hash
+    if ($r.installedHash -ne $candidate) { throw 'Unexpected executable after upgrade' }
+    foreach ($file in 'clippy_nvenc.dll','config.example.json') {
+        if ((Get-FileHash "$app\$file").Hash -ne (Get-FileHash "$work\$file").Hash) {
+            throw "Unexpected $file after upgrade"
+        }
+    }
+
+    # Program.cs rejects this duration after reading config, before platform.RunVideo.
+    Invoke-Probe configRead '--record 1801' $exe 1
+    if (!(Select-String -Quiet -SimpleMatch 'At 20 Mbit/s it can be 1500 seconds long at most.' -Path "$out\configRead.err")) {
+        throw 'Candidate did not read the configured bitrate'
+    }
+    $settings = Get-Content $config -Raw | ConvertFrom-Json
+    $r.storage = $settings.BufferStorageMode
+    $r.hotkeys = @($settings.ShortClipHotkey, $settings.LongClipHotkey)
+    if ($r.storage -ne 'hybrid' -or ($r.hotkeys -join ',') -ne 'F6,F7') { throw 'Changed replay settings' }
+    $r.configPreserved = (Get-FileHash $config).Hash -eq $configHash
+    $r.clipPreserved = (Get-FileHash $clip).Hash -eq $clipHash
+    if (!$r.configPreserved -or !$r.clipPreserved) { throw 'Upgrade changed user data' }
+
+    Invoke-Probe uninstall "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=$out\uninstall.txt" "$app\unins000.exe"
+    if ((Test-Path $exe) -or (Get-FileHash $config).Hash -ne $configHash -or (Get-FileHash $clip).Hash -ne $clipHash) {
+        throw 'Uninstall left the recorder or changed user data'
+    }
 }
 
 try {
+    if ($UpgradeOnly) {
+        Invoke-UpgradeRehearsal
+        $r.complete = $true
+        return
+    }
     Add-Type -AssemblyName System.Windows.Forms,System.Drawing
     $r.screens = @([Windows.Forms.Screen]::AllScreens | ForEach-Object { $_.Bounds.ToString() })
     $r.explorer = [bool](Get-Process explorer -ErrorAction SilentlyContinue)

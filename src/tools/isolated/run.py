@@ -31,7 +31,9 @@ def audit():
                              capture_output=True, check=True).stdout)
 
 
-def stage(folder, dest, sandbox, installer):
+def stage(folder, dest, sandbox, installer, upgrade_installer=None):
+    if upgrade_installer and not (sandbox and installer and installer.is_file() and upgrade_installer.is_file()):
+        raise ValueError("Upgrade rehearsal requires Sandbox and two existing installers")
     files = [folder / "Clippy.exe", folder / "config.example.json"]
     managed = (folder / "Clippy.dll").exists()
     if managed:
@@ -41,14 +43,20 @@ def stage(folder, dest, sandbox, installer):
         files += [folder / "Clippy.deps.json", folder / "Clippy.runtimeconfig.json"]
     elif sandbox:
         files += [folder / "clippy_nvenc.dll"]
-    files.extend((SRC / "Tests").glob("mp4-selftest-*"))
+    if not upgrade_installer:
+        files.extend((SRC / "Tests").glob("mp4-selftest-*"))
     for file in files:
         shutil.copyfile(file, dest / file.name)
     if sandbox:
         shutil.copyfile(HERE / "guest.ps1", dest / "guest.ps1")
         if installer:
             shutil.copyfile(installer, dest / "setup.exe")
-    return {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in dest.iterdir()}
+        if upgrade_installer:
+            shutil.copyfile(upgrade_installer, dest / "upgrade.exe")
+    hashes = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in dest.iterdir()}
+    if upgrade_installer and hashes["setup.exe"] == hashes["upgrade.exe"]:
+        raise ValueError("Upgrade rehearsal requires distinct installers")
+    return hashes
 
 
 def logic(payload, run, report, timeout):
@@ -105,6 +113,8 @@ def sandbox(payload, run, report, timeout):
             report["loginError"] = str(error)
         mode = "ExistingLogin" if report["interactive"] else "System"
         script = r"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ClippyInput\guest.ps1"
+        if "upgrade.exe" in report.get("inputs", {}):
+            script += " -UpgradeOnly"
         deadline = time.monotonic() + timeout
         result = wsb(*command, mode, "--command", script, timeout=timeout)
         if result.get("ExitCode") not in (0, None):
@@ -130,10 +140,14 @@ def main():
     parser.add_argument("suite", choices=["audit", "logic", "sandbox", "hardware"])
     parser.add_argument("--bin", type=Path, help="trusted local build output")
     parser.add_argument("--installer", type=Path, help="optional trusted Inno installer, Sandbox only")
+    parser.add_argument("--upgrade-installer", type=Path,
+                        help="only rehearse a silent upgrade from --installer to this trusted Inno build")
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args()
     if args.timeout <= 0 or (args.suite in ("logic", "sandbox") and not args.bin):
         parser.error("Use a positive timeout and provide --bin for logic/sandbox")
+    if args.upgrade_installer and (args.suite != "sandbox" or not args.installer):
+        parser.error("--upgrade-installer requires sandbox with --installer")
     run = SRC.parent / "artifacts" / "isolated" / uuid.uuid4().hex
     run.mkdir(parents=True)
     print(run, flush=True)
@@ -155,7 +169,7 @@ def main():
             if "blocked" not in report:
                 with tempfile.TemporaryDirectory(dir=run) as staging:
                     payload = Path(staging)
-                    report["inputs"] = stage(args.bin.resolve(), payload, guest, args.installer)
+                    report["inputs"] = stage(args.bin.resolve(), payload, guest, args.installer, args.upgrade_installer)
                     runner = sandbox if guest else logic
                     report["exit"] = runner(payload, run, report, args.timeout)
     except Exception as error:
