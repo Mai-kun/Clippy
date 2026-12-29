@@ -390,8 +390,13 @@ jobs:
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
           name: Clippy ${{ github.ref_name }} — Discord Audio Reliability
           body: |
-            - Fixed a Windows audio handoff that could discard the first packets from a replacement source.
-            - When Ignore Discord Sound is enabled, Clippy suspends system sound and retries if it cannot check for Discord or start the required exclusion stream. Video and microphone recording can continue.
-            - Discord detection checks one desktop process tree every two seconds. Previously recorded audio remains in replay history. Source startup delays can still cause short gaps.
+            - Fixed a Windows audio handoff that could discard the first packets from a replacement capture source.
+            - Fixed Discord exclusion reverting to unfiltered system audio after repeated activation failures.
+            - Improved recovery when Discord restarts or its exclusion stream becomes unavailable.
+            - System audio now pauses and retries automatically when exclusion cannot be established.
+            - Improved documentation of Discord detection and audio transition limitations.
+            - Preserved existing recording optimizations, native tray functionality, Only RAM defaults, Hybrid support and configuration compatibility.
+
+            Controlled tests eliminated a reproduced 50 ms recorder-induced audio interruption. Actual source initialization delays may still cause audio gaps.
           draft: false
           generate_release_notes: false
