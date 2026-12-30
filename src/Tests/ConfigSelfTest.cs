@@ -33,6 +33,7 @@ internal static class ConfigSelfTest
         results.Check("Config: a change leaves the rest of the file alone", ChangeKeepsTheFile);
         results.Check("Config: replay defaults, migration and explicit Hybrid survive reload", ReplaySettings);
         results.Check("Config: video defaults, bounds and frame rates preserve existing profiles", VideoSettings);
+        results.Check("Config: presets preserve manual settings and unrelated options across restarts", VideoPresets);
         results.Check("Config: monitor selection survives upgrade and unrelated settings changes", MonitorSettings);
         results.Check("Config: tray theme defaults, normalization and fallback", TrayThemeSettings);
         results.Check("Config: a broken file is kept and reported", BrokenFile);
@@ -298,6 +299,59 @@ internal static class ConfigSelfTest
                 Expect(File.ReadAllText(path), json, "corrections leave file alone");
             });
         }
+    }
+
+    private static void VideoPresets()
+    {
+        var defaults = new ClippyConfig();
+        Expect(VideoQuality.From(defaults).Preset, 1, "fresh install uses Balanced");
+        Expect(VideoQuality.Choose(defaults, VideoQuality.Custom), null, "no saved custom values");
+        Expect(TraySettings.Bitrates(17).Count(x => x == 17), 1, "manual bitrate visible");
+        Expect(TraySettings.Bitrates(3).Count(x => x == 3), 1, "preset bitrate visible");
+
+        const string old = """
+            { "VideoBitrateMbps": 17, "VideoCodec": "h264", "VideoEncoder": "libx264",
+              "WindowsMonitor": "saved", "BufferStorageMode": "hybrid", "MaxBufferMemoryMB": 256,
+              "ShortClipHotkey": "F6", "RecordMicrophone": true, "LongClipSeconds": 120,
+              "OutputFolder": "archive", "IgnoreDiscord": true }
+            """;
+        WithConfigFile(old, path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            var custom = VideoQuality.From(config);
+            Expect(custom.Preset, VideoQuality.Custom, "existing custom bitrate");
+            VideoQuality[] expected = [new("720p", 30, 3), new("native", 60, 6), new("native", 60, 12), custom];
+            for (var i = 0; i < expected.Length; i++)
+            {
+                Expect(config.Update(VideoQuality.Choose(config, i)!), null, "one preset save");
+                Expect(VideoQuality.From(config), expected[i], "preset applied in memory");
+                config = ClippyConfig.LoadFrom(path);
+                Expect(VideoQuality.From(config), expected[i], "preset persisted");
+                Expect(VideoQuality.From(config).Preset, i, "effective preset");
+                Expect((config.VideoCodec, config.VideoEncoder, config.BufferStorageMode, config.MaxBufferMemoryMB,
+                        config.ShortClipHotkey, config.RecordMicrophone, config.LongClipSeconds, config.OutputFolder),
+                    ("h264", "libx264", "hybrid", 256, "F6", true, 120d, "archive"), "other settings");
+                var text = File.ReadAllText(path);
+                Expect(text.Contains("\"WindowsMonitor\": \"saved\"") && text.Contains("\"IgnoreDiscord\": true"),
+                    true, "platform settings untouched");
+            }
+
+            config.Update(VideoQuality.Manual(config, c => c.VideoFrameRate = 30));
+            config.Update(VideoQuality.Manual(config, c => c.VideoBitrateMbps = 3));
+            Expect(VideoQuality.From(config).Preset, VideoQuality.Custom, "manual change");
+            config.Update(VideoQuality.Manual(config, c => c.VideoResolution = "720p"));
+            Expect(VideoQuality.From(config).Preset, 0, "matching settings resolve to Performance");
+            config = ClippyConfig.LoadFrom(path);
+            config.Update(VideoQuality.Choose(config, VideoQuality.Custom)!);
+            Expect(VideoQuality.From(config), new("native", 30, 3), "last custom restored");
+        });
+
+        WithConfigFile("""{"LastCustomVideo":{"Resolution":"8k","FrameRate":240,"BitrateMbps":1}}""", path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect(config.LastCustomVideo, null, "bad restore point ignored");
+            Expect(VideoQuality.From(config).Preset, 1, "invalid restore point does not override active recording");
+        });
     }
 
     private static void MonitorSettings()

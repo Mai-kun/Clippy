@@ -128,6 +128,10 @@ public sealed class ClippyConfig
     public string VideoResolution { get; set; } = "native";
     public static readonly string[] SupportedVideoResolutions = ["native", "1080p", "900p", "720p", "480p"];
 
+    /// <summary>One restore point when switching from manual settings to a preset.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public VideoQuality? LastCustomVideo { get; set; }
+
     /// <summary>
     /// Video bitrate in Mbps, used by the hardware (NVENC) rate control. The replay holds encoded
     /// video, so this is close to a direct multiplier on the size of the history and each saved clip.
@@ -431,6 +435,7 @@ public sealed class ClippyConfig
         Check(nameof(VideoFrameRate), SupportedVideoFrameRates.Contains(VideoFrameRate), () => VideoFrameRate = 60);
         VideoResolution = VideoResolution.Trim().ToLowerInvariant();
         Check(nameof(VideoResolution), SupportedVideoResolutions.Contains(VideoResolution), () => VideoResolution = "native");
+        Check(nameof(LastCustomVideo), LastCustomVideo is null or { IsCustomChoice: true }, () => LastCustomVideo = null);
         Check(nameof(NotificationType), SupportedNotificationTypes.Contains(NotificationType, StringComparer.OrdinalIgnoreCase),
             () => NotificationType = "overlay");
         TrayTheme = TrayTheme.Trim().ToLowerInvariant();

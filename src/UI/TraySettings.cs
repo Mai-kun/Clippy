@@ -99,7 +99,15 @@ internal static class TraySettings
     /// <summary>The row that looks for an update, and that installs the one a check has found.</summary>
     public static string UpdateLabel(string? tag) => tag is null ? "Check for Updates" : $"Update to {tag}";
 
-    public static readonly int[] BitratesMbps = [2, 4, 6, 8, 12, 16, 20, 25, 30, 50];
+    public static readonly string[] QualityPresets = ["Performance", "Balanced", "Quality", "Custom"];
+
+    public static string ResolutionLabel(string value) => value == "native" ? "Native" : value;
+
+    public static readonly int[] BitratesMbps = [2, 3, 4, 6, 8, 12, 16, 20, 25, 30, 50];
+
+    // Keep the command IDs of regular choices stable when the config has a hand-edited bitrate.
+    public static int[] Bitrates(int current) =>
+        BitratesMbps.Contains(current) ? BitratesMbps : [.. BitratesMbps, current];
 
     /// <summary>With what the choice costs: a megabit per second is 7.5 MB of clip per minute.</summary>
     public static string BitrateLabel(int mbps) =>
