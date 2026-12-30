@@ -51,7 +51,7 @@ Unpack the archive and run `./install.sh`. No sudo needed: it installs to `~/.lo
 
 > `ffmpeg.exe` is **not** required: direct access to the NVENC chip (`clippy_nvenc.dll`) plus Windows Media Foundation for system-audio encoding make Clippy fully self-contained. Only without NVENC (e.g. AMD/Intel GPUs) does it need ffmpeg: drop `ffmpeg.exe` next to the exe or put it on your PATH.
 
-Once started, Clippy quietly appears in the system tray next to the clock. Launch any game — hit **F8** right after a spectacular moment to save the last 30 seconds, or **F9** for the last 3 minutes. What is recorded is your main display, the one Windows calls the primary monitor.
+Once started, Clippy quietly appears in the system tray next to the clock. Launch any game — hit **F8** right after a spectacular moment to save the last 30 seconds, or **F9** for the last 3 minutes. Clippy records the primary Windows display by default. Choose another in **Video Settings → Monitor**.
 
 To quit: right-click the tray icon → **Exit**.
 
@@ -93,6 +93,7 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 | `CustomSoundPath` | `""` | Custom notification sound (`.wav`); empty or missing file = the sound built into `Clippy.exe` |
 | `NotificationType` | `overlay` | Save notification style: `overlay` (Medal / ShadowPlay banner), `windows_toast` (system notification) or `none` (sound only) |
 | `CheckForUpdates` | `true` | Ask GitHub for a newer version on startup, and every hour until it answers. Nothing is installed without a click |
+| `WindowsMonitor` | `""` | Windows only. Empty or missing follows the primary display. The tray saves a specific monitor’s device interface path here. |
 | `VideoEncoder` | `nvenc_direct` | Encoder: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `h264_qsv` (Intel) / `h264_amf` (AMD) / `libx264` (CPU). On Windows all but the first need ffmpeg, and the first is used when there is none. On Linux `libx264` is the CPU and every other value is NVENC |
 | `VideoCodec` | `hevc` | Video codec: `hevc` (H.265, ~2× more efficient) / `h264` |
 | `VideoBitrateMbps` | `6` | Target video bitrate in Mbps (2–50). The CPU encoder ignores it and keeps a constant quality |
@@ -150,6 +151,16 @@ A plain Windows PC may not play HEVC clips, and that includes the PC of a friend
 
 ---
 
+## Windows monitor selection and recovery
+
+In **Video Settings → Monitor**, **Primary Monitor (Automatic)** follows changes to the primary display. Choose a named display to keep recording that one across restarts. If it disappears, the menu marks the saved choice unavailable. Clippy retries that display and never switches to another on its own. You can choose another display at any time.
+
+Windows can assign a different device path after a port or driver change. If the saved choice stays unavailable, select the monitor again. Mirrored displays that share a capture source cannot be selected individually.
+
+After Windows reports sleep and wake, Clippy reopens previously active capture and leaves a paused recorder paused. A wake, monitor switch or capture size change starts fresh replay history for video and audio. Saves that already have a snapshot can finish. Clippy retries failed audio devices independently of video. When Discord filtering is required but unavailable, system audio stays off until filtering recovers.
+
+Recovery depends on notifications and drivers. Physical sleep, unplugging a display or audio device, and a GPU reset remain unverified. Simulated failures cannot establish how a particular device will recover.
+
 ## System tray menu
 
 Pausing preserves saved clips. If Clippy has already taken a snapshot for a save, it can finish writing the file while paused.
@@ -166,6 +177,7 @@ Use **Replay Settings** for durations and storage, **Video Settings** and **Audi
 | **Open Clips Folder** | open the clips folder in your default file manager |
 | **Open Last Clip** | play the freshest clip in your default player |
 | **Select Clips Folder...** | pick the clips folder via the system dialog |
+| **Video Settings → Monitor** | Windows only. Follow the primary display or select one monitor by name and resolution |
 | **Select Screen / Monitor...** | Linux only: choose another screen to record |
 | **Copy Diagnostics** | Windows only. Copy recording status and startup preferences without paths or device names |
 | **Open Config** | open the settings file, `config.json`, in a text editor |
