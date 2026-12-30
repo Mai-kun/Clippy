@@ -63,32 +63,13 @@ jobs:
           CLIPPY_REQUIRE_ALL_TESTS: '1'
         run: python .github/scripts/selftests.py publish
 
-      # Clean test artifacts, debug symbols, and unneeded files so end users receive
-      # a clean directory: only Clippy.exe, clippy_nvenc.dll, config.example.json and the licences.
-      # ffmpeg is NOT bundled: Direct NVENC and Media Foundation work out of the box (~7-8 MB release).
+      # Fixtures run from an isolated directory. The installer and ZIP must use
+      # the same six files. The verifier rejects any unexpected payload.
       - name: Clean release distribution
         shell: pwsh
         run: |
-          Get-ChildItem -Path publish -Filter 'mp4-selftest-*' | Remove-Item -Force
-          Get-ChildItem -Path publish -Filter '*.pdb' | Remove-Item -Force
-          # Setup installs everything that is left here, over the user's own logs in this case.
-          if (Test-Path 'publish/logs') {
-            Remove-Item 'publish/logs' -Recurse -Force
-          }
-          if (Test-Path 'publish/Tests') {
-            Remove-Item 'publish/Tests' -Recurse -Force
-          }
-          if (Test-Path 'publish/README.md') {
-            Remove-Item 'publish/README.md' -Force
-          }
-          if (Test-Path 'publish/ffmpeg.exe') {
-            Remove-Item 'publish/ffmpeg.exe' -Force
-          }
-          if (-not (Test-Path 'publish/config.example.json')) {
-            Copy-Item config.example.json publish/config.example.json
-          }
-          "Clean publish folder contents:"
-          Get-ChildItem publish | Select-Object Name, Length
+          Get-ChildItem publish -Filter '*.pdb' | Remove-Item
+          New-Item -ItemType Directory -Path dist-win
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
@@ -96,10 +77,6 @@ jobs:
       - name: Compile the installer
         shell: pwsh
         run: |
-          # A stale setup from an earlier run would be uploaded as if it were this release's, so the
-          # output directory starts empty.
-          Remove-Item artifacts -Recurse -Force -ErrorAction SilentlyContinue
-
           # ISCC does not land on PATH in a fresh runner shell, so it is located the way Inno
           # itself documents: under Program Files, by directory name.
           $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*","${env:ProgramFiles}\Inno Setup*" `
@@ -117,44 +94,15 @@ jobs:
             throw "Inno Setup and Clippy disagree on version $version"
           }
 
-          & $iscc.FullName "/DPublishVersion=$version" "installer\clippy.iss"
+          & $iscc.FullName "/O$PWD\dist-win" "/DPublishVersion=$version" "installer\clippy.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit $LASTEXITCODE" }
-
-          Get-ChildItem artifacts -Filter 'Clippy-Setup.exe' |
-            Select-Object Name, @{n='MB'; e={ [math]::Round($_.Length/1MB, 2) } }
 
       - name: Package
         shell: pwsh
-        run: |
-          # Optimal, not NoCompression. That was the right call when the archive held a 6 MB native
-          # exe, which deflate cannot improve. It stopped being right once ffmpeg (~200 MB of
-          # libraries and tables) went in: a stored archive was 443 MB, and deflating the same
-          # payload costs a second or two of packaging and takes it to roughly 40 MB.
-          # The zip keeps the name it has always had. Renaming it to "...-portable.zip" looks tidier
-          # but strands every existing copy: the updater in those builds looks for the old name,
-          # would find nothing in this release, and would silently stop updating. The installer does
-          # not have that problem, because it is a brand new asset nobody looks for yet.
-          Compress-Archive -Path publish/* -DestinationPath Clippy-win-x64.zip -CompressionLevel Optimal
+        run: Compress-Archive -Path publish/* -DestinationPath dist-win/Clippy-win-x64.zip -CompressionLevel Optimal
 
-          $zip = Get-Item Clippy-win-x64.zip
-          "archive: {0:N1} MB" -f ($zip.Length / 1MB)
-          "contents:"
-          Get-ChildItem publish | Select-Object Name, Length
-
-      # The Windows job does NOT create the GitHub Release. The release step lives in the separate
-      # "release" job below, which needs both build jobs to succeed -- a half-shipped release that
-      # appeared before the Linux build failed is exactly what this shape exists to prevent.
-      - name: Stage the release files
-        shell: pwsh
-        run: |
-          # upload-artifact roots the archive at the least common ancestor of the search paths, so
-          # uploading artifacts\Clippy-Setup.exe and Clippy-win-x64.zip as two paths would land in
-          # the download as artifacts\Clippy-Setup.exe and break the release job's flat layout.
-          # Copying both into one folder makes the upload a plain single-path case.
-          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
-          Copy-Item artifacts/Clippy-Setup.exe dist-win/
-          Copy-Item Clippy-win-x64.zip dist-win/
-          Get-ChildItem dist-win
+      - name: Verify Windows packages
+        run: python .github/scripts/verify-package.py windows dist-win --publish publish
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -222,23 +170,15 @@ jobs:
 
       - name: Package Clippy-linux-x64.tar.gz
         run: |
-          # A stale archive from an earlier run would be uploaded as if it were this release's.
-          rm -f Clippy-linux-x64.tar.gz
-          mkdir -p pkg
-          cp publish-linux/Clippy pkg/Clippy
-          cp src/native-linux/target/release/libclippy_linux.so pkg/libclippy_linux.so
-          cp config.example.json LICENSE THIRD-PARTY-NOTICES.md publish-linux/THIRD-PARTY-NOTICES-DOTNET.txt pkg/
-          cp installer/linux/install.sh pkg/install.sh
-          cp installer/linux/uninstall.sh pkg/uninstall.sh
-          chmod +x pkg/Clippy pkg/install.sh pkg/uninstall.sh pkg/libclippy_linux.so
-          # The binary, native bridge, install scripts, sample config and licences ship: fixtures and
-          # .dbg stay out.
+          mkdir pkg
+          cp publish-linux/{Clippy,libclippy_linux.so,config.example.json,LICENSE,THIRD-PARTY-NOTICES.md,THIRD-PARTY-NOTICES-DOTNET.txt} pkg/
+          cp installer/linux/{install,uninstall}.sh pkg/
+          chmod 755 pkg/Clippy pkg/*.sh pkg/libclippy_linux.so
+          chmod 644 pkg/LICENSE pkg/config.example.json pkg/THIRD-PARTY-NOTICES*
           tar -czf Clippy-linux-x64.tar.gz -C pkg .
-          tar -tzf Clippy-linux-x64.tar.gz
-          # This is a bash step, not PowerShell: a bare "archive: ..." expression line would be
-          # executed as the command `archive:` (exit 127), which is how the first v1.5.0 tag died
-          # AFTER the tarball was already packed fine.
-          echo "archive: $(du -h Clippy-linux-x64.tar.gz | cut -f1)"
+
+      - name: Verify Linux package
+        run: python3 .github/scripts/verify-package.py linux . --publish publish-linux
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -266,13 +206,12 @@ jobs:
           pattern: '*'
           path: dist
           merge-multiple: true
+          digest-mismatch: error
 
       - name: List the assembled release files
         run: |
-          ls -lh dist/
-          test -f dist/Clippy-Setup.exe
-          test -f dist/Clippy-win-x64.zip
-          test -f dist/Clippy-linux-x64.tar.gz
+          cd dist
+          sha256sum Clippy-Setup.exe Clippy-win-x64.zip Clippy-linux-x64.tar.gz
 
       # The release action can update an existing release on a rerun. Refuse that case,
       # including drafts, and fail closed if GitHub cannot list the releases.
@@ -303,6 +242,7 @@ jobs:
           # artifacts\ while this glob looked in the repository root, and the first v1.0.4 release
           # published a zip and no installer without failing a single step.
           fail_on_unmatched_files: true
+          overwrite_files: false
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
           name: Clippy ${{ github.ref_name }} — Discord Audio Reliability
           body: |
