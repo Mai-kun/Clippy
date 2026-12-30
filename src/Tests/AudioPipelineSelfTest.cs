@@ -838,6 +838,72 @@ internal static class AudioPipelineSelfTest
         Require(Volatile.Read(ref warnings) == 1, "asynchronous failures must report one outage");
     }
 
+    // Keep callbacks after retirement, as an endpoint can still have packets in flight.
+    // An unavailable exclusion stream must silence only the system track.
+    private static void SeparateDiscordRecovery()
+    {
+        LoopbackPacketHandler? ordinary = null, filtered = null, voice = null;
+        var outputs = new FakeEndpoints
+        {
+            Devices = { ["speakers"] = Stereo },
+            OnStart = send => Volatile.Write(ref ordinary, send),
+        };
+        var microphones = new FakeEndpoints
+        {
+            Devices = { ["speakers"] = Stereo },
+            OnStart = send => Volatile.Write(ref voice, send),
+        };
+        var attempts = new ConcurrentQueue<FakeRecorder>();
+        var refuse = true;
+        using var filter = new DiscordFilter(outputs, false, () => 20, (_, id) =>
+        {
+            var stream = new FakeRecorder(id, Stereo)
+            {
+                StartFails = Volatile.Read(ref refuse),
+                OnStart = send => Volatile.Write(ref filtered, send),
+            };
+            attempts.Enqueue(stream);
+            return stream;
+        }, _ => { }, Timeout.InfiniteTimeSpan);
+        var system = new List<float>();
+        var mic = new List<float>();
+        using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, filter, microphones, Fast)
+        {
+            SeparateAudioTracks = true,
+            Sink = (packet, _) => system.Add(AudioCapture.Peak(MemoryMarshal.Cast<byte, float>(packet))),
+            MicrophoneSink = (packet, _) => mic.Add(AudioCapture.Peak(MemoryMarshal.Cast<byte, float>(packet))),
+        };
+        var config = new ClippyConfig { RecordMicrophone = true, IgnoreDiscord = false };
+        capture.Start();
+        capture.ApplySettings(config);
+        Require(SpinWait.SpinUntil(() => Volatile.Read(ref ordinary) != null && Volatile.Read(ref voice) != null, 3000),
+            "independent sources did not start before exclusion");
+        var start = Position(System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency - 1);
+        var previous = ordinary!;
+        previous(Level(Stereo, 0.125f), start);
+        config.IgnoreDiscord = true;
+        capture.ApplySettings(config);
+        previous(Level(Stereo, 0.75f), start + Position(PacketSeconds));
+        Require(SpinWait.SpinUntil(() => attempts.Count(r => r.StartFails && r.Disposed) >= 2, 3000),
+            "system exclusion failed to retry");
+        previous(Level(Stereo, 0.75f), start + Position(2 * PacketSeconds));
+        voice!(Level(Stereo, 0.5f), start + Position(2 * PacketSeconds));
+        Require(system is [0.125f] && mic is [0.5f] && outputs.Last.Disposed,
+            "an exclusion failure leaked loopback or silenced the microphone");
+
+        Volatile.Write(ref refuse, false);
+        Require(SpinWait.SpinUntil(() => Volatile.Read(ref filtered) != null, 3000), "system exclusion did not recover");
+        previous(Level(Stereo, 0.75f), start + Position(3 * PacketSeconds));
+        filtered!(Level(Stereo, 0.25f), start + Position(3 * PacketSeconds));
+        voice(Level(Stereo, 0.5f), start + Position(3 * PacketSeconds));
+        capture.Dispose();
+        filtered(Level(Stereo, 0.75f), start + Position(4 * PacketSeconds));
+        voice(Level(Stereo, 0.75f), start + Position(4 * PacketSeconds));
+        Require(system is [0.125f, 0.25f] && mic is [0.5f, 0.5f] &&
+            microphones.Opened.Count == 1 && microphones.Last.Disposed && attempts.All(r => r.Disposed),
+            "exclusion recovery changed the microphone, accepted stale audio or leaked a stream");
+    }
+
     internal static void DiscordIsLeftOut()
     {
         // The format probe prepared an ordinary endpoint before the user enabled
@@ -858,6 +924,7 @@ internal static class AudioPipelineSelfTest
         DiscordDuringActivation();
         DiscordAfterPrepare();
         DiscordEndsBeforeAudio();
+        SeparateDiscordRecovery();
         DiscordFilter.ProcessEntry[] processes =
         [
             new(30, 20, "Discord.exe"), new(20, 7, "Discord.exe"), new(40, 20, "discord.exe"),
