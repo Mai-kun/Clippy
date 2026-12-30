@@ -68,7 +68,7 @@ internal sealed unsafe partial class WindowsMenuTheme : IDisposable
         library = 0;
     }
 
-    private static bool? HighContrastEnabled()
+    internal static bool? HighContrastEnabled()
     {
         // Only ask for the flag. Freeing the SPI_GETHIGHCONTRAST scheme pointer
         // on successive menu opens corrupts the process heap on build 26300.

@@ -689,7 +689,8 @@ public sealed partial class TrayIcon : IDisposable
 
     private void ShowContextMenu()
     {
-        var menu = BuildMenu();
+        using var icons = CreateMenuIcons();
+        var menu = BuildMenu(icons: icons);
         if (menu == 0)
             return;
 
@@ -717,7 +718,7 @@ public sealed partial class TrayIcon : IDisposable
     }
 
     /// <summary>The whole menu, for the caller to show and destroy; 0 when Windows has no menu to give.</summary>
-    internal nint BuildMenu(WindowsDisplay[]? displays = null)
+    internal nint BuildMenu(WindowsDisplay[]? displays = null, MenuIcons? icons = null)
     {
         var menu = CreatePopupMenu();
         if (menu == 0)
@@ -727,25 +728,32 @@ public sealed partial class TrayIcon : IDisposable
         AppendMenu(menu, MF_STRING | MF_GRAYED, IDC_STATUS, status.Label);
         AppendMenu(menu, MF_SEPARATOR, 0, "");
         var whenRecording = MF_STRING | (saveClip is null || !status.CanSave ? MF_GRAYED : 0);
-        AppendMenu(menu, whenRecording, IDC_SAVE_SHORT, TraySettings.SaveLabel(config.ShortClipSeconds, config.ShortClipHotkey));
-        AppendMenu(menu, whenRecording, IDC_SAVE_LONG, TraySettings.SaveLabel(config.LongClipSeconds, config.LongClipHotkey));
-        AppendMenu(menu, MF_STRING | (setPaused is null || status.State == RecordingState.Pausing ? MF_GRAYED : 0),
-            status.IsPaused ? IDC_RESUME : IDC_PAUSE, status.ToggleLabel);
+        Add(IDC_SAVE_SHORT, TraySettings.SaveLabel(config.ShortClipSeconds, config.ShortClipHotkey), Glyph.Short, whenRecording);
+        Add(IDC_SAVE_LONG, TraySettings.SaveLabel(config.LongClipSeconds, config.LongClipHotkey), Glyph.Long, whenRecording);
+        Add(status.IsPaused ? IDC_RESUME : IDC_PAUSE, status.ToggleLabel, status.IsPaused ? Glyph.Play : Glyph.Pause,
+            setPaused is null || status.State == RecordingState.Pausing ? MF_GRAYED : MF_STRING);
         AppendMenu(menu, MF_SEPARATOR, 0, "");
-        AppendMenu(menu, MF_STRING, IDC_OPEN_FOLDER, "Open Clips Folder");
-        AppendMenu(menu, MF_STRING, IDC_OPEN_LAST_CLIP, "Open Last Clip");
+        Add(IDC_OPEN_FOLDER, "Open Clips Folder", Glyph.Folder);
+        Add(IDC_OPEN_LAST_CLIP, "Open Last Clip", Glyph.Clip);
         AppendMenu(menu, MF_SEPARATOR, 0, "");
-        AppendSettingsMenus(menu, displays ?? WindowsDisplays.Enumerate());
+        AppendSettingsMenus(menu, displays ?? WindowsDisplays.Enumerate(), icons);
         Submenu(menu, "Advanced",
             new(IDC_OPEN_CONFIG, "Open Config", false),
             new(IDC_PICK_FOLDER, "Select Clips Folder...", false),
             new(IDC_OPEN_LOGS, "Open Logs Folder", false),
             new(IDC_DIAGNOSTICS, "Copy Diagnostics", false));
+        icons?.AddLast(menu, Glyph.Advanced);
         AppendMenu(menu, MF_SEPARATOR, 0, "");
-        AppendMenu(menu, MF_STRING, IDC_CHECK_UPDATES, TraySettings.UpdateLabel(UpdateService.AvailableTag));
-        AppendMenu(menu, MF_STRING, IDC_RESTART, "Restart");
-        AppendMenu(menu, MF_STRING, IDC_EXIT, "Exit");
+        Add(IDC_CHECK_UPDATES, TraySettings.UpdateLabel(UpdateService.AvailableTag), Glyph.Update);
+        Add(IDC_RESTART, "Restart", Glyph.Restart);
+        Add(IDC_EXIT, "Exit", Glyph.Exit);
         return menu;
+
+        void Add(uint id, string label, Glyph glyph, uint flags = MF_STRING)
+        {
+            if (AppendMenu(menu, flags, id, label) && flags != MF_GRAYED)
+                icons?.AddLast(menu, glyph);
+        }
     }
 
     internal void OnMenuClicked(uint id)
@@ -954,9 +962,10 @@ public sealed partial class TrayIcon : IDisposable
     /// "string", which is why each submenu is created, filled and then handed over; DestroyMenu on
     /// the parent takes the children with it, so nothing leaks.
     /// </summary>
-    private void AppendSettingsMenus(nint menu, WindowsDisplay[] displays)
+    private void AppendSettingsMenus(nint menu, WindowsDisplay[] displays, MenuIcons? icons)
     {
         var replay = Submenu(menu, "Replay Settings");
+        icons?.AddLast(menu, Glyph.Replay);
         Submenu(replay, "Short Clip Duration", [.. TraySettings.ShortClips
             .Select((clip, i) => new Row(ShortClipIdBase + (uint)i, clip.Label, config.ShortClipSeconds == clip.Seconds))]);
 
@@ -972,6 +981,7 @@ public sealed partial class TrayIcon : IDisposable
             .Select((gb, i) => new Row(LimitIdBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB == gb))]);
 
         var video = Submenu(menu, "Video Settings");
+        icons?.AddLast(menu, Glyph.Video);
         AppendMonitorSubmenu(video, displays);
         static string Title(string label, bool pending) => pending ? $"{label} (after Restart)" : label;
         var savedQuality = VideoQuality.From(config);
@@ -1010,11 +1020,13 @@ public sealed partial class TrayIcon : IDisposable
             new(IDC_ENCODER_X264, $"CPU x264 (libx264){needs}", !direct && config.VideoEncoder == "libx264", ffmpeg));
 
         var audio = Submenu(menu, "Audio Settings");
+        icons?.AddLast(menu, Glyph.Audio);
         AppendAudioSubmenu(audio);
         AppendMicrophoneSubmenu(audio);
         AppendMenu(audio, MF_STRING | (config.IgnoreDiscord ? MF_CHECKED : 0), IDC_IGNORE_DISCORD, "Ignore Discord Sound");
 
         var hotkeys = Submenu(menu, "Hotkeys");
+        icons?.AddLast(menu, Glyph.Hotkeys);
         AppendHotkeySubmenu(hotkeys, "Short Clip Hotkey", isShort: true);
         AppendHotkeySubmenu(hotkeys, "Long Clip Hotkey", isShort: false);
 
@@ -1025,6 +1037,7 @@ public sealed partial class TrayIcon : IDisposable
             new(IDC_NOTIFY_OVERLAY, "Game Overlay (Medal style)", config.UseOverlayNotification),
             new(IDC_NOTIFY_TOAST, "Windows Toast", config.UseWindowsToastNotification),
             new(IDC_NOTIFY_NONE, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification));
+        icons?.AddLast(menu, Glyph.Bell);
         AppendMenu(notifications, MF_SEPARATOR, 0, "");
         AppendMenu(notifications, MF_STRING | (config.PlaySoundNotification ? MF_CHECKED : 0), IDC_NOTIFY_SOUND, "Play Sound");
     }

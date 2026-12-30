@@ -11,6 +11,7 @@ internal static class WindowsMenuLifetime
     internal static void Run(SelfTestResults results)
     {
         results.Check("Tray: power and topology broadcasts reach capture", Broadcasts);
+        results.Check("Tray: native menu bitmaps honor DPI, accessibility and disabled rows", Icons);
         results.Check("Tray: destroying menus releases USER and GDI objects", Measure);
     }
 
@@ -30,10 +31,44 @@ internal static class WindowsMenuLifetime
             throw new InvalidOperationException("Power or topology broadcast lost or duplicated.");
     }
 
+    private static unsafe void Icons()
+    {
+        var config = new ClippyConfig();
+        using var tray = new TrayIcon(config, () => "", () => { });
+        if (tray.CreateMenuIcons(96, () => true) != null || tray.CreateMenuIcons(96, () => null) != null)
+            throw new InvalidOperationException("High contrast or an unknown appearance must omit icons.");
+
+        foreach (var dpi in new uint[] { 96, 120, 144, 192 })
+        {
+            using var icons = tray.CreateMenuIcons(dpi, () => false);
+            var menu = tray.BuildMenu([], icons);
+            try
+            {
+                var item = new TrayIcon.MenuIcons.Item { Size = (uint)sizeof(TrayIcon.MenuIcons.Item), Mask = 0x80 };
+                if (!GetMenuItemInfoW(menu, 1009, false, ref item) || item.Bitmap != 0)
+                    throw new InvalidOperationException("Disabled save should use only native grey text.");
+                if (!GetMenuItemInfoW(menu, 1001, false, ref item) || item.Bitmap == 0 ||
+                    GetObjectW(item.Bitmap, sizeof(Bitmap), out var bitmap) != sizeof(Bitmap) ||
+                    bitmap.Width != dpi / 6 || bitmap.Height != bitmap.Width || bitmap.Depth != 32)
+                    throw new InvalidOperationException($"Wrong folder bitmap at {dpi} DPI.");
+            }
+            finally { DestroyMenu(menu); }
+        }
+
+        config.TrayMenuIcons = false;
+        if (tray.CreateMenuIcons(96, () => throw new InvalidOperationException("Disabled icons checked accessibility.")) != null)
+            throw new InvalidOperationException("Icon opt-out ignored.");
+    }
+
     private static void Measure()
     {
-        const int warmup = 5, cycles = 500;
-        using var tray = new TrayIcon(new ClippyConfig(), () => "", () => { });
+        const int warmup = 5, cycles = 1000;
+        using var tray = new TrayIcon(new ClippyConfig(), () => "", () => { })
+        {
+            recordingStatus = () => new RecordingStatus(RecordingState.Recording, 90),
+            saveClip = _ => { },
+            setPaused = _ => { }
+        };
         using var process = Process.GetCurrentProcess();
         var handle = process.Handle;
 
@@ -53,7 +88,8 @@ internal static class WindowsMenuLifetime
         {
             for (var i = 1; i <= count; i++)
             {
-                var menu = tray.BuildMenu();
+                using var icons = tray.CreateMenuIcons(96, () => false);
+                var menu = tray.BuildMenu(icons: icons);
                 if (menu == 0)
                     throw new InvalidOperationException($"BuildMenu failed on menu {i} of {count}.");
                 // Windows recursively destroys all submenus owned by the root.
@@ -78,5 +114,19 @@ internal static class WindowsMenuLifetime
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyMenu(nint menu);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Bitmap
+    {
+        internal int Type, Width, Height, WidthBytes;
+        internal ushort Planes, Depth;
+        internal nint Bits;
+    }
+
+    [DllImport("gdi32.dll", ExactSpelling = true)]
+    private static extern int GetObjectW(nint bitmap, int size, out Bitmap data);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool GetMenuItemInfoW(nint menu, uint id, bool byPosition, ref TrayIcon.MenuIcons.Item item);
 }
 #endif
