@@ -27,9 +27,13 @@ internal sealed partial class ScreenCapture
         audioTimer?.Change(TimeSpan.Zero, AudioCheckInterval);
     }
 
-    private void CreateReplay(TimeSpan? duration) =>
+    private void CreateReplay(TimeSpan? duration)
+    {
+        microphoneTrack = separateAudio && config.RecordMicrophone;
         (videoRing, audioRing, videoSpool, audioSpool) = RingBuffer.CreateReplay(
-            config, duration, RamHeadSeconds, NotificationCenter.ReplayLimited, storageMode: activeStorage);
+            config, duration, RamHeadSeconds, NotificationCenter.ReplayLimited, storageMode: activeStorage,
+            separateAudio: microphoneTrack);
+    }
 
     private void ClearReplay()
     {
@@ -120,7 +124,7 @@ internal sealed partial class ScreenCapture
                 {
                     encoder = null;
                     audio = null;
-                    audioEncoder = null;
+                    audioEncoder = microphoneEncoder = null;
                     ClearReplay();
                     PacketBufferPool.Trim();
                     pausing = false;
@@ -140,7 +144,7 @@ internal sealed partial class ScreenCapture
                 problem = NotStarted;
                 previousOutput = null;
                 audioFormat = null;
-                audioProblem = null;
+                audioProblem = microphoneProblem = null;
                 lastFrameTime = TimeSpan.Zero;
                 lastFpsLogTime = stopwatch.Elapsed;
                 framesSinceFpsLog = 0;
@@ -169,7 +173,7 @@ internal sealed partial class ScreenCapture
         try
         {
             try { audio?.Dispose(); }
-            finally { audioEncoder?.Dispose(); }
+            finally { DisposeAudioEncoders(); }
         }
         finally
         {

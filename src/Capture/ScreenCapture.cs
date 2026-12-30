@@ -67,6 +67,10 @@ internal sealed partial class ScreenCapture : IDisposable
     // Audio startup and teardown are serialized independently of frame delivery.
     private volatile AudioCapture? audio;
     private volatile IAudioEncoder? audioEncoder;
+    private volatile IAudioEncoder? microphoneEncoder;
+    private readonly bool separateAudio;
+    private volatile bool microphoneTrack;
+    private string? microphoneProblem;
 
     /// <summary>
     /// Retargets the live loopback to another render endpoint, from the tray's Audio Device menu.
@@ -76,7 +80,17 @@ internal sealed partial class ScreenCapture : IDisposable
     public void SwitchAudioDevice(string deviceIdOrName) => audio?.SwitchDevice(deviceIdOrName);
 
     /// <summary>The same for the microphone and for leaving Discord out.</summary>
-    public void ApplyAudioSettings() => audio?.ApplySettings(config);
+    public void ApplyAudioSettings()
+    {
+        if (separateAudio && microphoneTrack != config.RecordMicrophone)
+        {
+            // A track layout change retires the replay. Stop a disabled microphone immediately.
+            if (!config.RecordMicrophone) audio?.ApplySettings(config);
+            RestartSource();
+            return;
+        }
+        audio?.ApplySettings(config);
+    }
 
     /// <summary>
     /// The --updated announcement: the summary of what changed travels in the marker file the
@@ -149,7 +163,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         // An empty audio slice gives a clip without sound, not a refusal: loopback capture sometimes
         // delivers nothing at all, and throwing the video away as well would be the worse failure.
-        var clip = ClipBuilder.Build(format, videoPackets, audioPackets);
+        var clip = ClipBuilder.Build(format, videoPackets, audioPackets, separateAudio ? snapshot.Microphone ?? [] : null);
         UpdateService.LogDiagnostic($"Export: video {videoPackets.Count} pkts, " +
             $"last frame from the screen {Math.Max(0, to - lastFrameTime.TotalSeconds):F1} s before the end, " +
             $"audio {audioPackets.Count} pkts behind {clip?.SilentFrames ?? 0} silent frames; " +
@@ -193,7 +207,8 @@ internal sealed partial class ScreenCapture : IDisposable
         // text is the same on Linux. A notification is never worth failing an export that already
         // wrote its bytes, and ClipSaved already never throws.
         // At the end of a --record run every encoder is closed, which says nothing about the sound.
-        NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path), soundIsDown, durationSeconds);
+        NotificationCenter.ClipSaved(clipSeconds, FileMegabytes(path),
+            separateAudio ? withAudio && clip.Writer.AudioSampleRate == 0 : soundIsDown, durationSeconds);
 
         // After the file exists, not before: a quota check that ran first could delete the clip this
         // export is about to write, if the folder were already at the limit and this clip's name
@@ -347,6 +362,7 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         this.config = config ?? ClippyConfig.Load();
         activeStorage = this.config.BufferStorageMode;
+        separateAudio = this.config.SeparateAudioTracks;
         activeBitrate = this.config.VideoBitrateMbps;
         activeHevc = this.config.UseHevc;
         // A pending tray choice must not affect a replacement encoder before Restart.
@@ -695,7 +711,7 @@ internal sealed partial class ScreenCapture : IDisposable
         finally
         {
             try { encoder?.Dispose(); }
-            finally { audioEncoder?.Dispose(); }
+            finally { DisposeAudioEncoders(); }
         }
     }
 
@@ -1696,8 +1712,112 @@ internal sealed partial class ScreenCapture : IDisposable
         var current = generation;
         lock (lifecycle)
         {
-            if (IsActive(current) && audioEncoder is not { Failed: false })
+            if (!IsActive(current)) return;
+            if (separateAudio)
+                StartSeparateAudio(current);
+            else if (audioEncoder is not { Failed: false })
                 OpenAudio();
+        }
+    }
+
+    private void DisposeAudioEncoders()
+    {
+        try { audioEncoder?.Dispose(); }
+        finally { microphoneEncoder?.Dispose(); }
+    }
+
+    // One capture supervisor per endpoint. Replace only the failed encoder, leaving the other
+    // timeline running. Sink setters wait for an in-flight write before the old encoder closes.
+    private void StartSeparateAudio(int current)
+    {
+        var device = config.AudioDevice;
+        var capture = audio;
+        var starting = capture is null;
+        try
+        {
+            capture ??= new AudioCapture(stopwatch, device, audioFormat, config.IgnoreDiscord)
+                { SeparateAudioTracks = true };
+            EnsureTrack(capture, audioRing!, false, ref audioProblem);
+            if (microphoneTrack && IsActive(current))
+                EnsureTrack(capture, audioRing!.Microphone!, true, ref microphoneProblem);
+            if (!starting) return;
+            if (!IsActive(current) || microphoneTrack != config.RecordMicrophone) return;
+            audio = capture;
+            if (device != config.AudioDevice) capture.SwitchDevice(config.AudioDevice);
+            capture.ApplySettings(config);
+            capture.Start();
+            audioFormat = capture.OutputFormat;
+            starting = false;
+        }
+        catch (Exception ex)
+        {
+            if (audioProblem != ex.Message) Report($"Audio capture unavailable: {ex.Message}. Retrying.");
+            audioProblem = ex.Message;
+        }
+        finally
+        {
+            if (starting)
+            {
+                audio = null;
+                try { capture?.Dispose(); }
+                finally
+                {
+                    DisposeAudioEncoders();
+                    audioEncoder = microphoneEncoder = null;
+                }
+            }
+        }
+    }
+
+    private void EnsureTrack(AudioCapture capture, RingBuffer ring, bool microphone, ref string? error)
+    {
+        var previous = microphone ? microphoneEncoder : audioEncoder;
+        if (previous is { Failed: false }) return;
+        IAudioEncoder? next = null;
+        try
+        {
+            if (microphone)
+            {
+                capture.MicrophoneSink = null;
+                microphoneEncoder = null;
+            }
+            else
+            {
+                capture.Sink = null;
+                audioEncoder = null;
+            }
+            previous?.Dispose();
+            next = StartAudioEncoder(capture, microphone);
+            next.StartDrain(ring);
+            SeedTimeline(next, capture.SampleRate, ring);
+            if (microphone)
+            {
+                capture.MicrophoneSink = next.Write;
+                microphoneEncoder = next;
+            }
+            else
+            {
+                capture.Sink = next.Write;
+                audioEncoder = next;
+            }
+            next = null;
+            error = null;
+        }
+        catch (Exception ex)
+        {
+            if (ex.Message != error)
+                Report($"{(microphone ? "Microphone" : "System audio")} encoder unavailable: {ex.Message}. Retrying.");
+            error = ex.Message;
+        }
+        finally { next?.Dispose(); }
+    }
+
+    private void SeedTimeline(IAudioEncoder opened, int rate, RingBuffer ring)
+    {
+        if (ring.LatestTimestamp is { } latest)
+        {
+            var end = latest + (AudioTimeline.SamplesPerFrame / (double)rate);
+            opened.Write([], (long)((masterZeroSeconds + end) * 10_000_000));
         }
     }
 
@@ -1709,7 +1829,7 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             // First, so that the last sound of the old encoder is in the history before any of the new one.
             try { audio?.Dispose(); }
-            finally { audioEncoder?.Dispose(); }
+            finally { DisposeAudioEncoders(); }
             audio = null;
             audioEncoder = null;
 
@@ -1721,11 +1841,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // Behind an old encoder the new one starts where that one ended, and so fills the time between
             // with silence like any other pause. A player does not show a hole in a sound track: it plays
             // on, and everything behind the hole comes too early.
-            if (audioRing!.LatestTimestamp is { } latest)
-            {
-                var end = latest + (AudioTimeline.SamplesPerFrame / (double)capture.SampleRate);
-                opened.Write([], (long)((masterZeroSeconds + end) * 10_000_000));
-            }
+            SeedTimeline(opened, capture.SampleRate, audioRing!);
 
             capture.Sink = opened.Write;
             // lifecycle serializes startup with pause and shutdown. Taking the video lock here
@@ -1770,9 +1886,9 @@ internal sealed partial class ScreenCapture : IDisposable
     /// record audio, and a recorder that silently captured nothing would be discovered much later --
     /// when a clip had no sound. Saying "fell back" is the whole difference.
     /// </summary>
-    private IAudioEncoder StartAudioEncoder(AudioCapture source)
+    private IAudioEncoder StartAudioEncoder(AudioCapture source, bool microphone = false)
     {
-        IAudioEncoder Ffmpeg() => new FfmpegAudioEncoder(videoPath!, source, masterZeroSeconds, logsDirectory);
+        IAudioEncoder Ffmpeg() => new FfmpegAudioEncoder(microphone ? videoPath! + ".mic.mp4" : videoPath!, source, masterZeroSeconds, logsDirectory);
 
         if (string.Equals(config.AudioEncoder, "ffmpeg", StringComparison.OrdinalIgnoreCase))
             return Ffmpeg();

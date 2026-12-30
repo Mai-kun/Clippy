@@ -50,6 +50,7 @@ internal sealed partial class ScreenCapture
         {
             foreach (var storage in new[] { "ram_only", "hybrid" })
             {
+                SeparateTracks(storage);
                 var config = new ClippyConfig { BufferStorageMode = storage, PlaySoundNotification = false };
                 using var capture = new ScreenCapture(Path.GetTempPath(), config) { videoPath = "synthetic" };
                 capture.stopwatch.Reset(); // Synthetic timestamps must not go stale on a busy runner.
@@ -63,6 +64,33 @@ internal sealed partial class ScreenCapture
                     capture.ClearReplay();
                 }
             }
+        }
+
+        private static void SeparateTracks(string storage)
+        {
+            var config = new ClippyConfig { BufferStorageMode = storage, AudioMode = "separate", RecordMicrophone = true };
+            using var capture = new ScreenCapture(Path.GetTempPath(), config) { videoPath = "synthetic" };
+            capture.CreateReplay(null);
+            var system = new TestEncoder();
+            var mic = new TestEncoder();
+            capture.audioEncoder = system;
+            capture.microphoneEncoder = mic;
+            var video = capture.videoRing!;
+            var audio = capture.audioRing!;
+            video.Push([1], 0, true);
+            audio.Push([2], 0, true);
+            audio.Microphone!.Push([3], 0, true);
+            using var saved = ClipBuilder.SliceReplay(video, audio, capture.videoSpool, capture.audioSpool, 0, 1);
+            config.AudioMode = "mixed"; // Pending until Restart.
+            config.RecordMicrophone = false;
+            capture.ApplyAudioSettings();
+            capture.ApplyRecordingIntent();
+            if (!mic.Failed || !system.Failed || !capture.separateAudio || capture.microphoneTrack ||
+                capture.audioRing?.Microphone != null || ReferenceEquals(capture.videoRing, video) ||
+                saved.Microphone is not { Count: 1 } || saved.Microphone[0].Span[0] != 3 ||
+                saved.Audio[0].Span[0] != 2 || saved.Video[0].Span[0] != 1)
+                throw new InvalidOperationException("Microphone retirement lost an accepted snapshot or kept an encoder.");
+            Change(capture, true);
         }
 
         private static void Check(ScreenCapture capture, string storage)
