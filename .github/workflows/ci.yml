@@ -37,7 +37,10 @@ jobs:
       - name: Build
         run: dotnet build src/Clippy.csproj -c Release
 
-      # This image has no ffprobe, so the mp4 checks that read a file back run only in the Linux job.
+      - name: Set up FFmpeg and ffprobe for tests
+        shell: pwsh
+        run: ./.github/scripts/setup-ffmpeg.ps1
+
       - name: Run the self-tests
         shell: pwsh
         run: |
