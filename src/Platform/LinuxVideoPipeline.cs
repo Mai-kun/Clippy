@@ -41,7 +41,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private (int Width, int Height)? pictureSize;
     private int sourceWidth, sourceHeight;
 
-    public double Framerate { get; private set; } = 60;
+    public int Framerate { get; private set; } = 60;
+    private string RateCaps => $"video/x-raw,framerate={Framerate}/1";
+    private string GopSize => $"gop-size={Framerate}";
     public bool IsHevc { get; private set; }
 
     private Process? gst;
@@ -148,7 +150,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// <summary>
     /// Starts the pipeline for an already-negotiated portal session. Two paths, best first:
     ///
-    /// 1. ONE gst process does everything: pipewiresrc -> videorate (cap 60 fps) -> videoconvert
+    /// 1. ONE gst process does everything: pipewiresrc -> videorate (configured cap) -> videoconvert
     ///    -> nvh265enc/nvh264enc -> parse -> byte-stream on stdout. The encoded stream is
     ///    ~0.75 MB/s at 6 Mbit/s, so relaying it through this process costs nothing, and the raw
     ///    pixels never leave the encoder's address space. Geometry comes from the portal's own
@@ -167,7 +169,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         IsHevc = config.UseHevc;
         sourceWidth = width;
         sourceHeight = height;
-        Framerate = 60;
+        Framerate = config.VideoFrameRate;
 
         // The inherited descriptor must not be closed on exec, or the gst child would inherit a
         // number pointing at nothing. Received without MSG_CMSG_CLOEXEC it is already clear; this
@@ -188,7 +190,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         var (width, height) = ProbeScreenSize();
         sourceWidth = width;
         sourceHeight = height;
-        Framerate = 60;
+        Framerate = config.VideoFrameRate;
         IsHevc = config.UseHevc;
         directCapture = true;
         startConfig = config;
@@ -412,7 +414,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 startNode,
                 sourceWidth,
                 sourceHeight,
-                (int)Framerate,
+                Framerate,
                 bitrateBps,
                 isHevc,
                 nativeVideoCallback,
@@ -528,7 +530,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
     /// <summary>
     /// Path 1: the whole capture+encode in ONE gst process, Annex B on stdout. videorate caps the
-    /// delivered frame rate at 60 fps (a 144 Hz monitor would otherwise flood the encoder);
+    /// delivered frame rate before conversion (a 144 Hz monitor would otherwise flood the encoder);
     /// repeat-sequence-header + h265parse config-interval=-1 put VPS/SPS/PPS before every IDR, so
     /// a mid-stream clip always starts decodable and the parser sees parameter sets immediately.
     /// </summary>
@@ -554,14 +556,14 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // static screen, which is what keeps the ring fresh while nothing moves; do-timestamp
             // stamps buffers on arrival.
             "pipewiresrc", $"fd={pipeWireFd}", $"path={nodeId}", "keepalive-time=1000", "always-copy=false", "do-timestamp=true", "!",
-            "video/x-raw", "!", "videorate", "!", "video/x-raw,framerate=60/1", "!",
+            "video/x-raw", "!", "videorate", "!", RateCaps, "!",
             "queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream", "!",
             // ALL-CUDA PATH: cudaupload DMAs the BGRx frame into VRAM and NVENC eats BGRx
             // directly (its CUDAMemory sink template lists BGRx/BGRA/RGBA) -- the colour
             // conversion to NV12 happens inside the encoder hardware, so videoconvert and its
             // ~57% of a CPU core are simply gone. No cudaconvert needed: nothing to convert.
             "cudaupload", "!", "video/x-raw(memory:CUDAMemory),format=BGRx", "!", encoderElement,
-            "bitrate=" + config.VideoBitrateMbps * 1000, "gop-size=60", "bframes=0",
+            "bitrate=" + config.VideoBitrateMbps * 1000, GopSize, "bframes=0",
             "rc-mode=vbr", "zerolatency=true", "repeat-sequence-header=true", "!",
             parse, "config-interval=-1", "!", byteStreamCaps, "!", "fdsink", "fd=1",
         })
@@ -600,12 +602,12 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // static screen, which is what keeps the ring fresh while nothing moves; do-timestamp
             // stamps buffers on arrival, and videorate discards any that carry no time.
             "pipewiresrc", $"fd={pipeWireFd}", $"path={nodeId}", "keepalive-time=1000", "always-copy=false", "do-timestamp=true", "!",
-            // ffmpeg is told 60 fps and never drops a frame, so whatever arrives above that rate
+            // ffmpeg is told the configured rate and never drops a frame, so anything above it
             // spends the bitrate again. The cap is a fixed output rate because a portal stream has a
             // variable one (0/1), and there max-rate limits nothing. max-duplication-time (20 ms)
-            // keeps videorate from filling a slow stream up to 60: every raw frame has to go through
+            // keeps videorate from filling a slow stream up to the cap: each raw frame goes through
             // the FIFO, and a copy buys nothing.
-            "video/x-raw", "!", "videorate", "max-duplication-time=20000000", "!", "video/x-raw,framerate=60/1", "!",
+            "video/x-raw", "!", "videorate", "max-duplication-time=20000000", "!", RateCaps, "!",
             "videoscale", "!", "videoconvert", "!",
             RawCaps, "!", "filesink", $"location={fifo}",
         })
@@ -654,10 +656,10 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         foreach (var argument in new[]
         {
             "ximagesrc", $"display-name={DirectDisplay}", "use-damage=0", "show-pointer=true", "!",
-            "video/x-raw", "!", "videorate", "!", "video/x-raw,framerate=60/1", "!",
+            "video/x-raw", "!", "videorate", "!", RateCaps, "!",
             "queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream", "!",
             "cudaupload", "!", "video/x-raw(memory:CUDAMemory),format=BGRx", "!", encoderElement,
-            "bitrate=" + config.VideoBitrateMbps * 1000, "gop-size=60", "bframes=0",
+            "bitrate=" + config.VideoBitrateMbps * 1000, GopSize, "bframes=0",
             "rc-mode=vbr", "zerolatency=true", "repeat-sequence-header=true", "!",
             parse, "config-interval=-1", "!", byteStreamCaps, "!", "fdsink", "fd=1",
         })
@@ -689,7 +691,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         foreach (var argument in new[]
         {
             "ximagesrc", $"display-name={DirectDisplay}", "use-damage=0", "show-pointer=true", "!",
-            "video/x-raw", "!", "videoscale", "!", "videoconvert", "!",
+            // Keep the original negotiated X11 rate at the default. In 30 fps mode
+            // constrain ximagesrc itself, before conversion and the raw FIFO.
+            Framerate == 30 ? RateCaps : "video/x-raw", "!", "videoscale", "!", "videoconvert", "!",
             RawCaps, "!", "filesink", $"location={fifo}",
         })
         {
@@ -722,7 +726,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             RedirectStandardError = true,
             RedirectStandardOutput = true,
         };
-        string[] input = ["-f", "x11grab", "-framerate", "60", "-i", DirectDisplay];
+        string[] input = ["-f", "x11grab", "-framerate", Framerate.ToString(CultureInfo.InvariantCulture), "-i", DirectDisplay];
         foreach (var argument in FfmpegArgumentsFor(input, encoderName, config.VideoBitrateMbps))
             startInfo.ArgumentList.Add(argument);
 
@@ -950,7 +954,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // first SPS of the replacement with the previous encoder's PPS.
             Sps = Pps = Vps = null;
             pictureSize = null;
-            format = $"{(IsHevc ? "HEVC" : "H.264")} {sourceWidth}x{sourceHeight} [{encoderName}]";
+            format = $"{(IsHevc ? "HEVC" : "H.264")} {sourceWidth}x{sourceHeight} {Framerate} fps [{encoderName}]";
         }
     }
 

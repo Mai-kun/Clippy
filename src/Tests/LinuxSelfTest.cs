@@ -6,6 +6,29 @@ using System.Text;
 
 namespace Clippy;
 
+internal sealed partial class LinuxVideoPipeline
+{
+    internal static string? CheckFrameRate()
+    {
+        var (ring, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig(), null, 32);
+        var history = new LinuxVideoHistory(ring, null);
+        using var pipeline = new LinuxVideoPipeline(Stopwatch.StartNew()) { history = history };
+        pipeline.BeginStream("libx264");
+        history.Enter(pipeline.format);
+        ring.Push([1], 0, true);
+        var previous = history.Generation;
+        using var accepted = history.SliceReplay(previous, audio, null, 0, 1);
+        pipeline.Framerate = 30;
+        pipeline.BeginStream("libx264");
+        history.Enter(pipeline.format);
+        if (pipeline.RateCaps != "video/x-raw,framerate=30/1" || pipeline.GopSize != "gop-size=30")
+            return "conversion rate and GOP must both follow the selected FPS";
+        return history.Generation != previous && ring.Count == 0 &&
+            accepted?.Video.Count == 1 && accepted.Video[0].Span[0] == 1
+            ? null : "a cadence change mixed replay generations or invalidated an accepted export";
+    }
+}
+
 /// <summary>
 /// The Linux backend's own rules, as far as they need neither a desktop nor a sound server: what is
 /// tried again after a failure, and what is given up.
@@ -42,6 +65,7 @@ internal static partial class LinuxSelfTest
         results.Check("video: a resolution change during a Hybrid read invalidates the snapshot", SnapshotDuringRecovery);
         results.Check("video: rejected RAM snapshot releases its borrowed range", StaleRamSnapshot);
         results.Check("video: a new portal selection retires same-size pictures", PortalSelectionHistory);
+        results.Check("video: FPS changes reset timing and keep accepted snapshots", LinuxVideoPipeline.CheckFrameRate);
         results.Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
         results.Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
         results.Check("export: Pause during a Hybrid read refuses the pending HEVC save", LinuxRecorder.CheckPendingExport);
