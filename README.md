@@ -196,7 +196,7 @@ Use **Replay Settings** for durations and storage, **Video Settings** and **Audi
 | **Ignore Discord Sound** | On by default on Windows. Clippy checks for Discord every two seconds. Audio captured before detection stays in replay history. A game launched as a child of Discord is also excluded. Browser audio and other Discord process trees can still be recorded |
 | **Start with System** | Linux only: start Clippy when you log in |
 | **Open Logs Folder** | open the `logs` folder next to the program |
-| **Check for Updates** | check GitHub for a new version and install it. When available, the row shows the version, e.g. **Update to v1.18.2** |
+| **Check for Updates** | check GitHub for a new version and install it. When available, the row shows the version, e.g. **Update to v1.19.0** |
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
 
