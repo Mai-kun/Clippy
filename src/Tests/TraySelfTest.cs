@@ -30,6 +30,7 @@ internal static class TraySelfTest
 #endif
 #if LINUX
         results.Check("Tray: grouped desktop settings", LinuxGroups);
+        results.Check("Tray: one Linux video update per preset and saved Custom choices", LinuxQuality);
         results.Check("Tray: live recording state", LinuxRecordingMenu);
         results.Check("Tray: a request for the whole menu builds it once", MenuIsBuiltOnce);
         results.Check("Tray: a click that changes nothing is answered", RefusalsAreShown);
@@ -589,9 +590,38 @@ internal static class TraySelfTest
         var rows = tray.BuildMenu().Children;
         string Group(string name) => string.Join("|", rows.Single(r => r.Label == name).Children.Select(r => r.Label));
         Expect(Group("Replay Settings"), "Short Clip Duration|Long Clip Duration|Buffer Storage|Clips Storage Limit", "replay");
-        Expect(Group("Video Settings"), "Video Bitrate|Video Codec|Video Encoder|Select Screen / Monitor...", "video");
+        Expect(Group("Video Settings"), "Select Screen / Monitor...|Quality Preset|Resolution|Frame Rate|Video Bitrate|Video Codec|Video Encoder", "video");
         Expect(Group("Audio Settings"), "Audio Device|Microphone", "audio");
         Expect(Group("Advanced"), "Open Config|Select Clips Folder...|Open Logs Folder|Start with System", "advanced");
+    });
+
+    private static void LinuxQuality() => WithConfigFile("{}", path =>
+    {
+        var host = new Host(ClippyConfig.LoadFrom(path), Path.GetDirectoryName(path)!);
+        using var tray = new LinuxTrayIcon(host);
+        LinuxTrayIcon.MenuEntry Row(string label) =>
+            LinuxTrayIcon.FlattenMenu(tray.BuildMenu()).Single(e => e.Label == label);
+        void Choose(string label) => tray.OnMenuClicked(Row(label).Id);
+
+        Expect(Row("Balanced").ToggleState, 1, "fresh defaults");
+        Expect(Row("Custom").Enabled, false, "no saved custom choice");
+        Choose("Custom");
+        Expect(host.Asked.Count, 0, "disabled Custom ignored");
+        Choose("Performance");
+        Expect(host.Asked.Count, 1, "one request for all three settings");
+        foreach (var label in new[] { "Performance", "720p", "30 FPS", TraySettings.BitrateLabel(3) })
+            Expect(Row(label).ToggleState, 1, label);
+        Expect(VideoQuality.From(ClippyConfig.LoadFrom(path)), new VideoQuality("720p", 30, 3), "saved preset");
+        Choose("900p");
+        Expect(Row("Custom").ToggleState, 1, "manual choice");
+        Choose("Quality");
+        Expect(Row("Custom").Enabled, true, "custom retained");
+        Choose("Custom");
+        Expect(VideoQuality.From(ClippyConfig.LoadFrom(path)), new VideoQuality("900p", 30, 3), "restored choice");
+        host.Config.VideoBitrateMbps = 7;
+        Expect(Row(TraySettings.BitrateLabel(7)).ToggleState, 1, "custom bitrate");
+        host.Config.VideoEncoder = "libx264";
+        Expect(Row("Video Bitrate (hardware only)").Children.Count > 0, true, "CPU bitrate limitation");
     });
 
     private static void LinuxRecordingMenu() => InFolder(folder =>

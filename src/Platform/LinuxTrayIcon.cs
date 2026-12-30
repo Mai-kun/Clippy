@@ -93,7 +93,10 @@ internal sealed class LinuxTrayIcon : IDisposable
 
     private const uint IdShortClipBase = 1101;      // + index into TraySettings.ShortClips
     private const uint IdLongClipBase = 1201;       // + index into TraySettings.LongClips
-    private const uint IdBitrateBase = 1300;        // + index into TraySettings.BitratesMbps
+    private const uint IdBitrateBase = 1300;        // + index into TraySettings.Bitrates
+    private const uint IdPresetBase = 2000;
+    private const uint IdResolutionBase = 2100;
+    private const uint IdFrameRateBase = 2200;
     private const uint IdEncoderHardware = 1403;
     private const uint IdEncoderCpu = 1402;
     private const uint IdCodecHevc = 1404;
@@ -134,6 +137,9 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdAudioSettings = 6015;
     private const uint IdHotkeys = 6016;
     private const uint IdAdvanced = 6017;
+    private const uint IdSubPreset = 6018;
+    private const uint IdSubResolution = 6019;
+    private const uint IdSubFrameRate = 6020;
     private const uint IdSepBase = 7000;            // separators take sequential ids from here
 
     private readonly IHost host;
@@ -516,22 +522,34 @@ internal sealed class LinuxTrayIcon : IDisposable
 
         var video = Submenu(IdVideoSettings, "Video Settings");
         root.Children.Add(video);
-        video.Children.Add(Submenu(IdSubBitrate, "Video Bitrate",
-            [.. TraySettings.BitratesMbps.Select((mbps, i) =>
+        video.Children.Add(new MenuEntry { Id = (int)IdSelectScreen, Label = "Select Screen / Monitor..." });
+        var quality = VideoQuality.From(config);
+        var presets = TraySettings.QualityPresets.Select((label, i) =>
+            RadioInt(IdPresetBase + (uint)i, label, quality.Preset, i)).ToArray();
+        presets[VideoQuality.Custom].Enabled = VideoQuality.Choose(config, VideoQuality.Custom) is not null;
+        video.Children.Add(Submenu(IdSubPreset, "Quality Preset", presets));
+        var currentSize = Array.IndexOf(ClippyConfig.SupportedVideoResolutions, quality.Resolution);
+        video.Children.Add(Submenu(IdSubResolution, "Resolution",
+            [.. ClippyConfig.SupportedVideoResolutions.Select((size, i) =>
+                RadioInt(IdResolutionBase + (uint)i, TraySettings.ResolutionLabel(size), currentSize, i))]));
+        video.Children.Add(Submenu(IdSubFrameRate, "Frame Rate",
+            [.. ClippyConfig.SupportedVideoFrameRates.Select((fps, i) =>
+                RadioInt(IdFrameRateBase + (uint)i, $"{fps} FPS", quality.FrameRate, fps))]));
+        var cpu = config.VideoEncoder == "libx264" ? 1 : 0;
+        video.Children.Add(Submenu(IdSubBitrate, cpu == 1 ? "Video Bitrate (hardware only)" : "Video Bitrate",
+            [.. TraySettings.Bitrates(config.VideoBitrateMbps).Select((mbps, i) =>
                 RadioInt(IdBitrateBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps, mbps))]));
         video.Children.Add(Submenu(IdSubCodec, "Video Codec",
             RadioInt(IdCodecHevc, "HEVC / H.265  (sharper at the same bitrate)", config.UseHevc ? 1 : 0, 1),
             RadioInt(IdCodecH264, "H.264  (wider compatibility)", config.UseHevc ? 1 : 0, 0)));
         // Two rows, because there are two outcomes here: every encoder in the config but libx264 is NVENC,
         // and which way the picture takes to it is settled when the capture starts.
-        var cpu = config.VideoEncoder == "libx264" ? 1 : 0;
         var ffmpeg = FfmpegLocator.Present;
         var cpuRow = RadioInt(IdEncoderCpu,
             "CPU (x264 or x265, follows Video Codec)" + (ffmpeg ? "" : " - needs ffmpeg"), cpu, 1);
         cpuRow.Enabled = ffmpeg;
         video.Children.Add(Submenu(IdSubEncoder, "Video Encoder",
             RadioInt(IdEncoderHardware, "Hardware (NVIDIA NVENC)", cpu, 0), cpuRow));
-        video.Children.Add(new MenuEntry { Id = (int)IdSelectScreen, Label = "Select Screen / Monitor..." });
 
         root.Children.Add(Submenu(IdAudioSettings, "Audio Settings", AudioSubmenu(IdSubAudio), MicSubmenu(IdSubMic)));
         root.Children.Add(Submenu(IdHotkeys, "Hotkeys",
@@ -800,11 +818,16 @@ internal sealed class LinuxTrayIcon : IDisposable
         void SaveEncoding(string what, Action<ClippyConfig> change)
         {
             // A retry or Resume must see the whole preset, never a partial change.
+            string? notice;
             lock (host.VideoGate)
             {
-                Save(what, change);
+                notice = config.Update(change);
                 host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
             }
+            // Broadcast only after the recorder has processed the change.
+            BumpMenu();
+            Console.WriteLine($"Tray: {what}.");
+            if (notice is not null) NotificationCenter.Reply(notice);
         }
 
         void SaveAudio(string what, Action<ClippyConfig> change)
@@ -831,11 +854,36 @@ internal sealed class LinuxTrayIcon : IDisposable
             return;
         }
 
-        var bitrateIndex = id - (int)IdBitrateBase;
-        if (bitrateIndex >= 0 && bitrateIndex < TraySettings.BitratesMbps.Length)
+        var preset = id - (int)IdPresetBase;
+        if (preset >= 0 && preset < TraySettings.QualityPresets.Length)
         {
-            var mbps = TraySettings.BitratesMbps[bitrateIndex];
-            SaveEncoding($"Video bitrate {mbps} Mbps", c => c.VideoBitrateMbps = mbps);
+            if (VideoQuality.Choose(config, preset) is { } apply)
+                SaveEncoding($"Quality preset {TraySettings.QualityPresets[preset]}", apply);
+            return;
+        }
+
+        var resolution = id - (int)IdResolutionBase;
+        if (resolution >= 0 && resolution < ClippyConfig.SupportedVideoResolutions.Length)
+        {
+            var size = ClippyConfig.SupportedVideoResolutions[resolution];
+            SaveEncoding($"Resolution {size}", VideoQuality.Manual(config, c => c.VideoResolution = size));
+            return;
+        }
+
+        var frameRate = id - (int)IdFrameRateBase;
+        if (frameRate >= 0 && frameRate < ClippyConfig.SupportedVideoFrameRates.Length)
+        {
+            var fps = ClippyConfig.SupportedVideoFrameRates[frameRate];
+            SaveEncoding($"Frame rate {fps} FPS", VideoQuality.Manual(config, c => c.VideoFrameRate = fps));
+            return;
+        }
+
+        var bitrateIndex = id - (int)IdBitrateBase;
+        var bitrates = TraySettings.Bitrates(config.VideoBitrateMbps);
+        if (bitrateIndex >= 0 && bitrateIndex < bitrates.Length)
+        {
+            var mbps = bitrates[bitrateIndex];
+            SaveEncoding($"Video bitrate {mbps} Mbps", VideoQuality.Manual(config, c => c.VideoBitrateMbps = mbps));
             return;
         }
 
