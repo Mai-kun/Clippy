@@ -1024,6 +1024,8 @@ internal sealed partial class LinuxAudioPipeline
             micArgs.Contains("-filter_complex") || micArgs.Contains("@DEFAULT_MONITOR@"))
             return "the microphone command includes a second source";
         var mixed = FfmpegInput("sink.monitor", "mic").ArgumentList;
+        if (micArgs.Contains("-thread_queue_size") || mixed.Contains("-thread_queue_size"))
+            return "a muxer-only argument was applied to a PulseAudio input";
         if (mixed.Count(a => a == "-i") != 2 || !mixed.Any(a => a.Contains("amix=inputs=2")))
             return "mixed mode lost its mixer";
 

@@ -29,7 +29,8 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
     private readonly FfmpegProcess ffmpeg;
     private readonly ConcurrentQueue<(byte[] Data, int Length, double Seconds, bool AfterLoss)> queue = new();
     private readonly ConcurrentStack<byte[]> bufferPool = new();
-    private readonly AutoResetEvent signal = new(false);
+    private readonly AutoResetEvent signal;
+    internal bool SignalReleased => signal.SafeWaitHandle.IsClosed;
     private readonly Thread pump;
 
     // The timeline is anchored to the shared-clock time of the FIRST audio sample. Every ADTS frame then
@@ -64,7 +65,6 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         ffmpeg = new FfmpegProcess("Audio",
         [
             .. FfmpegArguments.Logging,
-            "-thread_queue_size", "1024",
             .. format.FormatArguments,
             "-i", "-",
             "-vn",
@@ -76,8 +76,18 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
             "-f", "adts", "pipe:1",
         ], LogPaths.Resolve(logDirectory, clipPath, ".audio-ffmpeg-debug.log"));
 
-        pump = new Thread(Pump) { IsBackground = true, Name = "clippy-audio-encoder" };
-        pump.Start();
+        try
+        {
+            signal = new AutoResetEvent(false);
+            pump = new Thread(Pump) { IsBackground = true, Name = "clippy-audio-encoder" };
+            pump.Start();
+        }
+        catch
+        {
+            signal?.Dispose();
+            ffmpeg.Dispose();
+            throw;
+        }
     }
 
     public bool Failed => disposed || ffmpeg.HasExited;
@@ -120,10 +130,25 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         queue.Enqueue((buf, samples.Length, seconds, lostPacket));
         lostPacket = false;
         bufferCount++;
-        signal.Set();
+        try { signal.Set(); }
+        catch (ObjectDisposedException) when (disposed) { }
+    }
+
+    // The writer and the shutdown path both use the wake event. A bounded join
+    // can time out, so the last of the two to finish releases it.
+    private int signalUsers = 2;
+    private void ReleaseSignal()
+    {
+        if (Interlocked.Decrement(ref signalUsers) == 0) signal.Dispose();
     }
 
     private void Pump()
+    {
+        try { WritePackets(); }
+        finally { ReleaseSignal(); }
+    }
+
+    private void WritePackets()
     {
         while (!disposed || !queue.IsEmpty)
         {
@@ -170,6 +195,7 @@ internal sealed class FfmpegAudioEncoder : IAudioEncoder
         // silently cut the tail of the recording.
         disposed = true;
         signal.Set();
+        ReleaseSignal();
         pump.Join(TimeSpan.FromSeconds(10));
         ffmpeg.Dispose();
 

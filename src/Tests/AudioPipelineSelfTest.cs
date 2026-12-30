@@ -54,6 +54,49 @@ internal static class AudioPipelineSelfTest
         StopsWhileBusy();
     }
 
+    public static void FfmpegPair()
+    {
+        if (!FfmpegLocator.Present)
+            throw new SelfTestSkippedException("FFmpeg is required for the fallback encoder test");
+        var folder = Directory.CreateTempSubdirectory("clippy-aac-");
+        try
+        {
+            using var source = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null,
+                new FakeEndpoints(), new FakeEndpoints(), Fast, Stereo);
+            var first = new RingBuffer(2, false);
+            var second = new RingBuffer(2, false);
+            using var system = new FfmpegAudioEncoder("system.mp4", source, 0, folder.FullName);
+            using var mic = new FfmpegAudioEncoder("mic.mp4", source, 0, folder.FullName);
+            system.StartDrain(first);
+            mic.StartDrain(second);
+            var samples = TonePacket();
+            for (int i = 0; i < 50; i++)
+            {
+                system.Write(samples, i * 100000L);
+                mic.Write(samples, i * 100000L);
+            }
+            system.Dispose();
+            Require(system.SignalReleased && !mic.SignalReleased, "the wrong wake event was released");
+            for (int i = 50; i < 100; i++) mic.Write(samples, i * 100000L);
+            mic.Dispose();
+            Console.WriteLine($"       FFmpeg AAC frames: {first.Count}/{second.Count}, event released: {mic.SignalReleased}");
+            if (first.Count <= 10 || second.Count <= first.Count)
+                foreach (var file in folder.GetFiles())
+                    Console.WriteLine(string.Join(Environment.NewLine, File.ReadLines(file.FullName).TakeLast(8)));
+            Require(mic.SignalReleased && first.Count > 10 && second.Count > first.Count,
+                "paired FFmpeg fallback did not drain and release both streams");
+
+            var pictures = new RingBuffer(2, true);
+            using var video = FfmpegVideoEncoder.StartWithFallback("video.mp4", 64, 64, 30, "libx264", 3, folder.FullName);
+            video.StartDrain(pictures);
+            var pixels = new byte[64 * 64 * 4];
+            for (int i = 0; i < 10; i++) video.Write(pixels, i / 30d);
+            video.Dispose();
+            Require(video.Format is not null && pictures.Count >= 10, "raw video fallback failed to drain");
+        }
+        finally { folder.Delete(true); }
+    }
+
     private static void PacketPeaks()
     {
         var lanes = System.Numerics.Vector<float>.Count;

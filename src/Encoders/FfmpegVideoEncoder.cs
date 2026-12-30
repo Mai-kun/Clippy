@@ -71,7 +71,6 @@ internal sealed class FfmpegVideoEncoder : IVideoEncoder
         // The rate control plans its bits per picture from this. Raw video claims 25 when nobody
         // says otherwise, and a recording at 60 then runs at twice the bitrate that was asked for.
         "-framerate", $"{fps}",
-        "-thread_queue_size", "1024",
         "-i", "-",
         .. EncodingArguments(encoder, bitrateMbps),
         // Raw Annex B on stdout, not a file or an MP4: the history holds single NAL units, and a

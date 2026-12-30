@@ -420,13 +420,11 @@ internal sealed partial class LinuxAudioPipeline : IDisposable
             RedirectStandardError = true,
             RedirectStandardOutput = true,
         };
-        // Input options precede the -i they apply to; with two inputs each carries its own
-        // queue size.
+        // Use the demuxer's own queue. FFmpeg 9.1 rejects thread_queue_size before -i.
         foreach (var argument in (string[])
         [
             .. FfmpegArguments.Logging, "-y",
             "-f", "pulse",
-            "-thread_queue_size", "1024",
             "-i", input,
         ])
         {
@@ -438,7 +436,6 @@ internal sealed partial class LinuxAudioPipeline : IDisposable
             foreach (var argument in new[]
             {
                 "-f", "pulse",
-                "-thread_queue_size", "1024",
                 "-i", micSource,
                 // Mix the mic over the system sound at full volume both ways: normalize=0 keeps
                 // the levels the user set in their desktop, duration=first ends with the system

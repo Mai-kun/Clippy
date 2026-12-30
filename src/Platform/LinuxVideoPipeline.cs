@@ -857,7 +857,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // Windows encoder; the container-side PTS are ignored either way, because every output
             // NAL is stamped here on arrival.
             "-use_wallclock_as_timestamps", "1",
-            "-thread_queue_size", "1024",
             "-framerate", Framerate.ToString("F3", CultureInfo.InvariantCulture),
             "-i", fifo,
         ];
