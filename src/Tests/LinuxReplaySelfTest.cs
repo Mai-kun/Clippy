@@ -3,6 +3,18 @@ namespace Clippy;
 
 internal sealed partial class LinuxVideoPipeline
 {
+    // The test picture is already below the 720p bound. Only the cadence changes
+    // when applying Performance, so a size-only history check would miss it.
+    internal void TestVideoSettings(LinuxVideoHistory replay, ClippyConfig config)
+    {
+        history = replay;
+        ConfigureVideo(config);
+        SetSize(ClipBuilderSelfTest.Hevc.Width, ClipBuilderSelfTest.Hevc.Height);
+        BeginStream("libx265");
+        history.Enter(format);
+        (Sps, Pps, Vps) = (ClipBuilderSelfTest.Hevc.Sps, ClipBuilderSelfTest.Hevc.Pps, ClipBuilderSelfTest.Hevc.Vps);
+    }
+
     // Supply a format without opening a capture device or starting a supervisor.
     internal static LinuxVideoPipeline TestStream(System.Diagnostics.Stopwatch clock, StreamFormat format) =>
         new(clock)
@@ -69,12 +81,15 @@ internal sealed partial class LinuxRecorder
         return null;
     }
 
-    private void SeedHevcReplay()
+    private void SeedHevcReplay(bool withSettings = false)
     {
         // Freeze the export end at zero. Both tracks cross the 32 s Hybrid RAM head.
         stopwatch.Reset();
         video = LinuxVideoPipeline.TestStream(stopwatch, ClipBuilderSelfTest.Hevc);
-        videoHistory!.Enter("HEVC");
+        if (withSettings)
+            video.TestVideoSettings(videoHistory!, config);
+        else
+            videoHistory!.Enter("HEVC");
         for (byte i = 0; i <= 40; i++)
         {
             var marker = (byte)(Generation * 50 + i);
@@ -176,12 +191,13 @@ internal sealed partial class LinuxRecorder
     internal static string? CheckAcceptedExport()
     {
         foreach (var storage in new[] { "hybrid", "ram_only" })
+        foreach (var presetChange in new[] { false, true })
         {
             var folder = Directory.CreateTempSubdirectory("clippy-accepted-");
             try
             {
                 using var recorder = TestRecorder(folder.FullName, storage);
-                recorder.SeedHevcReplay();
+                recorder.SeedHevcReplay(presetChange);
                 var control = recorder.RunExport(180, 0);
                 if (!control.StartsWith("OK ")) return $"{storage}: control failed: {control}";
                 var expected = File.ReadAllBytes(control[3..]);
@@ -191,12 +207,28 @@ internal sealed partial class LinuxRecorder
                     return $"{storage}: control lost history";
 
                 var history = recorder.videoHistory!;
-                using var saved = history.SliceReplay(history.Generation, recorder.audioRing!, recorder.audioSpool, -180, 0);
-                if (saved is null || recorder.ChangeRecording(true, 0) != 1 || recorder.ChangeRecording(false, 1) != 2)
-                    return $"{storage}: failed to retain a snapshot across Pause and Resume";
-                recorder.SeedHevcReplay();
-                if (recorder.RunExport(180, 0) != "ERR Recording changed, try again")
-                    return $"{storage}: stale request reached the new recording";
+                var accepted = history.Generation;
+                using var saved = history.SliceReplay(accepted, recorder.audioRing!, recorder.audioSpool, -180, 0);
+                if (saved is null) return $"{storage}: failed to retain a snapshot";
+                if (presetChange)
+                {
+                    VideoQuality.Choose(recorder.config, 0)!.Invoke(recorder.config);
+                    recorder.video!.TestVideoSettings(history, recorder.config);
+                    if (history.Generation == accepted || history.Ring.Count != 0)
+                        return $"{storage}: old pictures survived an FPS change";
+                    history.Ring.Push([0x26, 1, 200], 1, true);
+                    using var fresh = history.SliceReplay(history.Generation, recorder.audioRing!, recorder.audioSpool, -180, 1);
+                    if (fresh?.Video.Count != 1 || fresh.Video[0].Span[2] != 200)
+                        return $"{storage}: the new replay mixed packets across a preset change";
+                }
+                else
+                {
+                    if (recorder.ChangeRecording(true, 0) != 1 || recorder.ChangeRecording(false, 1) != 2)
+                        return $"{storage}: failed to retain a snapshot across Pause and Resume";
+                    recorder.SeedHevcReplay();
+                    if (recorder.RunExport(180, 0) != "ERR Recording changed, try again")
+                        return $"{storage}: stale request reached the new recording";
+                }
                 if ((saved.EvictedBytes > 0) != (storage == "ram_only"))
                     return $"{storage}: wrong ownership of retired packets";
                 var clip = ClipBuilder.Build(ClipBuilderSelfTest.Hevc, saved.Video, saved.Audio);
