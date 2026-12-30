@@ -19,7 +19,8 @@ public sealed partial class TrayIcon
         var codec = startupVideo.Codec == "hevc" ? "HEVC" : "H.264";
         return $"Clippy {UpdateService.CurrentVersion}\r\nWindows {Environment.OSVersion.Version}\r\n" +
             $"Capture: Windows.Graphics.Capture\r\nStatus: {(recordingStatus?.Invoke() ?? default).Label}\r\n" +
-            $"Storage: {storage}\r\nStartup preferences: {encoder}, {codec}, {startupVideo.Bitrate} Mbps";
+            $"Storage: {storage}\r\nStartup preferences: {encoder}, {codec}, {startupVideo.Quality.BitrateMbps} Mbps, " +
+            $"{TraySettings.ResolutionLabel(startupVideo.Quality.Resolution)}, {startupVideo.Quality.FrameRate} FPS";
     }
 
     private unsafe bool CopyDiagnostics()
