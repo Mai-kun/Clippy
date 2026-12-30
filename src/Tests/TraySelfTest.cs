@@ -25,6 +25,7 @@ internal static class TraySelfTest
         results.Check("Tray: an update is announced once and stays in the menu", UpdateRow);
 #if WINDOWS
         results.Check("Tray: native groups and recording actions follow the recorder", WindowsMenu);
+        results.Check("Tray: Windows video choices mark pending settings and restore Custom", WindowsQuality);
         results.Check("Tray: monitor commands preserve the selected display across topology changes", MonitorMenu);
 #endif
 #if LINUX
@@ -321,7 +322,8 @@ internal static class TraySelfTest
             "Audio Settings | Hotkeys | Notifications | Advanced | - | " +
             TraySettings.UpdateLabel(UpdateService.AvailableTag) + " | Restart | Exit", "root");
         Expect(groups["Replay Settings"], "Short Clip Duration | Long Clip Duration | Buffer Storage | Clips Storage Limit", "replay");
-        Expect(groups["Video Settings"], "Video Bitrate | Video Codec | Video Encoder | Monitor", "video");
+        Expect(groups["Video Settings"], "Monitor | Quality Preset | Resolution | Frame Rate | Video Bitrate | Video Codec | Video Encoder", "video");
+        Expect(rows.Single(r => r.Label == "Custom").Enabled, false, "no custom settings yet");
         Expect(groups["Audio Settings"], "Audio Device | Microphone (now off) | Ignore Discord Sound", "audio");
         Expect(groups["Hotkeys"], "Short Clip Hotkey (now F8) | Long Clip Hotkey (now F9)", "keys");
         Expect(groups["Advanced"], "Open Config | Select Clips Folder... | Open Logs Folder | Copy Diagnostics", "advanced");
@@ -360,7 +362,30 @@ internal static class TraySelfTest
 
         menu.Click(rows.Single(r => r.Label.StartsWith("12 Mbps", StringComparison.Ordinal)).Id);
         menu.Rows(groups);
-        Expect(groups["Video Settings"], "Video Bitrate (after Restart) | Video Codec | Video Encoder | Monitor", "pending bitrate");
+        Expect(groups["Video Settings"], "Monitor | Quality Preset (after Restart) | Resolution | Frame Rate | Video Bitrate (after Restart) | Video Codec | Video Encoder", "pending bitrate");
+    });
+
+    private static void WindowsQuality() => WithConfigFile("{ \"VideoBitrateMbps\": 7 }", path =>
+    {
+        using var menu = new Menu(path);
+        var groups = new Dictionary<string, string>();
+        var rows = menu.Rows(groups);
+        Row Choice(string label) => rows.Single(r => r.Label == label);
+        Expect(Choice("Custom").Checked && Choice(TraySettings.BitrateLabel(7)).Checked, true, "legacy bitrate");
+        menu.Click(Choice("Performance").Id);
+        rows = menu.Rows(groups);
+        Expect(groups["Video Settings"], "Monitor | Quality Preset (after Restart) | Resolution (after Restart) | Frame Rate (after Restart) | Video Bitrate (after Restart) | Video Codec | Video Encoder", "pending preset");
+        Expect(Choice("Performance").Checked && Choice("720p").Checked && Choice("30 FPS").Checked &&
+            Choice(TraySettings.BitrateLabel(3)).Checked, true, "all preset marks");
+        Expect(VideoQuality.From(ClippyConfig.LoadFrom(path)), new VideoQuality("720p", 30, 3), "saved preset");
+        menu.Click(Choice("Custom").Id);
+        rows = menu.Rows(groups);
+        Expect(groups["Video Settings"].Contains("after Restart"), false, "pending changes cancelled");
+        Expect(Choice(TraySettings.BitrateLabel(7)).Checked, true, "custom value restored");
+        menu.Click(Choice("Quality").Id);
+        menu.Click(Choice("900p").Id);
+        rows = menu.Rows(groups);
+        Expect(Choice("Custom").Checked && Choice("900p").Checked && Choice("60 FPS").Checked, true, "manual edit");
     });
 
     private static void MonitorMenu() => WithConfigFile("{}", path =>

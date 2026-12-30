@@ -86,6 +86,9 @@ public sealed partial class TrayIcon : IDisposable
     private const uint LongClipIdBase = 1201;
     /// <summary>Plus the index in <see cref="TraySettings.BitratesMbps"/>.</summary>
     private const uint BitrateIdBase = 1300;
+    private const uint PresetIdBase = 2000;
+    private const uint ResolutionIdBase = 2100;
+    private const uint FrameRateIdBase = 2200;
     private const uint IDC_ENCODER_DIRECT = 1403;
     private const uint IDC_PICK_FOLDER = 1601;
     /// <summary>Plus the index in <see cref="ClippyConfig.SupportedClipLimitsGB"/>.</summary>
@@ -356,7 +359,7 @@ public sealed partial class TrayIcon : IDisposable
     private List<(string Id, string Name)> microphones = [];
     private readonly Action onExit;
     private readonly string activeStorage;
-    private readonly (int Bitrate, string Codec, string Encoder) startupVideo;
+    private readonly (VideoQuality Quality, string Codec, string Encoder) startupVideo;
     private readonly Func<string> outputFolder;
     private Thread? thread;
     private nint window;
@@ -386,7 +389,7 @@ public sealed partial class TrayIcon : IDisposable
     {
         this.config = config;
         activeStorage = config.BufferStorageMode;
-        startupVideo = (config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
+        startupVideo = (VideoQuality.From(config), config.VideoCodec, config.VideoEncoder);
         this.outputFolder = outputFolder;
         this.onExit = onExit;
     }
@@ -762,10 +765,31 @@ public sealed partial class TrayIcon : IDisposable
             return;
         }
 
+        if (id >= PresetIdBase && id - PresetIdBase < TraySettings.QualityPresets.Length)
+        {
+            if (VideoQuality.Choose(config, (int)(id - PresetIdBase)) is { } choose)
+                ApplyQuality(choose);
+            return;
+        }
+
+        if (id >= ResolutionIdBase && id - ResolutionIdBase < ClippyConfig.SupportedVideoResolutions.Length)
+        {
+            var resolution = ClippyConfig.SupportedVideoResolutions[id - ResolutionIdBase];
+            ApplyQuality(VideoQuality.Manual(config, c => c.VideoResolution = resolution));
+            return;
+        }
+
+        if (id >= FrameRateIdBase && id - FrameRateIdBase < ClippyConfig.SupportedVideoFrameRates.Length)
+        {
+            var fps = ClippyConfig.SupportedVideoFrameRates[id - FrameRateIdBase];
+            ApplyQuality(VideoQuality.Manual(config, c => c.VideoFrameRate = fps));
+            return;
+        }
+
         if (id >= BitrateIdBase && id - BitrateIdBase < TraySettings.BitratesMbps.Length)
         {
             var mbps = TraySettings.BitratesMbps[id - BitrateIdBase];
-            ApplySetting($"Bitrate: {mbps} Mbps.", c => c.VideoBitrateMbps = mbps, needsRestart: true);
+            ApplyQuality(VideoQuality.Manual(config, c => c.VideoBitrateMbps = mbps));
             return;
         }
 
@@ -948,8 +972,19 @@ public sealed partial class TrayIcon : IDisposable
             .Select((gb, i) => new Row(LimitIdBase + (uint)i, TraySettings.LimitLabel(gb), config.MaxClipsFolderSizeGB == gb))]);
 
         var video = Submenu(menu, "Video Settings");
+        AppendMonitorSubmenu(video, displays);
         static string Title(string label, bool pending) => pending ? $"{label} (after Restart)" : label;
-        Submenu(video, Title("Video Bitrate", startupVideo.Bitrate != config.VideoBitrateMbps), [.. TraySettings.BitratesMbps
+        var savedQuality = VideoQuality.From(config);
+        var active = startupVideo.Quality;
+        Submenu(video, Title("Quality Preset", active != savedQuality), [.. TraySettings.QualityPresets
+            .Select((label, i) => new Row(PresetIdBase + (uint)i, label, savedQuality.Preset == i,
+                i != VideoQuality.Custom || VideoQuality.Choose(config, i) != null))]);
+        Submenu(video, Title("Resolution", active.Resolution != savedQuality.Resolution), [.. ClippyConfig.SupportedVideoResolutions
+            .Select((size, i) => new Row(ResolutionIdBase + (uint)i, TraySettings.ResolutionLabel(size), savedQuality.Resolution == size))]);
+        Submenu(video, Title("Frame Rate", active.FrameRate != savedQuality.FrameRate), [.. ClippyConfig.SupportedVideoFrameRates
+            .Select((fps, i) => new Row(FrameRateIdBase + (uint)i, $"{fps} FPS", savedQuality.FrameRate == fps))]);
+        var bitrate = config.VideoEncoder == "libx264" ? "Video Bitrate (hardware only)" : "Video Bitrate";
+        Submenu(video, Title(bitrate, active.BitrateMbps != savedQuality.BitrateMbps), [.. TraySettings.Bitrates(config.VideoBitrateMbps)
             .Select((mbps, i) => new Row(BitrateIdBase + (uint)i, TraySettings.BitrateLabel(mbps), config.VideoBitrateMbps == mbps))]);
 
         // The program does not come with ffmpeg. Without it these two rows could only stop the recording,
@@ -971,8 +1006,6 @@ public sealed partial class TrayIcon : IDisposable
             new(IDC_ENCODER_NVENC, $"NVIDIA NVENC via ffmpeg (h264_nvenc){needs}", !direct && config.VideoEncoder == "h264_nvenc", ffmpeg),
             new(IDC_ENCODER_X264, $"CPU x264 (libx264){needs}", !direct && config.VideoEncoder == "libx264", ffmpeg));
 
-        AppendMonitorSubmenu(video, displays);
-
         var audio = Submenu(menu, "Audio Settings");
         AppendAudioSubmenu(audio);
         AppendMicrophoneSubmenu(audio);
@@ -991,6 +1024,26 @@ public sealed partial class TrayIcon : IDisposable
             new(IDC_NOTIFY_NONE, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification));
         AppendMenu(notifications, MF_SEPARATOR, 0, "");
         AppendMenu(notifications, MF_STRING | (config.PlaySoundNotification ? MF_CHECKED : 0), IDC_NOTIFY_SOUND, "Play Sound");
+    }
+
+    private void ApplyQuality(Action<ClippyConfig> change)
+    {
+        var previous = VideoQuality.From(config);
+        var custom = config.LastCustomVideo;
+        var notice = config.Update(change);
+        var saved = VideoQuality.From(config);
+        if (notice is not null && (config.OnDisk() is not { } disk || VideoQuality.From(disk) != saved))
+        {
+            config.VideoFrameRate = previous.FrameRate;
+            config.VideoResolution = previous.Resolution;
+            config.VideoBitrateMbps = previous.BitrateMbps;
+            config.LastCustomVideo = custom;
+            ShowNotification("Clippy", notice);
+            return;
+        }
+        ShowNotification("Clippy", notice ?? (saved == startupVideo.Quality
+            ? "Video quality matches the current settings."
+            : "Video quality saved. Choose Restart to apply it."));
     }
 
     private void AppendMonitorSubmenu(nint video, WindowsDisplay[] displays)
