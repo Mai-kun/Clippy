@@ -49,11 +49,11 @@ internal sealed class DiskSpooler : IDisposable
     private readonly double segmentSeconds;
 
     // At 50 Mbps the video allowance covers about 2.7 s of payload. Reserve
-    // audio separately so the two writers together retain at most 17 MiB.
+    // 1 MiB for all audio writers together, keeping the total at 17 MiB.
     // Also bound the overhead of many small NAL units.
-    private const int MaxPendingPackets = 4096;
-    private readonly int maxPendingBytes;
-    private readonly BlockingCollection<(long Sequence, StoredPacket? Packet, Request? Read)> queue = new(MaxPendingPackets + 1);
+    private readonly int maxPendingBytes, maxPendingPackets;
+    private readonly BlockingCollection<(long Sequence, StoredPacket? Packet, Request? Read)> queue;
+    internal DiskSpooler? Microphone { get; private init; }
     private long enqueued, droppedThrough;
     private double lastEvicted = double.NegativeInfinity;
 
@@ -64,7 +64,13 @@ internal sealed class DiskSpooler : IDisposable
     private long queuedBytes, peakQueuedBytes, writtenBytes, writes;
     internal (long Pending, long Peak, long Bytes, long Writes) Profile
     {
-        get { lock (pendingGate) return (queuedBytes, peakQueuedBytes, writtenBytes, writes); }
+        get
+        {
+            var mic = Microphone?.Profile ?? default;
+            // The sum of separate peaks is an upper bound on the simultaneous peak.
+            lock (pendingGate) return (queuedBytes + mic.Pending, peakQueuedBytes + mic.Peak,
+                writtenBytes + mic.Bytes, writes + mic.Writes);
+        }
     }
 
     /// <summary>Oldest first; packets are appended to the last one.</summary>
@@ -107,6 +113,22 @@ internal sealed class DiskSpooler : IDisposable
     {
     }
 
+    // Both use the same GUID-based audio file naming and cleanup policy.
+    internal static DiskSpooler CreateAudio(Func<double> history, string? directory, bool separate)
+    {
+        if (!separate) return new DiskSpooler("audio", history, directory);
+        var mic = new DiskSpooler("audio", history, directory, splitAudio: true);
+        try
+        {
+            return new DiskSpooler("audio", history, directory, splitAudio: true) { Microphone = mic };
+        }
+        catch
+        {
+            mic.Dispose();
+            throw;
+        }
+    }
+
     /// <param name="maxHistorySeconds">
     /// Read again at every prune, because the clip length can change in the tray while recording.
     /// </param>
@@ -114,11 +136,14 @@ internal sealed class DiskSpooler : IDisposable
         string streamName,
         Func<double> maxHistorySeconds,
         string? directory = null,
-        double segmentSeconds = SegmentSeconds)
+        double segmentSeconds = SegmentSeconds,
+        bool splitAudio = false)
     {
         this.streamName = streamName;
         if (streamName != "audio") keyframes = new();
-        maxPendingBytes = (streamName == "audio" ? 1 : 16) * 1024 * 1024;
+        maxPendingBytes = (streamName == "audio" ? 1 : 16) * 1024 * 1024 / (splitAudio ? 2 : 1);
+        maxPendingPackets = splitAudio ? 2048 : 4096;
+        queue = new(maxPendingPackets + 1);
         this.maxHistorySeconds = maxHistorySeconds;
         this.segmentSeconds = segmentSeconds;
         this.directory = directory ?? RootDirectory;
@@ -188,17 +213,21 @@ internal sealed class DiskSpooler : IDisposable
     private Request? active;
     private bool degraded;
     private double lostUntil = double.NegativeInfinity;
-    internal bool Degraded { get { lock (pendingGate) return degraded; } }
-    internal double LostUntil { get { lock (pendingGate) return lostUntil; } }
+    internal bool Degraded { get { lock (pendingGate) return degraded || Microphone?.Degraded == true; } }
+    internal double LostUntil
+    {
+        get { lock (pendingGate) return Microphone is { } mic ? Math.Max(lostUntil, mic.LostUntil) : lostUntil; }
+    }
 
     // Include accepted packets awaiting the writer. An export's FIFO marker
     // follows them. Invalidate retires the entire index in the same generation.
     internal (bool RamOnly, double LostUntil, double FirstKeyframe) History(double otherLoss)
     {
+        var voice = Microphone?.History(otherLoss);
         lock (pendingGate)
         {
-            double lost = Math.Max(otherLoss, lostUntil);
-            return (disposed || degraded, lost, keyframes?.FirstAfter(lost) ?? double.PositiveInfinity);
+            double lost = Math.Max(voice?.LostUntil ?? otherLoss, lostUntil);
+            return (disposed || degraded || voice?.RamOnly == true, lost, keyframes?.FirstAfter(lost) ?? double.PositiveInfinity);
         }
     }
 
@@ -209,7 +238,7 @@ internal sealed class DiskSpooler : IDisposable
             long sequence = ++enqueued;
             lastEvicted = packet.CaptureClockSeconds;
             int bytes = packet.Data.Length;
-            if (!disposed && lastEvicted > discardUpTo && pending < MaxPendingPackets &&
+            if (!disposed && lastEvicted > discardUpTo && pending < maxPendingPackets &&
                 bytes <= maxPendingBytes - queuedBytes && queue.TryAdd((sequence, packet, null)))
             {
                 pending++;
@@ -253,6 +282,7 @@ internal sealed class DiskSpooler : IDisposable
             discardUpTo = Math.Max(discardUpTo, discardBeforeTimestamp);
             Invalidate(false);
         }
+        Microphone?.Reset(discardBeforeTimestamp);
     }
 
     // The marker follows precisely 'enqueued'. Packets after it belong to
@@ -523,6 +553,15 @@ internal sealed class DiskSpooler : IDisposable
     }
 
     internal bool Stop(TimeSpan timeout)
+    {
+        if (Microphone is not { } mic) return StopWriter(timeout);
+        // Share the original shutdown deadline. Always stop both, even if one stalls.
+        var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+        var stopped = StopWriter(timeout);
+        return mic.StopWriter(TimeSpan.FromMilliseconds(Math.Max(0, deadline - Environment.TickCount64))) && stopped;
+    }
+
+    private bool StopWriter(TimeSpan timeout)
     {
         lock (pendingGate)
         {

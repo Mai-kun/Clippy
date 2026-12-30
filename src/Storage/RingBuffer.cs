@@ -18,13 +18,18 @@ internal sealed class RingBuffer
     private readonly KeyframeIndex? keyframes;
     private long retainedBytes;
     private long payloadBytes, pushed;
+    internal RingBuffer? Microphone { get; private init; }
     internal (long Payload, long Allocated, long Packets) Profile
     {
-        get { lock (gate) return (payloadBytes, retainedBytes, pushed); }
+        get
+        {
+            var mic = Microphone?.Profile ?? default;
+            lock (gate) return (payloadBytes + mic.Payload, retainedBytes + mic.Allocated, pushed + mic.Packets);
+        }
     }
     private int head;
 
-    // Both encoders lock this same object in Only RAM. Either can evict from either
+    // All encoders lock this same object in Only RAM. Any can evict from any
     // track, with no second lock to acquire and no per-packet accounting objects.
     private sealed class MemoryBudget
     {
@@ -36,11 +41,14 @@ internal sealed class RingBuffer
         public ReplaySnapshot? Active;
         private Action? onLimited;
 
-        public MemoryBudget(Func<double> history, long limit, Action? onLimited)
+        public MemoryBudget(Func<double> history, long limit, Action? onLimited, bool separateAudio)
         {
             Limit = limit;
             Video = new RingBuffer(history, isVideo: true, this);
-            Audio = new RingBuffer(history, isVideo: false, this);
+            Audio = new RingBuffer(history, isVideo: false, this)
+            {
+                Microphone = separateAudio ? new RingBuffer(history, isVideo: false, this) : null,
+            };
             this.onLimited = onLimited;
         }
 
@@ -53,7 +61,9 @@ internal sealed class RingBuffer
 
         public Action? Enforce()
         {
-            if (Video.retainedBytes + Audio.retainedBytes <= Limit)
+            var mic = Audio.Microphone;
+            long Total() => Video.retainedBytes + Audio.retainedBytes + (mic?.retainedBytes ?? 0);
+            if (Total() <= Limit)
                 return null;
 
             do
@@ -61,12 +71,16 @@ internal sealed class RingBuffer
                 var oldest = Audio.retainedBytes == 0 || (Video.retainedBytes > 0 &&
                     Video.packets[Video.head].CaptureClockSeconds <= Audio.packets[Audio.head].CaptureClockSeconds)
                     ? Video : Audio;
+                if (mic is { retainedBytes: > 0 } && (oldest.retainedBytes == 0 ||
+                    mic.packets[mic.head].CaptureClockSeconds < oldest.packets[oldest.head].CaptureClockSeconds))
+                    oldest = mic;
                 oldest.EvictHead();
                 oldest.SkipUndecodableVideo();
-            } while (Video.retainedBytes + Audio.retainedBytes > Limit);
+            } while (Total() > Limit);
 
             Video.Compact();
             Audio.Compact();
+            mic?.Compact();
             return TakeWarning();
         }
     }
@@ -101,35 +115,42 @@ internal sealed class RingBuffer
     /// <summary>Both platforms use the same history depth, including live clip length changes.</summary>
     public static (RingBuffer Video, RingBuffer Audio, DiskSpooler? VideoSpool, DiskSpooler? AudioSpool)
         CreateReplay(ClippyConfig config, TimeSpan? duration, double ramHeadSeconds,
-            Action? onLimited = null, string? directory = null, string? storageMode = null)
+            Action? onLimited = null, string? directory = null, string? storageMode = null, bool separateAudio = false)
     {
         double History() => DiskSpooler.ReplayHistorySeconds(config, duration);
         if ((storageMode ?? config.BufferStorageMode) != "hybrid")
         {
-            var budget = new MemoryBudget(History, config.MaxBufferMemoryMB * 1024L * 1024, onLimited);
+            var budget = new MemoryBudget(History, config.MaxBufferMemoryMB * 1024L * 1024, onLimited, separateAudio);
             return (budget.Video, budget.Audio, null, null);
         }
 
         double DiskHistory() => History() - ramHeadSeconds;
         var video = new RingBuffer(ramHeadSeconds, isVideo: true);
-        var audio = new RingBuffer(ramHeadSeconds, isVideo: false);
+        var audio = new RingBuffer(ramHeadSeconds, isVideo: false)
+        {
+            Microphone = separateAudio ? new RingBuffer(ramHeadSeconds, isVideo: false) : null,
+        };
         var videoSpool = new DiskSpooler("video", DiskHistory, directory);
+        DiskSpooler? audioSpool = null;
         try
         {
-            var audioSpool = new DiskSpooler("audio", DiskHistory, directory);
+            audioSpool = DiskSpooler.CreateAudio(DiskHistory, directory, separateAudio);
             video.OnEvicted = videoSpool.Evict;
             audio.OnEvicted = audioSpool.Evict;
+            if (audio.Microphone is { } mic)
+                mic.OnEvicted = audioSpool.Microphone!.Evict;
             return (video, audio, videoSpool, audioSpool);
         }
         catch
         {
-            videoSpool.Dispose();
+            try { audioSpool?.Dispose(); }
+            finally { videoSpool.Dispose(); }
             throw;
         }
     }
 
     /// <summary>
-    /// The two encoders' drain threads push here while an export may be slicing at the same time,
+    /// Encoder drain threads push here while an export may be slicing at the same time,
     /// so every access to the list is serialised, the one-line properties included: a trim moves the
     /// list under them.
     /// </summary>
@@ -275,7 +296,7 @@ internal sealed class RingBuffer
         Action? warning;
         lock (gate)
         {
-            Clear();
+            ClearLocked();
             warning = shared.TakeWarning();
         }
         warning?.Invoke();
@@ -396,10 +417,13 @@ internal sealed class RingBuffer
     }
 
     /// <summary>Keep alive through the last MP4 write. Hybrid owns independent copies.</summary>
-    internal sealed class ReplaySnapshot(List<StoredPacket> video, List<StoredPacket> audio, RingBuffer? owner = null) : IDisposable
+    internal sealed class ReplaySnapshot(List<StoredPacket> video, List<StoredPacket> audio,
+        RingBuffer? owner = null, List<StoredPacket>? microphone = null) : IDisposable
     {
         public List<StoredPacket> Video { get; } = video;
         public List<StoredPacket> Audio { get; } = audio;
+        // null means Mixed. An empty list means Separate Tracks without microphone packets.
+        public List<StoredPacket>? Microphone { get; } = microphone;
         internal long EvictedBytes { get; set; }
 
         public void Dispose()
@@ -410,12 +434,14 @@ internal sealed class RingBuffer
                 {
                     if (shared.Active != this) return;
                     shared.Video.inSnapshot = shared.Audio.inSnapshot = 0;
+                    if (shared.Audio.Microphone is { } mic) mic.inSnapshot = 0;
                     shared.Active = null;
                 }
             }
             // Drop references before post-export cleanup, outside the capture gate.
             Video.Clear();
             Audio.Clear();
+            Microphone?.Clear();
         }
     }
 
@@ -426,22 +452,31 @@ internal sealed class RingBuffer
 
         using (new SnapshotGate(this))
         {
-            if (budget.Active != null || OnEvicted != null || audio.OnEvicted != null)
+            var mic = audio.Microphone;
+            if (budget.Active != null || OnEvicted != null || audio.OnEvicted != null || mic?.OnEvicted != null)
                 return null;
             int end = EndIndex(to);
             int first = FirstPicture(from, end, allowShorter: true);
-            if (first == end) return new ReplaySnapshot([], []);
+            if (first == end) return new ReplaySnapshot([], [], microphone: mic is null ? null : []);
             var pictures = packets.GetRange(first, end - first);
             int audioEnd = audio.EndIndex(to);
             int audioFirst = audio.FirstIndex(pictures[0].CaptureClockSeconds, audioEnd);
             var sound = audio.packets.GetRange(audioFirst, audioEnd - audioFirst);
+            int micEnd = mic?.EndIndex(to) ?? 0;
+            int micFirst = mic?.FirstIndex(pictures[0].CaptureClockSeconds, micEnd) ?? 0;
+            var voice = mic?.packets.GetRange(micFirst, micEnd - micFirst);
 
-            // Finish allocating both lists before protecting either range.
-            var snapshot = new ReplaySnapshot(pictures, sound, this);
+            // Finish allocating all lists before protecting any range.
+            var snapshot = new ReplaySnapshot(pictures, sound, this, voice);
             beforeSnapshot = first - head;
             inSnapshot = pictures.Count;
             audio.beforeSnapshot = audioFirst - audio.head;
             audio.inSnapshot = sound.Count;
+            if (mic is not null)
+            {
+                mic.beforeSnapshot = micFirst - mic.head;
+                mic.inSnapshot = micEnd - micFirst;
+            }
             budget.Active = snapshot;
             return snapshot;
         }
@@ -473,13 +508,19 @@ internal sealed class RingBuffer
     {
         lock (gate)
         {
-            for (var i = head; i < packets.Count; i++)
-                ReturnUnlessBorrowed(packets[i]);
-            packets.Clear();
-            keyframes?.Clear();
-            head = 0;
-            retainedBytes = payloadBytes = 0;
+            ClearLocked();
+            Microphone?.Clear();
         }
+    }
+
+    private void ClearLocked()
+    {
+        for (var i = head; i < packets.Count; i++)
+            ReturnUnlessBorrowed(packets[i]);
+        packets.Clear();
+        keyframes?.Clear();
+        head = 0;
+        retainedBytes = payloadBytes = 0;
     }
 
     /// <summary>Drops consumed prefixes so the backing list cannot grow without bound.</summary>

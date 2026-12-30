@@ -18,7 +18,7 @@ internal sealed record BuiltClip(Mp4Writer Writer, double Seconds, int SilentFra
 /// <summary>Turns the packets of a slice of the history into the two tracks of one clip.</summary>
 internal static class ClipBuilder
 {
-    /// <summary>Take both tracks from the same point in history, starting at the first saved picture.</summary>
+    /// <summary>Take all tracks from the same point in history, starting at the first saved picture.</summary>
     public static RingBuffer.ReplaySnapshot SliceReplay(
         RingBuffer video, RingBuffer audio, DiskSpooler? videoSpool, DiskSpooler? audioSpool, double from, double to)
     {
@@ -31,37 +31,47 @@ internal static class ClipBuilder
                 return Ram();
         }
 
-        // A failed read on either track invalidates the pair. In particular,
+        // A failed read on any track invalidates the set. In particular,
         // never pad a long video with minutes of silence when only AAC failed.
         if (videoSpool?.Degraded == true || audioSpool?.Degraded == true)
             return Ram();
         long deadline = Environment.TickCount64 + DiskSpooler.ExportWaitMs;
         var pictures = SliceFromKeyframe(video, videoSpool, from, to, deadline);
         if (pictures is null) return Ram();
-        if (pictures.Count == 0) return new([], []);
-        var sound = DiskSpooler.SliceHybrid(audio, audioSpool, pictures[0].CaptureClockSeconds, to, deadline, out var status);
-        return status == DiskSpooler.FlushResult.Complete ? Align(pictures, sound) : Ram();
+        if (pictures.Count == 0) return Empty();
+        var pictureStart = pictures[0].CaptureClockSeconds;
+        var sound = DiskSpooler.SliceHybrid(audio, audioSpool, pictureStart, to, deadline, out var status);
+        if (status != DiskSpooler.FlushResult.Complete) return Ram();
+        var voice = audio.Microphone is { } mic
+            ? DiskSpooler.SliceHybrid(mic, audioSpool?.Microphone, pictureStart, to, deadline, out status)
+            : null;
+        return status == DiskSpooler.FlushResult.Complete ? Align(pictures, sound, voice) : Ram();
+
+        RingBuffer.ReplaySnapshot Empty() => new([], [], microphone: audio.Microphone is null ? null : []);
 
         RingBuffer.ReplaySnapshot Ram()
         {
             var head = video.SliceFromKeyframe(from, to, allowShorter: true);
-            return head.Count == 0 ? new([], []) : Align(head, audio.Slice(head[0].CaptureClockSeconds, to));
+            if (head.Count == 0) return Empty();
+            var first = head[0].CaptureClockSeconds;
+            return Align(head, audio.Slice(first, to), audio.Microphone?.Slice(first, to));
         }
 
-        RingBuffer.ReplaySnapshot Align(List<StoredPacket> v, List<StoredPacket> a)
+        RingBuffer.ReplaySnapshot Align(List<StoredPacket> v, List<StoredPacket> a, List<StoredPacket>? m)
         {
-            // After recovery both writers may be healthy but have different
+            // After recovery the writers may be healthy but have different
             // histories. Keep only a decodable suffix beyond the latest gap.
             var lost = Math.Max(videoSpool?.LostUntil ?? double.NegativeInfinity,
                                 audioSpool?.LostUntil ?? double.NegativeInfinity);
             if (v[0].CaptureClockSeconds <= lost)
             {
                 var start = v.FindIndex(p => p.IsKeyframe && p.CaptureClockSeconds > lost);
-                if (start < 0) return new([], []);
+                if (start < 0) return Empty();
                 v.RemoveRange(0, start);
                 a.RemoveAll(p => p.CaptureClockSeconds < v[0].CaptureClockSeconds);
+                m?.RemoveAll(p => p.CaptureClockSeconds < v[0].CaptureClockSeconds);
             }
-            return new(v, a);
+            return new(v, a, microphone: m);
         }
     }
 

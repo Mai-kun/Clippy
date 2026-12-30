@@ -45,6 +45,7 @@ internal static class RingBufferSelfTest
         results.Check("buffer: padding past Length never leaks", PaddingDoesNotLeak);
         results.Check("buffer: concurrent Push while slicing", ConcurrentPushAndSlice);
         results.Check("replay: RAM and Hybrid supply both clip lengths", ReplayHistory);
+        results.Check("replay: separate audio shares limits and survives export and reset", SeparateAudio);
         results.Check("replay: available seconds follow export through loss, recovery and restart", AvailableHistory);
         results.Check("replay: repeated snapshots survive capture resets in both modes", ReplaySnapshotsAcrossResets);
         results.Check("replay: eviction and reset cannot recycle borrowed packets", BorrowDuringEviction);
@@ -133,6 +134,70 @@ internal static class RingBufferSelfTest
         recording.Video.Push([1], 0, true);
         recording.Video.Push([2], 610, true);
         return recording.Video.Count == 2 ? null : "fixed duration recording was trimmed early";
+    }
+
+    private static string? SeparateAudio()
+    {
+        const int mib = 1024 * 1024;
+        foreach (var mode in new[] { "ram_only", "hybrid" })
+        {
+            var dir = TestSpoolDirectory();
+            try
+            {
+                var config = new ClippyConfig { BufferStorageMode = mode, MaxBufferMemoryMB = 1 };
+                var (video, audio, vs, ads) = RingBuffer.CreateReplay(config, null, 3,
+                    directory: dir, separateAudio: true);
+                using var videoSpool = vs;
+                using var audioSpool = ads;
+                if (audio.Microphone is not { } mic) return "missing microphone ring";
+                video.Push([1], 0, true);
+                using (var silent = ClipBuilder.SliceReplay(video, audio, vs, ads, 0, 0))
+                    if (silent.Microphone is not { Count: 0 }) return "missing separate layout before first sound";
+                for (int i = 1; i <= 10; i++)
+                {
+                    video.Push([(byte)i], i, true);
+                    audio.Push([(byte)(i + 10)], i, true);
+                    if (i > 1) mic.Push([(byte)(i + 20)], i + 0.25, true);
+                }
+
+                using var saved = ClipBuilder.SliceReplay(video, audio, vs, ads, 1, 10);
+                using var other = ClipBuilder.SliceReplay(video, audio, vs, ads, 1, 10);
+                if (saved.Microphone is not { Count: 8 } voice || other.Microphone is not { Count: 8 } copy ||
+                    voice[0].Data == copy[0].Data || saved.Video.Count != 10 || saved.Audio.Count != 10)
+                    return $"{mode}: wrong packet range or shared second reader";
+
+                if (mode == "ram_only")
+                {
+                    if (voice[0] != mic.Packets[0]) return "microphone packets were not borrowed";
+                    mic.Push(Rented(mib), 1, 11, true);
+                    if (video.Count != 0 || audio.Count != 0 || mic.RetainedBytes != mib ||
+                        saved.EvictedBytes != 28 * 512)
+                        return "microphone did not share the RAM budget and lease";
+                }
+                else
+                {
+                    if (ads?.Microphone is not { } spool) return "missing microphone spool";
+                    spool.Evict(new StoredPacket(Rented(mib / 2 + 1), 1, 7.5, true));
+                    using var reduced = ClipBuilder.SliceReplay(video, audio, vs, ads, 1, 10);
+                    if (!ads.Degraded || ads.LostUntil != 7.5 || video.AvailableSeconds(vs, ads) != 2 ||
+                        reduced.Video[0].CaptureClockSeconds != 8 || reduced.Audio[0].CaptureClockSeconds != 8 ||
+                        reduced.Microphone?[0].CaptureClockSeconds != 8.25)
+                        return "microphone overflow did not align all tracks to the surviving RAM history";
+                }
+                video.Clear();
+                audio.Clear();
+                vs?.Reset(11);
+                ads?.Reset(11);
+                if (mic.Count != 0 || DiskSpooler.SliceHybrid(mic, ads?.Microphone, 0, 10).Count != 0)
+                    return "microphone history survived reset";
+                for (int i = 0; i < 32; i++) mic.Push([255], 12 + i, true);
+                if (voice[0].Span[0] != 22 || copy[^1].Span[0] != 29 || saved.Audio[0].Span[0] != 11)
+                    return $"{mode}: active export lost its original audio packets";
+                audio.Clear();
+            }
+            finally { TryDelete(dir); }
+        }
+        return null;
     }
 
     private static string? AvailableHistory()
