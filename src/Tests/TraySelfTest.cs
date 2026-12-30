@@ -223,6 +223,7 @@ internal static class TraySelfTest
             CheckCodec(1404, false);
             menu.Click(1402); // FFmpeg uses H.264 even with an HEVC preference.
             CheckCodec(1405, true);
+            Expect(menu.Rows().Single(r => r.Label == "Balanced (Native, 60 FPS)").Checked, true, "CPU preset");
             menu.Click(1403);
             CheckCodec(1404, false);
 #else
@@ -392,17 +393,18 @@ internal static class TraySelfTest
         var rows = menu.Rows(groups);
         Row Choice(string label) => rows.Single(r => r.Label == label);
         Expect(Choice("Custom").Checked && Choice(TraySettings.BitrateLabel(7)).Checked, true, "legacy bitrate");
-        menu.Click(Choice("Performance").Id);
+        const string performance = "Performance (720p, 30 FPS, 3 Mbps)";
+        menu.Click(Choice(performance).Id);
         rows = menu.Rows(groups);
         Expect(groups["Video Settings"], "Monitor | Quality Preset (after Restart) | Resolution (after Restart) | Frame Rate (after Restart) | Video Bitrate (after Restart) | Video Codec | Video Encoder", "pending preset");
-        Expect(Choice("Performance").Checked && Choice("720p").Checked && Choice("30 FPS").Checked &&
+        Expect(Choice(performance).Checked && Choice("720p").Checked && Choice("30 FPS").Checked &&
             Choice(TraySettings.BitrateLabel(3)).Checked, true, "all preset marks");
         Expect(VideoQuality.From(ClippyConfig.LoadFrom(path)), new VideoQuality("720p", 30, 3), "saved preset");
         menu.Click(Choice("Custom").Id);
         rows = menu.Rows(groups);
         Expect(groups["Video Settings"].Contains("after Restart"), false, "pending changes cancelled");
         Expect(Choice(TraySettings.BitrateLabel(7)).Checked, true, "custom value restored");
-        menu.Click(Choice("Quality").Id);
+        menu.Click(Choice("Quality (Native, 60 FPS, 12 Mbps)").Id);
         menu.Click(Choice("900p").Id);
         rows = menu.Rows(groups);
         Expect(Choice("Custom").Checked && Choice("900p").Checked && Choice("60 FPS").Checked, true, "manual edit");
@@ -622,18 +624,19 @@ internal static class TraySelfTest
             LinuxTrayIcon.FlattenMenu(tray.BuildMenu()).Single(e => e.Label == label);
         void Choose(string label) => tray.OnMenuClicked(Row(label).Id);
 
-        Expect(Row("Balanced").ToggleState, 1, "fresh defaults");
+        const string performance = "Performance (720p, 30 FPS, 3 Mbps)";
+        Expect(Row("Balanced (Native, 60 FPS, 6 Mbps)").ToggleState, 1, "fresh defaults");
         Expect(Row("Custom").Enabled, false, "no saved custom choice");
         Choose("Custom");
         Expect(host.Asked.Count, 0, "disabled Custom ignored");
-        Choose("Performance");
+        Choose(performance);
         Expect(host.Asked.Count, 1, "one request for all three settings");
-        foreach (var label in new[] { "Performance", "720p", "30 FPS", TraySettings.BitrateLabel(3) })
+        foreach (var label in new[] { performance, "720p", "30 FPS", TraySettings.BitrateLabel(3) })
             Expect(Row(label).ToggleState, 1, label);
         Expect(VideoQuality.From(ClippyConfig.LoadFrom(path)), new VideoQuality("720p", 30, 3), "saved preset");
         Choose("900p");
         Expect(Row("Custom").ToggleState, 1, "manual choice");
-        Choose("Quality");
+        Choose("Quality (Native, 60 FPS, 12 Mbps)");
         Expect(Row("Custom").Enabled, true, "custom retained");
         Choose("Custom");
         Expect(VideoQuality.From(ClippyConfig.LoadFrom(path)), new VideoQuality("900p", 30, 3), "restored choice");
@@ -646,7 +649,7 @@ internal static class TraySelfTest
         var previous = VideoQuality.From(host.Config);
         File.Delete(path);
         Directory.CreateDirectory(path);
-        Choose("Performance");
+        Choose("Performance (720p, 30 FPS)");
         Expect(host.Asked.Count, calls + 1, "one session-only restart");
         Expect(VideoQuality.From(host.Config), new VideoQuality("720p", 30, 3), "entire session-only preset");
         Expect(host.Config.LastCustomVideo == previous, true, "session-only Custom choice retained");

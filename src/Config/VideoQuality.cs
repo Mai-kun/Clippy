@@ -14,6 +14,8 @@ public readonly record struct VideoQuality(string Resolution, int FrameRate, int
 
     public const int Custom = 3;
 
+    internal static VideoQuality NamedPreset(int index) => Named[index];
+
     [JsonIgnore]
     public int Preset
     {

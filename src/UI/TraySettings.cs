@@ -101,6 +101,16 @@ internal static class TraySettings
 
     public static readonly string[] QualityPresets = ["Performance", "Balanced", "Quality", "Custom"];
 
+    public static string PresetLabel(int index, string encoder)
+    {
+        var name = QualityPresets[index];
+        if (index == VideoQuality.Custom)
+            return name;
+        var preset = VideoQuality.NamedPreset(index);
+        var bitrate = encoder == "libx264" ? "" : $", {preset.BitrateMbps} Mbps";
+        return $"{name} ({ResolutionLabel(preset.Resolution)}, {preset.FrameRate} FPS{bitrate})";
+    }
+
     public static string ResolutionLabel(string value) => value == "native" ? "Native" : value;
 
     public static readonly int[] BitratesMbps = [2, 3, 4, 6, 8, 12, 16, 20, 25, 30, 50];

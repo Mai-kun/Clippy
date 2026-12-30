@@ -977,7 +977,7 @@ public sealed partial class TrayIcon : IDisposable
         var savedQuality = VideoQuality.From(config);
         var active = startupVideo.Quality;
         Submenu(video, Title("Quality Preset", active != savedQuality), [.. TraySettings.QualityPresets
-            .Select((label, i) => new Row(PresetIdBase + (uint)i, label, savedQuality.Preset == i,
+            .Select((_, i) => new Row(PresetIdBase + (uint)i, TraySettings.PresetLabel(i, config.VideoEncoder), savedQuality.Preset == i,
                 i != VideoQuality.Custom || VideoQuality.Choose(config, i) != null))]);
         Submenu(video, Title("Resolution", active.Resolution != savedQuality.Resolution), [.. ClippyConfig.SupportedVideoResolutions
             .Select((size, i) => new Row(ResolutionIdBase + (uint)i, TraySettings.ResolutionLabel(size), savedQuality.Resolution == size))]);

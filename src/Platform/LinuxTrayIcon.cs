@@ -524,8 +524,8 @@ internal sealed class LinuxTrayIcon : IDisposable
         root.Children.Add(video);
         video.Children.Add(new MenuEntry { Id = (int)IdSelectScreen, Label = "Select Screen / Monitor..." });
         var quality = VideoQuality.From(config);
-        var presets = TraySettings.QualityPresets.Select((label, i) =>
-            RadioInt(IdPresetBase + (uint)i, label, quality.Preset, i)).ToArray();
+        var presets = TraySettings.QualityPresets.Select((_, i) =>
+            RadioInt(IdPresetBase + (uint)i, TraySettings.PresetLabel(i, config.VideoEncoder), quality.Preset, i)).ToArray();
         presets[VideoQuality.Custom].Enabled = VideoQuality.Choose(config, VideoQuality.Custom) is not null;
         video.Children.Add(Submenu(IdSubPreset, "Quality Preset", presets));
         var currentSize = Array.IndexOf(ClippyConfig.SupportedVideoResolutions, quality.Resolution);
