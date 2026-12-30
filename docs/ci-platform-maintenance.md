@@ -34,8 +34,8 @@ composite. The pinned action revision still selects the stable Rust channel.
 | dtolnay/rust-toolchain | stable | [e3de266](https://github.com/dtolnay/rust-toolchain/tree/e3de266d830a87de7ef0d2a8fd0427848d6e58f1) |
 
 The selected manifests accept the inputs used here. Both workflows passed
-actionlint 1.7.12. Confirming hosted runner annotations requires a run of the
-changed workflows. No runtime override or additional third-party action was added.
+actionlint 1.7.12. The hosted runs below produced no Node.js deprecation
+warnings. No runtime override or additional third-party action was added.
 
 ## Required tests and tools
 
@@ -129,7 +129,7 @@ and 0644 for documentation and config. Download digest mismatches fail the
 publication job. That job also logs the assembled hashes, checks for an unused
 tag and disables asset overwrites.
 
-For a future hosted rehearsal, manual dispatch on a branch builds the same
+Manual dispatch on a branch builds the same
 packages and skips publication. The local dry run used isolated paths under
 `artifacts/ci-maint/`. The Windows input snapshot used the v1.18.2 source
 revision explicitly because it was staged outside a Git checkout. Inno Setup
@@ -163,8 +163,7 @@ is excluded.
 | Release Linux | 139 | 8 | 19 | 11 | 10 | 34 | 48 | 1 |
 
 Windows Inno provisioning added five seconds. Publication took eleven seconds.
-The old Windows CI time includes seven skipped checks. No post-change hosted
-timings or cache-hit measurements exist, so no speedup is claimed.
+The old Windows CI time includes seven skipped checks.
 
 ## Local verdict and limits
 
@@ -174,7 +173,64 @@ collision between the executable and the spool directory at `$TMPDIR/Clippy`.
 The runner now stages binaries in an app subdirectory. A regression test covers
 the layout. No storage code or test assertion changed.
 
-The evidence supports local infrastructure acceptance. No push, tag, remote
-dispatch or application release was performed. Hosted provisioning, actual
-action execution and publication remain outside this rehearsal. Physical
-Wayland, PipeWire, GPU and desktop testing were outside the maintenance scope.
+Physical Wayland, PipeWire, GPU and desktop testing were outside the
+maintenance scope.
+
+## Hosted integration on 30 December 2026
+
+**GO for infrastructure integration.** All eight commits reached main by
+fast-forward. The [push CI run](https://github.com/Mai-kun/Clippy/actions/runs/52661958710)
+and [manual branch rehearsal](https://github.com/Mai-kun/Clippy/actions/runs/52661988087)
+both succeeded at [`54e4576`](https://github.com/Mai-kun/Clippy/commit/54e45769ad90a9d22cf53e97fb5bcfb877461d3c).
+All four build jobs rebuilt their native bridges, set
+`CLIPPY_REQUIRE_ALL_TESTS=1` and passed the seven suites at the counts above.
+Individual result lines agreed with the suite summaries.
+
+| Hosted run | Windows passes | Linux passes | Total passes | Failures | Mandatory skips |
+|---|---:|---:|---:|---:|---:|
+| Managed CI | 145 | 157 | 302 | 0 | 0 |
+| Native AOT rehearsal | 145 | 157 | 302 | 0 | 0 |
+
+CI also passed 10 isolation and 10 infrastructure tests. Both Windows jobs
+verified the pinned archive digest and reported FFmpeg and ffprobe 9.1
+Essentials. Provisioning took four seconds per job. All 32 MP4 checks ran,
+including the seven previously skipped. Both Linux jobs reported FFmpeg and
+ffprobe 6.1.1-3ubuntu5, resolved DejaVu Sans regular and bold, and passed the
+X11 library checks. D-Bus, libx264, libx265, hotkey and overlay tests ran,
+including X server restart.
+
+Runner 2.338.2 reported no annotations on the four build jobs. The logs
+retained the two SharpGen trimming warnings and showed no CA1416 warnings.
+Checkout, SDK setup and artifact upload ran on the hosted runners. The
+download and release action manifests were verified statically. Their job
+correctly skipped on branch dispatch, as did the tag-only version check.
+
+The [Windows verifier CLI](https://github.com/Mai-kun/Clippy/actions/runs/52661988087/job/162972327704)
+passed its six-file check on the hosted runner. The [Linux verifier](https://github.com/Mai-kun/Clippy/actions/runs/52661988087/job/162972328155)
+passed its eight-file check. Both downloaded Actions archives matched their
+GitHub digests and originating run and commit. All three enclosed package
+hashes matched the verifier logs. The ZIP embedded the expected revision,
+and all six extracted Inno files matched the ZIP byte for byte. The installer
+retained its AppId and version. Linux scripts matched the LF checkout blobs
+and had mode 0755. These were workflow artifacts only. The public v1.18.2
+release ID, tag target, notes and three asset IDs, sizes and digests remained unchanged.
+
+### Duration comparison
+
+Seconds measured from job timestamps, excluding initial queue time. The
+Native AOT comparison ends when both build jobs finish, excluding the gap
+and publication job in the historical tag run.
+
+| Scope | v1.18.2 baseline | Integration run | Change |
+|---|---:|---:|---:|
+| CI Windows | 108 | 122 | +14 |
+| CI Linux | 129 | 120 | −9 |
+| CI elapsed | 129 | 123 | −6 |
+| Native AOT Windows | 158 | 154 | −4 |
+| Native AOT Linux | 139 | 171 | +32 |
+| Both Native AOT builds elapsed | 158 | 172 | +14 |
+
+The largest observed increases in the Linux rehearsal were prerequisite
+setup (19 to 37 seconds) and bridge compilation (10 to 18 seconds).
+These are individual runs with different runner conditions and expanded
+Windows CI coverage. They do not establish a performance trend.
