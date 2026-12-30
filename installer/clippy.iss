@@ -1,7 +1,7 @@
 ; Clippy installer.
 ;
 ; Built by the release workflow, which passes the tag in:
-;   ISCC.exe /DPublishVersion=1.19.0 installer\clippy.iss
+;   ISCC.exe /DPublishVersion=1.20.0 installer\clippy.iss
 ; A local build uses the same default version.
 ;
 ; Every path is relative to this file, so the script does not care where the repository sits.
@@ -9,7 +9,7 @@
 #ifndef PublishVersion
   ; Only used when ISCC is run by hand. The release workflow always passes the tag as
   ; /DPublishVersion=, so the two can never disagree about what release this is.
-  #define PublishVersion "1.19.0"
+  #define PublishVersion "1.20.0"
 #endif
 
 #ifndef PublishDir
