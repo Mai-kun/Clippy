@@ -41,15 +41,16 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/setup-ffmpeg.ps1
 
-      - name: Run the self-tests
-        shell: pwsh
+      - name: Check test infrastructure
         run: |
-          $bin = 'src/bin/Release/net10.0-windows10.0.26100.0/win-x64'
-          if (-not (Test-Path "$bin/clippy_nvenc.dll")) { throw 'clippy_nvenc.dll is not in the build output' }
           python -m unittest discover -s src/tools/isolated -v
           if ($LASTEXITCODE -ne 0) { throw 'Isolation tests failed' }
-          python src/tools/isolated/run.py logic --bin $bin
-          if ($LASTEXITCODE -ne 0) { throw 'Windows self-tests failed' }
+          python -m unittest discover -s .github/scripts -v
+
+      - name: Run the self-tests
+        env:
+          CLIPPY_REQUIRE_ALL_TESTS: '1'
+        run: python .github/scripts/selftests.py src/bin/Release/net10.0-windows10.0.26100.0/win-x64
 
   linux:
     # The same system as in release.yml.
@@ -79,11 +80,6 @@ jobs:
         run: dotnet build src/Clippy.csproj -c Release -r linux-x64
 
       - name: Run the self-tests
-        run: |
-          bin=src/bin/Release/net10.0/linux-x64
-          test -f "$bin/libclippy_linux.so" || { echo "libclippy_linux.so is not in the build output"; exit 1; }
-          cp src/Tests/mp4-selftest-* "$bin"
-          for t in --test-parsers --test-ring --test-mp4 --test-audio-timeline --test-card --test-config --test-linux; do
-            "$bin/Clippy" "$t" || { echo "$t failed"; exit 1; }
-            echo "ok  $t"
-          done
+        env:
+          CLIPPY_REQUIRE_ALL_TESTS: '1'
+        run: python3 .github/scripts/selftests.py src/bin/Release/net10.0/linux-x64

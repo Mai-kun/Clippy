@@ -52,51 +52,10 @@ jobs:
           -p:PublishAot=true
           -o publish
 
-      # The csproj deliberately does NOT publish the mp4 fixtures (they are test payloads, never
-      # user files), so the selftest step brings its own and the clean step below takes them back
-      # out before anything is packaged.
-      - name: Stage the mp4 fixtures next to the published binary
-        shell: pwsh
-        run: |
-          Copy-Item src/Tests/mp4-selftest-frames.bin publish/
-          Copy-Item src/Tests/mp4-selftest-audio.aac publish/
-          Copy-Item src/Tests/mp4-selftest-hevc.bin publish/
-
-      # Runs immediately after publish, BEFORE anything is deleted, moved or copied. The selftests
-      # must judge the binary exactly as dotnet produced it, not a folder this workflow has been
-      # rearranging underneath them. ffprobe comes from the runner's PATH (the FFmpeg step above), so
-      # nothing here has to preserve a copy.
       - name: Verify the selftests
         env:
           CLIPPY_REQUIRE_ALL_TESTS: '1'
-        shell: pwsh
-        run: |
-          # A green build that cannot write an MP4 is not a release. These run against the
-          # published native binary, not a dotnet-hosted one, so AOT trimming shows up here.
-          $exe = 'publish/Clippy.exe'
-          if (-not (Test-Path $exe)) { throw "publish/Clippy.exe is missing" }
-
-          # Loudly confirm the tool the mp4 checks depend on is really reachable. Without this the
-          # ffprobe-dependent checks would SKIP and the release would ship with them unverified.
-          if (-not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
-            throw 'ffprobe is not on PATH; --test-mp4 would silently skip its deep checks'
-          }
-
-          # The native bridge must be in the output, not merely on the build machine. The encoder
-          # treats a missing DLL as "no hardware encoder here" and falls back to ffmpeg, so a release
-          # that lost it would still install and still record -- just without the feature, and with
-          # nothing in the logs to say why.
-          $nvenc = 'publish/clippy_nvenc.dll'
-          if (-not (Test-Path $nvenc)) { throw "clippy_nvenc.dll is missing from the publish directory!" }
-          "ok  clippy_nvenc.dll ({0:N0} bytes)" -f (Get-Item $nvenc).Length
-
-          # The binary is WinExe (GUI subsystem), so PowerShell does not wait for it or set
-          # $LASTEXITCODE unless piped. Pipelining to Out-Host forces synchronous execution and captures exit code.
-          foreach ($t in '--test-parsers', '--test-ring', '--test-mp4', '--test-audio-timeline', '--test-card', '--test-config', '--test-windows') {
-            & $exe $t | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "$t failed with exit $LASTEXITCODE" }
-            "ok  $t"
-          }
+        run: python .github/scripts/selftests.py publish
 
       # Clean test artifacts, debug symbols, and unneeded files so end users receive
       # a clean directory: only Clippy.exe, clippy_nvenc.dll, config.example.json and the licences.
@@ -241,27 +200,10 @@ jobs:
           -p:PublishAot=true
           -o publish-linux
 
-      # Same as the Windows job: the fixtures are not part of a publish (and with StripSymbols off
-      # there is no Clippy.dbg either), so the selftests bring their own payloads.
-      - name: Stage the mp4 fixtures next to the published binary
-        run: |
-          cp src/Tests/mp4-selftest-frames.bin \
-             src/Tests/mp4-selftest-audio.aac \
-             src/Tests/mp4-selftest-hevc.bin \
-             publish-linux/
-
       - name: Verify the selftests
         env:
           CLIPPY_REQUIRE_ALL_TESTS: '1'
-        run: |
-          test -x publish-linux/Clippy || { echo "publish-linux/Clippy is missing"; exit 1; }
-          # The same selftests the Windows binary passes: they run against the published
-          # native binary, so AOT trimming shows up here too.
-          for t in --test-parsers --test-ring --test-mp4 --test-audio-timeline --test-card --test-config --test-linux; do
-            ./publish-linux/Clippy "$t"
-            if [ $? -ne 0 ]; then echo "$t failed"; exit 1; fi
-            echo "ok  $t"
-          done
+        run: python3 .github/scripts/selftests.py publish-linux
 
       - name: Package Clippy-linux-x64.tar.gz
         run: |
