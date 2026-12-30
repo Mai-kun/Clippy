@@ -10,11 +10,11 @@ internal sealed partial class ScreenCapture
     private volatile bool pausing;
     private bool Paused => (generation & 1) != 0;
     private bool IsActive(int current) =>
-        (current & 1) == 0 && current == generation && !disposed && !stopped.IsSet;
+        (current & 1) == 0 && current == generation && !Interrupted && !disposed && !stopped.IsSet;
 
     private string? ExportRefusal(int requested) =>
         (requested & 1) != 0 || Paused ? "Recording is paused" :
-        requested != generation ? "Recording changed, try again" : null;
+        Interrupted || requested != generation ? "Recording changed, try again" : null;
 
     private readonly string activeStorage;
     private readonly int activeBitrate;
@@ -49,17 +49,34 @@ internal sealed partial class ScreenCapture
         (videoRing, audioRing, videoSpool, audioSpool) = (null, null, null, null);
     }
 
+    // The window thread records intent before dispatching slow teardown. A rapid resume
+    // must still retire the pre-sleep resources even if neither worker has run yet.
+    private volatile bool userPaused, suspended;
+    private int restartPending;
+    private TimeSpan? historyDuration;
+    private bool Interrupted => userPaused || suspended || Volatile.Read(ref restartPending) != 0;
+
     private void SetPaused(bool paused)
     {
-        // An encoder may need to drain its pipes. Never do that on the tray message pump.
-        var observed = generation;
-        // A popup can outlive a transition. Never invert the clicked action.
-        if (pausing || ((observed & 1) != 0) == paused) return;
+        userPaused = paused;
+        QueueTransition();
+    }
+
+    private void SetSuspended(bool value)
+    {
+        if (suspended == value) return;
+        suspended = value;
+        if (value) Interlocked.Exchange(ref restartPending, 1);
+        QueueTransition();
+    }
+
+    private void QueueTransition()
+    {
         _ = Task.Run(() =>
         {
             try
             {
-                ChangeRecording(observed);
+                ApplyRecordingIntent();
             }
             catch (Exception ex)
             {
@@ -69,14 +86,13 @@ internal sealed partial class ScreenCapture
         });
     }
 
-    private void ChangeRecording(int observed)
+    private void ApplyRecordingIntent()
     {
         lock (lifecycle)
         {
-            if (generation != observed || disposed || stopped.IsSet)
-                return;
-
-            if (!Paused)
+            if (disposed || stopped.IsSet) return;
+            var restart = Interlocked.Exchange(ref restartPending, 0) != 0;
+            if (!Paused && (restart || suspended || userPaused))
             {
                 // Block new submissions before waiting for a frame already in the encoder.
                 pausing = true;
@@ -105,11 +121,11 @@ internal sealed partial class ScreenCapture
                     PublishStatus(generation);
                 }
             }
-            else
+            if (Paused && !Interrupted && !stopped.IsSet)
             {
                 // A timed-out encoder reader can only reach the old rings. Start both tracks
                 // empty, on the same hardware clock, with no silence spanning the pause.
-                CreateReplay(null);
+                CreateReplay(historyDuration);
                 recovery = new();
                 directRefusals = 0;
                 failureShown = historyWarning = monitorChanged = frameFailed = false;
@@ -128,9 +144,15 @@ internal sealed partial class ScreenCapture
                 PublishStatus(generation);
                 StartTimers();
             }
-            NotificationCenter.RecordingPaused(Paused);
+            if (announcedPause != userPaused)
+            {
+                announcedPause = userPaused;
+                NotificationCenter.RecordingPaused(announcedPause);
+            }
         }
     }
+
+    private bool announcedPause;
 
     private void StopForPause()
     {

@@ -70,7 +70,7 @@ internal sealed partial class ScreenCapture
                 Task pause;
                 lock (capture.sync) // Model a frame blocked in a synchronous ffmpeg pipe write.
                 {
-                    pause = Task.Run(() => capture.ChangeRecording(before));
+                    pause = Task.Run(() => Change(capture, true));
                     if (!audioStopped.Wait(TimeSpan.FromSeconds(5)))
                         throw new InvalidOperationException("A stalled frame kept the audio encoder alive.");
                     if (capture.ObserveRecording().State != RecordingState.Pausing ||
@@ -113,24 +113,88 @@ internal sealed partial class ScreenCapture
             if (capture.ObserveRecording() != new RecordingStatus(RecordingState.Unavailable))
                 throw new InvalidOperationException("Old pictures hid repeated encoder failures.");
             capture.failureShown = true;
-            capture.ChangeRecording(resumed);
+            Change(capture, true);
             Resume(capture, storage, resumed);
             CheckFreshHistory(capture, 20);
+            CheckRecovery(capture);
             if (capture.ExportRefusal(before) is null || snapshot.Video[0].Data[0] != 1 ||
                 snapshot.Video[1].Data[0] != 3 || snapshot.Audio[0].Data[0] != 2)
-                throw new InvalidOperationException("A second resume revived an old request or damaged an in-progress export.");
-            capture.ChangeRecording(capture.generation);
-            capture.StopEncoders();
-            capture.ChangeRecording(capture.generation);
-            if (!capture.Paused)
-                throw new InvalidOperationException("A queued resume reopened a closed recorder.");
+                throw new InvalidOperationException("Recovery revived an old request or damaged an in-progress export.");
+        }
+
+        private static void CheckRecovery(ScreenCapture capture)
+        {
+            // Hold queued workers back and run their exact reconciliation step synchronously.
+            lock (capture.lifecycle)
+            {
+                using var accepted = ClipBuilder.SliceReplay(capture.videoRing!, capture.audioRing!,
+                    capture.videoSpool, capture.audioSpool, 20, 20.5);
+                for (var i = 0; i < 4; i++)
+                {
+                    var current = capture.generation;
+                    var video = capture.encoder!;
+                    var audio = capture.audioEncoder!;
+                    if (i == 0)
+                    {
+                        capture.SetSuspended(true);
+                        capture.ApplyRecordingIntent();
+                        if (!capture.Paused || !video.Failed || !audio.Failed || capture.videoRing is not null)
+                            throw new InvalidOperationException("Suspend left capture producers or replay active.");
+                        capture.SetSuspended(false);
+                        capture.SetSuspended(false);
+                    }
+                    else if (i == 1)
+                    {
+                        capture.SetSuspended(true);
+                        capture.SetSuspended(false); // Both notifications arrived before teardown.
+                    }
+                    else
+                        Interlocked.Exchange(ref capture.restartPending, 1);
+
+                    if (capture.IsActive(current) || capture.ExportRefusal(current) is null)
+                        throw new InvalidOperationException("A queued restart accepted a stale request.");
+                    capture.ApplyRecordingIntent();
+                    capture.ApplyRecordingIntent();
+                    if (capture.generation != current + 2 || !video.Failed || !audio.Failed ||
+                        capture.videoRing?.Count != 0 || capture.audioRing?.Count != 0 ||
+                        accepted.Video[1].Data[0] != 8 || accepted.Audio[0].Data[0] != 7)
+                        throw new InvalidOperationException("Recovery reused history, restarted twice or lost an export.");
+                    CheckFreshHistory(capture, 30 + i);
+                }
+
+                capture.SetSuspended(true);
+                capture.SetSuspended(false);
+                capture.SetPaused(true);
+                capture.ApplyRecordingIntent();
+                var paused = capture.generation;
+                capture.SetSuspended(true);
+                capture.ApplyRecordingIntent();
+                capture.SetSuspended(false);
+                capture.ApplyRecordingIntent();
+                if (!capture.Paused || capture.generation != paused || capture.videoRing is not null)
+                    throw new InvalidOperationException("Automatic recovery overrode intentional Pause.");
+
+                capture.SetPaused(false);
+                capture.stopped.Set();
+                capture.ApplyRecordingIntent();
+                capture.StopEncoders();
+                capture.ApplyRecordingIntent();
+                if (!capture.Paused || capture.generation != paused || capture.audioRing is not null)
+                    throw new InvalidOperationException("A queued resume reopened a closed recorder.");
+            }
+        }
+
+        private static void Change(ScreenCapture capture, bool paused)
+        {
+            capture.userPaused = paused;
+            capture.ApplyRecordingIntent();
         }
 
         private static void Resume(ScreenCapture capture, string storage, int before)
         {
             var paused = capture.generation;
             var attempts = capture.recovery.Attempts;
-            capture.ChangeRecording(before); // Duplicate click from the old menu.
+            capture.ApplyRecordingIntent(); // Duplicate pause from the old menu.
             if (!capture.Paused || capture.ObserveRecording() != new RecordingStatus(RecordingState.Paused) ||
                 capture.ExportRefusal(paused) is null || capture.ExportRefusal(before) is null)
                 throw new InvalidOperationException("A stale action or export was allowed during pause.");
@@ -141,7 +205,7 @@ internal sealed partial class ScreenCapture
             if (capture.generation != paused || capture.encoder is not null || capture.audioEncoder is not null)
                 throw new InvalidOperationException("A retry restarted a paused recorder.");
 
-            capture.ChangeRecording(paused);
+            Change(capture, false);
             if (capture.ObserveRecording() != new RecordingStatus(RecordingState.Buffering) ||
                 capture.videoRing?.Count != 0 || capture.audioRing?.Count != 0 ||
                 (capture.videoSpool is not null) != (storage == "hybrid") ||

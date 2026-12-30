@@ -426,21 +426,24 @@ internal sealed partial class ScreenCapture : IDisposable
 
     private void CloseCapture()
     {
-        heldFrame?.Dispose();
-        heldFrame = null;
-        if (callbacks is { } events)
+        var events = callbacks;
+        callbacks = null;
+        using var pool = framePool;
+        using var opened = session;
+        using var frame = heldFrame;
+        var target = item;
+        (framePool, session, heldFrame, item) = (null, null, null, null);
+        if (events is null) return;
+        try
         {
-            callbacks = null;
-            if (item is not null)
-                item.Closed -= events.ItemClosed;
-            if (framePool is not null)
-                framePool.FrameArrived -= events.FrameArrived;
+            if (target is not null)
+                target.Closed -= events.ItemClosed;
         }
-        session?.Dispose();
-        framePool?.Dispose();
-        session = null;
-        framePool = null;
-        item = null;
+        finally
+        {
+            if (pool is not null)
+                pool.FrameArrived -= events.FrameArrived;
+        }
     }
 
     public static int Run(TimeSpan? duration)
@@ -487,6 +490,7 @@ internal sealed partial class ScreenCapture : IDisposable
             // The Audio Device menu has to reach the live loopback, not just the config file.
             trayIcon.switchAudioDevice = capture.SwitchAudioDevice;
             trayIcon.applyAudioSettings = capture.ApplyAudioSettings;
+            trayIcon.setSuspended = capture.SetSuspended;
             trayIcon.recordingStatus = capture.GetRecordingStatus;
             if (untilExit)
                 trayIcon.setPaused = capture.SetPaused;
@@ -517,7 +521,7 @@ internal sealed partial class ScreenCapture : IDisposable
             if (videoPath is not null)
             {
                 // A bounded profiling run models instant replay, not one clip as long as the test.
-                var historyDuration = ReplayProfile.Isolated ? null : duration;
+                historyDuration = ReplayProfile.Isolated ? null : duration;
                 CreateReplay(historyDuration);
                 var storage = videoSpool is null
                     ? $"Only RAM ({config.MaxBufferMemoryMB} MiB limit)"
@@ -712,7 +716,7 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         using (new CaptureSync(sync, SyncOperation.Wgc))
         {
-            if (disposed || Paused || callbacks != sender || framePool is not { } pool)
+            if (!IsActive(generation) || captureLost || sender.Closed || callbacks != sender || framePool is not { } pool)
                 return;
 
             long fetch = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
@@ -1054,8 +1058,16 @@ internal sealed partial class ScreenCapture : IDisposable
                 return;
 
             // From here on the new item can be lost as well.
+            try
+            {
+                RestoreCapture(target);
+            }
+            catch
+            {
+                CloseCapture();
+                throw;
+            }
             captureLost = false;
-            RestoreCapture(target);
             if (!IsActive(current))
                 return;
             previousOutput = videoRing?.LatestTimestamp;
@@ -1098,7 +1110,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         try
         {
-            if (disposed || Paused || stopped.IsSet || captureLost || heldFrame is not { } frame
+            if (!IsActive(generation) || captureLost || callbacks is { Closed: true } || heldFrame is not { } frame
                 || encoder is not NvencDirectVideoEncoder { Failed: false } target)
                 return;
 
@@ -1146,10 +1158,10 @@ internal sealed partial class ScreenCapture : IDisposable
             RestartVideoPipeline(size.Width, size.Height);
         }
 
-        if (Paused || stopped.IsSet)
+        if (Paused || Interrupted || stopped.IsSet)
             return;
         OpenCapture(target);
-        if (Paused || stopped.IsSet)
+        if (Paused || Interrupted || stopped.IsSet)
             return;
         session!.StartCapture();
         deviceLost = false;
@@ -1256,28 +1268,33 @@ internal sealed partial class ScreenCapture : IDisposable
         {
             // Its last pictures go into the ring, and must not end up behind those of the new one.
             encoder?.Dispose();
-            if (Paused || stopped.IsSet)
+            if (Paused || Interrupted || stopped.IsSet)
                 return;
             var replacement = StartVideoEncoder(videoPath, newWidth, newHeight);
-            if (Paused || stopped.IsSet)
+            try
             {
-                replacement.Dispose();
-                return;
-            }
+                if (Paused || Interrupted || stopped.IsSet)
+                    return;
 
-            // A track has one size and one set of parameters for its whole life, so the history goes unless
-            // the new pictures are of the same kind. That is certain only for the direct encoder: ffmpeg
-            // does not tell before its first picture.
-            if (encoder?.Format is not { } old || replacement.Format is not { } format || !format.SameAs(old))
+                // A track has one size and one set of parameters for its whole life, so the history goes unless
+                // the new pictures are of the same kind. That is certain only for the direct encoder: ffmpeg
+                // does not tell before its first picture.
+                if (encoder?.Format is not { } old || replacement.Format is not { } format || !format.SameAs(old))
+                {
+                    // An export that is reading the history right now sees by the empty field that it changed.
+                    encoder = null;
+                    videoSpool?.Reset(ring.NewestSeconds);
+                    ring.Clear();
+                }
+
+                replacement.StartDrain(ring);
+                encoder = replacement;
+            }
+            finally
             {
-                // An export that is reading the history right now sees by the empty field that it changed.
-                encoder = null;
-                videoSpool?.Reset(ring.NewestSeconds);
-                ring.Clear();
+                if (!ReferenceEquals(encoder, replacement))
+                    replacement.Dispose();
             }
-
-            replacement.StartDrain(ring);
-            encoder = replacement;
             Console.WriteLine($"Encoding {newWidth}x{newHeight} into the ring.");
         }
 
@@ -1626,8 +1643,10 @@ internal sealed partial class ScreenCapture : IDisposable
         try
         {
             // First, so that the last sound of the old encoder is in the history before any of the new one.
-            audio?.Dispose();
-            audioEncoder?.Dispose();
+            try { audio?.Dispose(); }
+            finally { audioEncoder?.Dispose(); }
+            audio = null;
+            audioEncoder = null;
 
             var device = config.AudioDevice;
             capture = new AudioCapture(stopwatch, device, audioFormat, config.IgnoreDiscord);
@@ -1646,10 +1665,10 @@ internal sealed partial class ScreenCapture : IDisposable
             capture.Sink = opened.Write;
             // lifecycle serializes startup with pause and shutdown. Taking the video lock here
             // would also keep pause out of lifecycle for the duration of a blocked pipe write.
-            if (stopped.IsSet)
+            if (!IsActive(generation))
                 return;
-            (audio, audioEncoder) = (capture, opened);
             capture.Start();
+            (audio, audioEncoder) = (capture, opened);
             if (device != config.AudioDevice)
                 capture.SwitchDevice(config.AudioDevice);
             capture.ApplySettings(config);
@@ -1666,8 +1685,13 @@ internal sealed partial class ScreenCapture : IDisposable
         }
         finally
         {
-            capture?.Dispose();
-            opened?.Dispose();
+            if (capture is not null)
+            {
+                audio = null;
+                audioEncoder = null;
+                try { capture.Dispose(); }
+                finally { opened?.Dispose(); }
+            }
         }
     }
 
