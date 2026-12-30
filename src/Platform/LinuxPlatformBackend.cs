@@ -132,6 +132,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     private readonly PlatformRecordingOptions options;
     private readonly ClippyConfig config;
     private readonly string activeStorage;
+    private readonly bool separateAudio;
     // Not readonly: "Select Clips Folder..." re-points the recorder at the chosen directory live.
     private string outputDirectory;
     private readonly string logsDirectory;
@@ -141,6 +142,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     private LinuxPortal? portal;
     private volatile LinuxVideoPipeline? video;
     private LinuxAudioPipeline? audio;
+    private LinuxAudioPipeline? microphone;
     private LinuxTrayIcon? tray;
     private LinuxNotificationPresenter? presenter;
     private DiskSpooler? videoSpool;
@@ -159,6 +161,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         this.options = options;
         config = options.Config;
         activeStorage = config.BufferStorageMode;
+        separateAudio = config.SeparateAudioTracks;
         outputDirectory = Path.GetDirectoryName(options.OutputPath) ?? config.ResolveOutputFolder();
         // The clips folder is only implied by the clip's path; nothing else creates it, and an
         // export that fails on a missing directory would be a miserable way to lose a clip.
@@ -273,6 +276,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
                 return 1;
 
             audio?.PrintSampleAccounting();
+            microphone?.PrintSampleAccounting();
 
             // With an explicit --record N the file IS the point of the run; the infinite mode exits
             // without saving, exactly like the Windows tray path, because every save there was an
@@ -315,7 +319,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     {
         (videoRing, audioRing, videoSpool, audioSpool) = RingBuffer.CreateReplay(
             config, options.Duration, LinuxVideoPipeline.RamHeadSeconds, NotificationCenter.ReplayLimited,
-            storageMode: activeStorage);
+            storageMode: activeStorage, separateAudio: separateAudio && options.WithAudio);
         videoHistory = new LinuxVideoHistory(videoRing, videoSpool);
     }
 
@@ -332,6 +336,8 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
 
         lock (audioRestartGate)
         {
+            Attempt(() => microphone?.Dispose());
+            microphone = null;
             Attempt(stopAudio);
             audio = null;
         }
@@ -841,10 +847,19 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     {
         if (!Active(Generation) || !options.WithAudio)
             return; // the tray's thread, while the recorder is leaving
-        audio = new LinuxAudioPipeline(stopwatch);
-        // The microphone rides on the same track, and only when the config asks for it.
-        if (!audio.Start(config.AudioDevice, config.RecordMicrophone ? config.MicrophoneDevice : null, logsDirectory, audioRing!))
-            Console.WriteLine("Audio: recording goes on without sound until the capture starts.");
+        if (audio is null)
+        {
+            audio = new LinuxAudioPipeline(stopwatch);
+            var mix = !separateAudio && config.RecordMicrophone ? config.MicrophoneDevice : null;
+            if (!audio.Start(config.AudioDevice, mix, logsDirectory, audioRing!))
+                Console.WriteLine("Audio: the system track is unavailable. Retrying while video continues.");
+        }
+        if (separateAudio && config.RecordMicrophone && microphone is null && Active(Generation))
+        {
+            microphone = new LinuxAudioPipeline(stopwatch, microphoneOnly: true);
+            if (!microphone.Start(config.MicrophoneDevice, null, logsDirectory, audioRing!.Microphone!))
+                NotificationCenter.Reply("Microphone unavailable. Separate Tracks requires a microphone, pactl and FFmpeg with PulseAudio. Retrying.");
+        }
     }
 
     private void OnCancel(object? sender, ConsoleCancelEventArgs eventArgs)
@@ -986,7 +1001,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             return NotSaved("The screen capture is restarting");
 
         // An empty audio slice gives a clip without sound, not a refusal, exactly as on Windows.
-        var clip = ClipBuilder.Build(format, saved.Video, saved.Audio);
+        var clip = ClipBuilder.Build(format, saved.Video, saved.Audio, separateAudio ? saved.Microphone ?? [] : null);
         if (clip is null)
         {
             saved.Dispose();
@@ -1225,18 +1240,38 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     private readonly object audioRestartGate = new();
 
     /// <summary>
-    /// Rebuilds the audio pipeline in place against the CURRENT config (RecordMicrophone,
-    /// MicrophoneDevice, AudioDevice): the ring and the shared clock survive the swap, so a clip
-    /// cut across the switch stays in sync, and the old pipeline's Dispose flushes its last frames.
+    /// Keep a healthy independent track running when changing the other endpoint. A microphone
+    /// toggle changes the separate track layout, so retire history without reopening the portal.
     /// </summary>
     void LinuxTrayIcon.IHost.RestartAudio()
     {
         lock (audioRestartGate)
         {
-            if (!Active(Generation)) return;
-            audio?.Dispose();
-            audio = null;
+            if (!Active(Generation) || !options.WithAudio) return;
+            var layoutChanged = separateAudio && (microphone is not null) != config.RecordMicrophone;
+            if (microphone is not null && (layoutChanged || microphone.Device != config.MicrophoneDevice))
+            {
+                microphone.Dispose();
+                microphone = null;
+            }
+            if (layoutChanged)
+                ResetAudioLayout();
+            if (!separateAudio || audio?.Device != config.AudioDevice)
+            {
+                audio?.Dispose();
+                audio = null;
+            }
             StartAudio();
+        }
+    }
+
+    private void ResetAudioLayout()
+    {
+        lock (videoHistory!.Gate)
+        {
+            audioSpool?.Reset(Math.Max(audioRing!.NewestSeconds, audioRing.Microphone!.NewestSeconds));
+            audioRing!.Clear();
+            videoHistory.ResetSource();
         }
     }
 
@@ -1366,8 +1401,9 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         tray = null;
         lock (audioRestartGate)
         {
-            audio?.Dispose();
-            audio = null;
+            try { microphone?.Dispose(); }
+            finally { audio?.Dispose(); }
+            microphone = audio = null;
         }
         video?.Dispose(); // outside the gate: this is what cuts short a start that is holding it
         lock (videoRestartGate)

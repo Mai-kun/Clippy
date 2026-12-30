@@ -109,6 +109,7 @@ internal static partial class LinuxSelfTest
         results.Check("video: late bytes from a failed probe cannot enter the replacement stream", LinuxVideoPipeline.CheckLateDrain);
         results.Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
         results.Check("audio: independent inputs never mix or accept retired callbacks", LinuxAudioPipeline.CheckSeparateInputs);
+        results.Check("audio: a layout change retires history and preserves accepted exports", LinuxRecorder.CheckAudioLayout);
         results.Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
         results.Check("export: Pause during a Hybrid read refuses the pending HEVC save", LinuxRecorder.CheckPendingExport);
         results.Check("export: a blocked destination reports the I/O error and allows retry", LinuxRecorder.CheckExportFailure);

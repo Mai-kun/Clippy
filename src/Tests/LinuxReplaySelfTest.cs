@@ -62,13 +62,61 @@ internal sealed partial class LinuxVideoPipeline
 
 internal sealed partial class LinuxRecorder
 {
-    private static LinuxRecorder TestRecorder(string directory, string storage)
+    private static LinuxRecorder TestRecorder(string directory, string storage, bool separate = false)
     {
-        var config = new ClippyConfig { BufferStorageMode = storage, PlaySoundNotification = false };
+        var config = new ClippyConfig
+        {
+            BufferStorageMode = storage, PlaySoundNotification = false,
+            AudioMode = separate ? "separate" : "mixed", RecordMicrophone = separate,
+        };
         var recorder = new LinuxRecorder(new PlatformRecordingOptions(null, Path.Combine(directory, "clip.mp4"),
             config.VideoEncoder, true, false, null, null, config, false, false));
         recorder.CreateReplay();
         return recorder;
+    }
+
+    internal static string? CheckAudioLayout()
+    {
+        foreach (var storage in new[] { "ram_only", "hybrid" })
+        {
+            var folder = Directory.CreateTempSubdirectory("clippy-audio-layout-");
+            try
+            {
+                using var recorder = TestRecorder(folder.FullName, storage, separate: true);
+                recorder.config.AudioMode = "mixed"; // Pending Restart must not change this session.
+                recorder.SeedHevcReplay();
+                var history = recorder.videoHistory!;
+                var ring = recorder.audioRing!;
+                var voice = ring.Microphone!;
+                for (byte i = 0; i <= 40; i++)
+                    voice.Push([0xff, 0xf1, 0x4c, 0x80, 0x01, 0x1f, 0xfc, (byte)(100 + i)], i - 40, true);
+
+                var control = recorder.RunExport(180, 0);
+                if (!control.StartsWith("OK ")) return $"{storage}: separate export failed: {control}";
+                var bytes = File.ReadAllBytes(control[3..]);
+                if (bytes.AsSpan().IndexOf("System Audio"u8) < 0 || bytes.AsSpan().IndexOf("Microphone"u8) < 0)
+                    return $"{storage}: missing track names";
+                var old = history.Generation;
+                using var accepted = history.SliceReplay(old, ring, recorder.audioSpool, -180, 0);
+                if (accepted?.Microphone?.Count != 41 || accepted.Audio.Count != 41)
+                    return $"{storage}: incomplete accepted history";
+                recorder.ResetAudioLayout();
+                if (old == history.Generation || history.Ring.Count != 0 || ring.Count != 0 || voice.Count != 0)
+                    return $"{storage}: a layout change retained old history";
+                history.Ring.Push([0x26, 1, 56], 1, true);
+                using var current = history.SliceReplay(history.Generation, ring, recorder.audioSpool, -180, 1);
+                if (current?.Video.Count != 1 || current.Microphone?.Count != 0 || current.Audio.Count != 0)
+                    return $"{storage}: a retired spool leaked into the next generation";
+                var saved = ClipBuilder.Build(ClipBuilderSelfTest.Hevc, accepted.Video, accepted.Audio, accepted.Microphone);
+                if (saved == null || !saved.Writer.Build().AsSpan().SequenceEqual(bytes))
+                    return $"{storage}: the accepted track layout changed";
+                if (recorder.ChangeRecording(true, 0) != 1 || recorder.ChangeRecording(false, 1) != 2 ||
+                    recorder.audioRing?.Microphone is null)
+                    return $"{storage}: Resume applied a pending audio mode";
+            }
+            finally { folder.Delete(recursive: true); }
+        }
+        return null;
     }
 
     internal static string? CheckAudioStart()
