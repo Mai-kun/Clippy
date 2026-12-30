@@ -572,6 +572,10 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
             sessionId = session.NodeId;
             sessionWidth = session.Width;
             sessionHeight = session.Height;
+            // A successful explicit pick can switch between two identical displays.
+            // A cancelled picker returns above and leaves the running replay intact.
+            if (pickAgain)
+                videoHistory!.ResetSource();
             if (StartSessionVideo())
             {
                 lastVideoStart = Environment.TickCount64;

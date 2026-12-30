@@ -23,6 +23,24 @@ internal sealed class LinuxVideoHistory(RingBuffer ring, DiskSpooler? spool)
     private volatile string? format;
     private (int Width, int Height)? pictureSize;
 
+    public void ResetSource()
+    {
+        lock (Gate)
+        {
+            ClearPictures();
+            pictureSize = null;
+            format = null;
+            Generation++;
+        }
+    }
+
+    private void ClearPictures()
+    {
+        // The disk tail first: it also has to refuse what its writer thread has queued.
+        spool?.Reset(ring.NewestSeconds);
+        ring.Clear();
+    }
+
     /// <summary>Called by the capture thread before it stores anything of a stream in this format.</summary>
     public void Enter(string newFormat, (int Width, int Height)? size = null)
     {
@@ -38,11 +56,7 @@ internal sealed class LinuxVideoHistory(RingBuffer ring, DiskSpooler? spool)
                 return;
             }
             if (format is not null)
-            {
-                // The disk tail first: it also has to refuse what its writer thread has queued.
-                spool?.Reset(ring.NewestSeconds);
-                ring.Clear();
-            }
+                ClearPictures();
             Generation++;
             pictureSize = size;
             format = newFormat;

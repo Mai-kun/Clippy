@@ -41,6 +41,7 @@ internal static partial class LinuxSelfTest
         results.Check("video: a display that cannot be captured is reported, not retried forever", MissingDisplayIsReported);
         results.Check("video: a resolution change during a Hybrid read invalidates the snapshot", SnapshotDuringRecovery);
         results.Check("video: rejected RAM snapshot releases its borrowed range", StaleRamSnapshot);
+        results.Check("video: a new portal selection retires same-size pictures", PortalSelectionHistory);
         results.Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
         results.Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
         results.Check("export: Pause during a Hybrid read refuses the pending HEVC save", LinuxRecorder.CheckPendingExport);
@@ -94,6 +95,23 @@ internal static partial class LinuxSelfTest
             ring.Clear();
             dir.Delete();
         }
+    }
+
+    private static string? PortalSelectionHistory()
+    {
+        var (video, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig(), null, 32);
+        var history = new LinuxVideoHistory(video, null);
+        history.Enter("H.264", (1920, 1080));
+        video.Push([1], 1, true);
+        var old = history.Generation;
+        using var accepted = history.SliceReplay(old, audio, null, 0, 1);
+        history.ResetSource();
+        history.Enter("H.264", (1920, 1080));
+        video.Push([2], 2, true);
+        using var fresh = history.SliceReplay(history.Generation, audio, null, 0, 2);
+        video.Clear();
+        return old != history.Generation && accepted?.Video.Count == 1 && accepted.Video[0].Span[0] == 1 &&
+            fresh?.Video.Count == 1 && fresh.Video[0].Span[0] == 2 ? null : "a monitor switch mixed or lost pictures";
     }
 
     private static string? StaleRamSnapshot()
