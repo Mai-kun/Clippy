@@ -12,6 +12,27 @@ internal static class RingBufferSelfTest
     private const double MaxSeconds = 190.0; // 3 min 10 s
     private const double Fps = 30.0;
 
+    private static string? VideoBounds()
+    {
+        foreach (var (w, h, setting, x, y) in new[]
+        {
+            (1920, 1080, "native", 1920, 1080), (1919, 1079, "native", 1918, 1078),
+            (3840, 2160, "1080p", 1920, 1080), (1920, 1080, "900p", 1600, 900),
+            (1080, 1920, "720p", 720, 1280), (2560, 1080, "720p", 1280, 540),
+            (640, 360, "720p", 640, 360), (1920, 1080, "480p", 854, 480),
+            (1280, 1024, "720p", 900, 720), (1080, 1920, "480p", 480, 854),
+        })
+            if (VideoSize.Fit(w, h, setting) != (x, y))
+                return $"Wrong {setting} bounds for {w}x{h}.";
+        foreach (var (w, h) in new[] { (1, 200), (800, 0), (-1, 9) })
+        {
+            try { VideoSize.Fit(w, h, "720p"); }
+            catch (ArgumentOutOfRangeException) { continue; }
+            return "Accepted an invalid source.";
+        }
+        return null;
+    }
+
     public static int Run()
     {
         var results = new SelfTestResults();
@@ -51,6 +72,7 @@ internal static class RingBufferSelfTest
         results.Check("spool: a disk that fails costs history, not the clip", SpoolSurvivesDiskFailure);
         results.Check("spool: a clip the head covers does not need the disk", ShortClipNeedsNoDisk);
         results.Check("recovery: the pause grows until pictures have come back to stay", RecoveryPauses);
+        results.Check("video: fit landscape, portrait and ultrawide bounds without upscaling", VideoBounds);
         results.Check("limiter: 60 fps from every faster screen, and no burst after a pause", LimiterReachesTheFullRate);
         results.Check("repeater: fill short gaps and ease off during WGC inactivity", StillScreenRepeats);
 
