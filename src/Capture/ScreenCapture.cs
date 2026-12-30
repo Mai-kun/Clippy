@@ -314,10 +314,10 @@ internal sealed partial class ScreenCapture : IDisposable
     private int frameCount;
     private volatile bool disposed;
 
-    // A high-refresh display delivers more than a replay clip needs. What is over MaxFps goes no further
+    // A high-refresh display delivers more than a replay clip needs. What is over activeFrameRate goes no further
     // than OnFrameArrivedCore: no GPU copy, no encode.
-    private FrameLimiter limiter = new(1.0 / MaxFps);
-    private readonly FrameRepeater repeater = new(1.0 / MaxFps);
+    private FrameLimiter limiter;
+    private readonly FrameRepeater repeater;
 
     /// <summary>
     /// The most frames per second the encoder is ever given, and the rate NVENC is told.
@@ -334,7 +334,7 @@ internal sealed partial class ScreenCapture : IDisposable
     /// A screen slower than this would come out under the requested bitrate, with keyframes too small to be
     /// sharp. That is what <see cref="RepeatStillPicture"/> is for.
     /// </remarks>
-    private const int MaxFps = 60;
+    private readonly int activeFrameRate;
 
     /// <summary>
     /// Opens nothing, so that it cannot fail or take long: the tray icon, which is how Clippy says what is
@@ -346,6 +346,10 @@ internal sealed partial class ScreenCapture : IDisposable
         activeStorage = this.config.BufferStorageMode;
         activeBitrate = this.config.VideoBitrateMbps;
         activeHevc = this.config.UseHevc;
+        // A pending tray choice must not affect a replacement encoder before Restart.
+        activeFrameRate = this.config.VideoFrameRate;
+        limiter = new(1.0 / activeFrameRate);
+        repeater = new(1.0 / activeFrameRate);
         this.outputDirectory = outputDirectory;
         logsDirectory = LogPaths.ResolveDirectory(this.config);
     }
@@ -836,7 +840,7 @@ internal sealed partial class ScreenCapture : IDisposable
     private const int DirectEncoderPatience = 6;
 
     /// <summary>About one picture. Windows rounds it, and the repeater makes up for a check that came late.</summary>
-    private static readonly TimeSpan RepeatCheckInterval = TimeSpan.FromMilliseconds(16);
+    private TimeSpan RepeatCheckInterval => TimeSpan.FromMilliseconds(1000 / activeFrameRate);
 
     private bool directWorked;
     private int directRefusals;
@@ -1373,7 +1377,7 @@ internal sealed partial class ScreenCapture : IDisposable
         try
         {
             fallback = FfmpegVideoEncoder.StartWithFallback(
-                clipPath, width, height, MaxFps, wanted, activeBitrate, logsDirectory);
+                clipPath, width, height, activeFrameRate, wanted, activeBitrate, logsDirectory);
         }
         catch (InvalidOperationException ex)
         {
@@ -1449,7 +1453,7 @@ internal sealed partial class ScreenCapture : IDisposable
     private IVideoEncoder? TryCreateNvencDirect(int width, int height, bool hevc, out string refusal)
     {
         var opened = NvencDirectVideoEncoder.TryCreate(
-            d3d11Device!, width, height, MaxFps, activeBitrate * 1_000_000, hevc, out refusal);
+            d3d11Device!, width, height, activeFrameRate, activeBitrate * 1_000_000, hevc, out refusal);
         if (opened is not null)
             (directWorked, directRefusals) = (true, 0);
         else
@@ -1610,7 +1614,7 @@ internal sealed partial class ScreenCapture : IDisposable
         foreach (var hevc in new[] { activeHevc, !activeHevc })
         {
             using var session = NvencDirectVideoEncoder.TryCreate(
-                device, width, height, MaxFps, activeBitrate * 1_000_000, hevc, out var refusal);
+                device, width, height, activeFrameRate, activeBitrate * 1_000_000, hevc, out var refusal);
             if (session is not null)
                 return null;
             reason ??= refusal;

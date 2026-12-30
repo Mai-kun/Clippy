@@ -23,6 +23,29 @@ internal sealed partial class ScreenCapture
             }
         }
 
+        public static void FrameRates()
+        {
+            foreach (var fps in new[] { 30, 60 })
+            {
+                var config = new ClippyConfig { VideoFrameRate = fps };
+                using var capture = new ScreenCapture(Path.GetTempPath(), config);
+                config.VideoFrameRate = fps == 30 ? 60 : 30;
+                for (var generation = 0; generation < 2; generation++)
+                {
+                    var admitted = 0;
+                    for (var i = 0; i < 1440; i++)
+                        if (capture.limiter.Admit(i / 144.0)) admitted++;
+                    if (Math.Abs(admitted - 10 * fps) > 1 || capture.activeFrameRate != fps ||
+                        capture.RepeatCheckInterval.TotalMilliseconds != 1000 / fps ||
+                        capture.repeater.Next(2 + 3.0 / fps, 2, 0) != null ||
+                        capture.repeater.Next(2 + 4.1 / fps, 2, 0) != 2 + 2.0 / fps)
+                        throw new InvalidOperationException($"Unexpected pacing for {fps} fps.");
+                    Change(capture, true);
+                    Change(capture, false);
+                }
+            }
+        }
+
         public static void Run()
         {
             foreach (var storage in new[] { "ram_only", "hybrid" })

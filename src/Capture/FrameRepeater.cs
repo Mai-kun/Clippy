@@ -13,8 +13,8 @@ namespace Clippy;
 /// period, which is the rate NVENC is told, and content of 30 fps and up is left as it is.
 /// </para>
 /// <para>
-/// After a second without a WGC picture, repeat at 30 fps. This still gives the encoder 60 pictures
-/// per two-second IDR interval. PipeWire uses its own pacing in c_src/frame_pacing.h.
+/// After a second without a WGC picture, repeat at half rate. This still gives the encoder a full
+/// GOP per two-second IDR interval. PipeWire uses its own pacing in c_src/frame_pacing.h.
 /// </para>
 /// </remarks>
 internal sealed class FrameRepeater(double periodSeconds)

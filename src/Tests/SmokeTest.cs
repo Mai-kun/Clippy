@@ -68,6 +68,7 @@ internal static class SmokeTest
             results.Check("Update: waits for the clip being written", UpdateWaitsForExport);
             results.Check("Recovery: detect missing video output even with a live encoder", VideoOutputProgress);
             results.Check("Recovery: failed D3D11 replacement keeps a coherent device set", ScreenCapture.WindowsDeviceSelfTest.Run);
+            results.Check("Recording: frame admission and idle repeats follow the startup rate", ScreenCapture.WindowsPauseSelfTest.FrameRates);
             results.Check("Recording: pause releases both encoders and resumes with fresh replay", ScreenCapture.WindowsPauseSelfTest.Run);
             results.Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
             results.Check("Audio: Media Foundation AAC generations drain and release", AudioPipelineSelfTest.RunAac);

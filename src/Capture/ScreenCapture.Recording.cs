@@ -145,7 +145,7 @@ internal sealed partial class ScreenCapture
                 lastFpsLogTime = stopwatch.Elapsed;
                 framesSinceFpsLog = 0;
                 pendingFps = null;
-                limiter = new(1.0 / MaxFps);
+                limiter = new(1.0 / activeFrameRate);
                 lastEncodeSeconds = lastSourceSeconds = 0;
                 lastCaptureSeconds = double.NegativeInfinity;
                 generation++;
