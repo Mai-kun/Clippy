@@ -1674,11 +1674,13 @@ internal sealed partial class ScreenCapture : IDisposable
             // would also keep pause out of lifecycle for the duration of a blocked pipe write.
             if (!IsActive(generation))
                 return;
-            capture.Start();
+            // The tray may have enabled exclusion while AAC was opening. Publish
+            // for subsequent edits, then reconcile before the first loopback packet.
             (audio, audioEncoder) = (capture, opened);
             if (device != config.AudioDevice)
                 capture.SwitchDevice(config.AudioDevice);
             capture.ApplySettings(config);
+            capture.Start();
             Report($"Audio: system loopback [{capture.Format}]");
             (audioFormat, audioProblem) = (capture.OutputFormat, null);
             (capture, opened) = (null, null);

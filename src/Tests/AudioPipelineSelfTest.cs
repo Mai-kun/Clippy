@@ -787,6 +787,21 @@ internal static class AudioPipelineSelfTest
 
     internal static void DiscordIsLeftOut()
     {
+        // The format probe prepared an ordinary endpoint before the user enabled
+        // exclusion. Reconciliation must retire it before synchronous startup.
+        var unfiltered = false;
+        var prepared = new FakeEndpoints { Devices = { ["speakers"] = Stereo }, OnStart = _ => unfiltered = true };
+        using (var started = new ManualResetEventSlim())
+        using (var filterAtStart = new DiscordFilter(prepared, false, () => 20,
+            (_, id) => new FakeRecorder(id, Stereo) { OnStart = _ => started.Set() },
+            _ => { }, Timeout.InfiniteTimeSpan))
+        using (var first = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null,
+            filterAtStart, new FakeEndpoints(), Fast))
+        {
+            first.ApplySettings(new ClippyConfig { IgnoreDiscord = true });
+            first.Start();
+            Require(started.Wait(3000) && !unfiltered, "unfiltered startup after enabling exclusion");
+        }
         DiscordDuringActivation();
         DiscordAfterPrepare();
         DiscordEndsBeforeAudio();
