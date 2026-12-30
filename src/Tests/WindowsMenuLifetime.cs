@@ -8,8 +8,27 @@ namespace Clippy;
 /// <summary>Exercise native menu ownership without starting a tray thread or displaying a popup.</summary>
 internal static class WindowsMenuLifetime
 {
-    internal static void Run(SelfTestResults results) =>
+    internal static void Run(SelfTestResults results)
+    {
+        results.Check("Tray: power and topology broadcasts reach capture", Broadcasts);
         results.Check("Tray: destroying menus releases USER and GDI objects", Measure);
+    }
+
+    private static void Broadcasts()
+    {
+        using var tray = new TrayIcon(new ClippyConfig(), () => "", () => { });
+        var power = new List<bool>();
+        var probes = 0;
+        tray.setSuspended = power.Add;
+        tray.displayChanged = () => probes++;
+        tray.WndProc(0, 0x218, 4, 0);
+        tray.WndProc(0, 0x218, 0x12, 0);
+        tray.WndProc(0, 0x218, 7, 0); // PBT_APMRESUMESUSPEND after user wake
+        tray.WndProc(0, 0x7E, 32, 0);
+        tray.WndProc(0, 0x219, 7, 0);
+        if (!power.SequenceEqual([true, false]) || probes != 2)
+            throw new InvalidOperationException("Power or topology broadcast lost or duplicated.");
+    }
 
     private static void Measure()
     {

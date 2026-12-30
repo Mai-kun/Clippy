@@ -23,6 +23,12 @@ public sealed partial class TrayIcon : IDisposable
     private const int WM_NULL = 0x0000;
     private const int WM_CLOSE = 0x0010;
     private const int WM_ENDSESSION = 0x0016;
+    private const int WM_DISPLAYCHANGE = 0x007E;
+    private const int WM_POWERBROADCAST = 0x0218;
+    private const int WM_DEVICECHANGE = 0x0219;
+    private const int DBT_DEVNODES_CHANGED = 7;
+    private const int PBT_APMSUSPEND = 4;
+    private const int PBT_APMRESUMEAUTOMATIC = 0x12;
     private const int WM_TRAY = 0x8000 + 1;
     private const int WM_TIP = 0x8000 + 2;
     private const int WM_LBUTTONDBLCLK = 0x0203;
@@ -325,6 +331,8 @@ public sealed partial class TrayIcon : IDisposable
 
     internal Func<RecordingStatus>? recordingStatus;
     internal Action<bool>? setPaused;
+    internal Action<bool>? setSuspended;
+    internal Action? displayChanged;
 
     /// <summary>Set by ScreenCapture.RunVideo so a pick from the Audio Device menu retargets the
     /// live loopback, not just the config file. Invoked with the endpoint's ID.</summary>
@@ -599,6 +607,22 @@ public sealed partial class TrayIcon : IDisposable
             }
 
             return 0;
+        }
+
+        // A user wake can send a second resume notification after the automatic one.
+        if (message == WM_POWERBROADCAST && wParam is PBT_APMSUSPEND or PBT_APMRESUMEAUTOMATIC)
+        {
+            if (!disposed)
+                setSuspended?.Invoke(wParam == PBT_APMSUSPEND);
+            return 1;
+        }
+
+        // Device changes can be unrelated to displays. Ask the recorder to recheck topology.
+        if (message == WM_DISPLAYCHANGE || (message == WM_DEVICECHANGE && wParam == DBT_DEVNODES_CHANGED))
+        {
+            if (!disposed)
+                displayChanged?.Invoke();
+            return message == WM_DEVICECHANGE ? 1 : 0;
         }
 
         if (message == WM_TRAY)
