@@ -1044,7 +1044,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                     break;
                 case 34 or 8: Pps = copy; break;
             }
-            history.Enter(format, pictureSize);
+            history.EnterHeader(format, pictureSize, type, copy);
         }
     }
 

@@ -36,6 +36,13 @@ internal sealed partial class LinuxVideoPipeline
         if (!direct.Any(s => s.StartsWith("scale=w=1280:h=720:out_color_matrix=bt709", StringComparison.Ordinal)) ||
             !pipeline.FfmpegArgumentsFor([], "libx264", 6).Contains(FfmpegArguments.ToYuv))
             return "scale the X11 source once, preserving the BT.709 conversion";
+        pipeline.StoreParameterSet([0x44, 1, 2]);
+        ring.Push([1], 0, true);
+        pipeline.BeginStream("libx264");
+        pipeline.StoreParameterSet([0x44, 1, 2]);
+        if (ring.Count != 1) return "an identical HEVC PPS retired compatible pictures";
+        pipeline.StoreParameterSet([0x44, 1, 3]);
+        if (ring.Count != 0) return "a changed HEVC PPS retained incompatible pictures";
         pipeline.SetSize(480, 640);
         return (pipeline.Width, pipeline.Height) == (480, 640) ? null : "upscaled a smaller source";
     }

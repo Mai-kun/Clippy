@@ -7,8 +7,8 @@ namespace Clippy;
 /// A clip carries a single set of parameter sets, the newest, so a packet from before a codec,
 /// resolution or encoder change cannot be decoded in it. The history therefore starts over with the
 /// first data of a stream in another format -- not when the switch is asked for, because a pipeline
-/// that then fails to start should not have cost anything. A new bitrate keeps the format: with
-/// NVENC it changes no more than the tier and level the parameter sets announce.
+/// that then fails to start should not have cost anything. A bitrate edit can keep history
+/// when the replacement encoder produces the same stream description.
 /// </summary>
 internal sealed class LinuxVideoHistory(RingBuffer ring, DiskSpooler? spool)
 {
@@ -22,6 +22,20 @@ internal sealed class LinuxVideoHistory(RingBuffer ring, DiskSpooler? spool)
 
     private volatile string? format;
     private (int Width, int Height)? pictureSize;
+    private readonly Dictionary<int, byte[]> headers = [];
+
+    // Called under Gate, with the same immutable bytes the pipeline exposes to exports.
+    // An encoder can change its parameter sets without changing its name or dimensions.
+    public void EnterHeader(string newFormat, (int Width, int Height)? size, int type, byte[] bytes)
+    {
+        Enter(newFormat, size);
+        if (headers.TryGetValue(type, out var previous) && !previous.AsSpan().SequenceEqual(bytes))
+        {
+            ClearPictures();
+            Generation++;
+        }
+        headers[type] = bytes;
+    }
 
     public void ResetSource()
     {
@@ -36,6 +50,7 @@ internal sealed class LinuxVideoHistory(RingBuffer ring, DiskSpooler? spool)
 
     private void ClearPictures()
     {
+        headers.Clear();
         // The disk tail first: it also has to refuse what its writer thread has queued.
         spool?.Reset(ring.NewestSeconds);
         ring.Clear();
