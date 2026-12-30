@@ -24,7 +24,7 @@ Most modern game recorders (Medal, Outplayed) are built on Electron: 300–500 M
 * 📦 **Tiny footprint (~8 MB):** a fully native executable (Native AOT) with no .NET Runtime requirement. The release archive weighs about 4 MB.
 * 🧠 **Only RAM by default.** Clippy keeps replay history in memory without writing temporary video or audio files. Choose **Hybrid (RAM + SSD)** in the tray to use less RAM.
 * 🎬 **Hardware HEVC (H.265) out of the box:** a three-minute clip weighs 110–140 MB at the default 6 Mbps, and about half of that at 3 Mbps.
-* 🎧 **Audio and video sync.** Clippy uses capture timestamps to align both tracks to the clip’s first video keyframe. The offset can vary by device and change over time. Switching audio sources can cause a brief gap.
+* 🎧 **Audio and video sync.** Clippy uses capture timestamps to align each audio track to the clip’s first video keyframe. The offset can vary by device and change over time. Switching audio sources can cause a brief gap.
 * 🪟 **Clean background start:** no flickering black console windows — Clippy boots straight into the system tray, runs on hotkeys (F8 / F9) and announces a saved clip with a small card.
 
 ---
@@ -82,7 +82,8 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 |---|---|---|
 | `OutputFolder` | `clips` | Folder for saved clips |
 | `LogsFolder` | `logs` | Folder for the logs of ffmpeg. At startup only the 10 newest session logs are kept; no other file in the folder is touched. Clippy's own logs are always in `logs` next to the program |
-| `TrayTheme` | `system` | Config only. After **Restart**, Windows requests the system (`system`), light (`light`) or dark (`dark`) menu appearance. High contrast and unsupported builds keep native defaults. The Linux desktop controls rendering. |
+| `TrayTheme` | `system` | Config only. After **Restart**, Windows requests the system (`system`), light (`light`) or dark (`dark`) menu appearance. High contrast and unsupported builds, including Windows 11 build 26300 and later, keep native defaults. The Linux desktop controls rendering. |
+| `TrayMenuIcons` | `true` | Set to `false` in config.json and choose **Restart** to hide menu icons. Windows omits them in high contrast or if contrast detection fails. Linux panels may hide or restyle them. The Clippy tray icon stays the same. |
 | `BufferStorageMode` | `ram_only` | Replay storage, either `ram_only` or `hybrid` |
 | `MaxBufferMemoryMB` | `1024` | Shared video and audio buffer limit in MiB for Only RAM (1–4096) |
 | `ShortClipSeconds` | `30` | Short clip length (F8), greater than 0 and up to 1800 seconds |
@@ -100,10 +101,11 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 | `VideoResolution` | `native` | Output bounds. Choose `native`, `1080p`, `900p`, `720p` or `480p` |
 | `VideoBitrateMbps` | `6` | Hardware video target in Mbps (2–50). CPU encoding keeps CRF 20 |
 | `MaxClipsFolderSizeGB` | `0` | Disk quota for clips in GB. `0` = unlimited (10 / 20 / 30 / 50) |
+| `AudioMode` | `mixed` | One AAC mix (`mixed`) or separate system and microphone tracks (`separate`). Apply with **Restart**. |
 | `AudioEncoder` | `media_foundation` | Windows only. What encodes the sound: `media_foundation` (Windows' own AAC) / `ffmpeg` |
 | `AudioDevice` | `default` | Which system output to capture: `default` (follows the system) or an exact device name/ID from the tray **Audio Device** menu |
 | `IgnoreDiscord` | `true` | On Windows, exclude one detected Discord desktop process and its children. While filtering, Windows supplies sound from all outputs together and ignores `AudioDevice` |
-| `RecordMicrophone` | `false` | Mix the microphone into the recorded sound |
+| `RecordMicrophone` | `false` | Enable microphone capture in either audio mode |
 | `MicrophoneDevice` | `default` | Which microphone: `default` (follows the system) or one from the tray **Microphone** menu |
 
 ### Disk-space guard
@@ -129,11 +131,19 @@ Choose **Buffer Storage** in the tray, then **Restart** to apply the change. The
 
 In Only RAM, `MaxBufferMemoryMB` limits the allocated video and audio packet buffers together. At 6 Mbps, 190 seconds of video alone is about 143 MB before audio and allocation overhead. If the limit is reached, Clippy drops the oldest data up to a decodable keyframe and warns once per session. Clips and `--record` output can be shorter. Clippy never switches to disk automatically.
 
-**Reduced Replay History** means Hybrid is using a shorter continuous recording. Capture continues in RAM if a queue fills or the disk fails. A save waits up to five seconds for older replay data across both tracks. Writing the MP4 itself can take longer. If the older data is unavailable, Clippy uses the recent history in RAM, starting at a keyframe. Without a usable keyframe the save fails. Try again after a few seconds.
+**Reduced Replay History** means Hybrid is using a shorter continuous recording. Capture continues in RAM if a queue fills or the disk fails. A save waits up to five seconds for older replay data across all tracks. Writing the MP4 itself can take longer. If the older data is unavailable, Clippy uses the recent history in RAM, starting at a keyframe. Without a usable keyframe the save fails. Try again after a few seconds.
 
-Hybrid allows up to 16 MiB of pending video buffers and 1 MiB of audio, with at most 4,096 packets per track including the write in progress. After a replay disk error, Clippy waits for 30 seconds of recording before trying to write new packets. The history fills again without changing your storage setting.
+Hybrid queues up to 16 MiB of video and 1 MiB of audio. Each queue holds up to 4,096 packets including the write in progress. With two audio queues, each gets half the audio allowance (512 KiB and 2,048 packets). After a replay disk error, Clippy waits for 30 seconds of recording before trying to write new packets. The history fills again without changing your storage setting.
 
 Total process memory also includes the encoders, up to 16 MiB of reusable packet buffers and temporary export data. Only RAM reads the selected packets directly during export. If capture evicts them before the save finishes, those buffers stay in memory until the export releases them. A stalled save can hold up to one additional replay limit of packet arrays. [Export memory measurements](docs/storage-export-optimization.md)
+
+### Audio tracks
+
+Open **Audio Settings → Audio Mode**. **Mixed (Default)** keeps the current behavior, including for older configurations. Clippy records system sound and mixes in your voice if **Microphone → Record Microphone** is on. Choose **Separate Tracks** for editing. The check mark shows your saved choice. Save any replay you want to keep before choosing **Restart** to apply a mode change. In Separate Tracks, turning microphone recording on or off also starts fresh replay history.
+
+Separate Tracks writes a single MP4 with **System Audio** as the default track when available and **Microphone** as a second track when enabled and present. Many players play only one track at a time. Use the player's audio track selector to switch, or mix the tracks in a compatible editor to hear both. Clippy adds no extra mix. A source that supplied no packets is omitted. When a source drops out, the clip may contain a gap or silence. Windows Discord exclusion applies only to system sound. A physical microphone can still pick up speakers.
+
+On Linux, a separate microphone track requires `pactl` and FFmpeg with PulseAudio input support. Select a microphone input in the tray. Output monitors are excluded from microphone selection. The system track and video can continue while Clippy retries an unavailable microphone.
 
 ### Video quality
 
@@ -216,7 +226,8 @@ Use **Replay Settings** for durations and storage, **Video Settings** and **Audi
 | **Clips Storage Limit** | disk quota: Unlimited / 10 / 20 / 30 / 50 GB |
 | **Notifications** | how a saved clip is announced: Game Overlay, Windows Toast (**System Notification** on Linux) or Sound Only; **Play Sound** turns the sound on or off |
 | **Audio Device** | which system output to capture: Default (System) or any active device — for multi-device setups where the default is not what you hear |
-| **Microphone** | **Record Microphone** mixes your voice into the clip, and the rows below choose which microphone |
+| **Audio Mode** | select **Mixed (Default)** or **Separate Tracks**, then choose **Restart** |
+| **Microphone** | **Record Microphone** enables voice capture. Use the rows below to select a microphone |
 | **Ignore Discord Sound** | On by default on Windows. Clippy checks for Discord every two seconds. Audio captured before detection stays in replay history. A game launched as a child of Discord is also excluded. Browser audio and other Discord process trees can still be recorded |
 | **Start with System** | Linux only: start Clippy when you log in |
 | **Open Logs Folder** | open the `logs` folder next to the program |
