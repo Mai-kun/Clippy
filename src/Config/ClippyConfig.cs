@@ -74,6 +74,14 @@ public sealed class ClippyConfig
     /// <summary>Preferred tray menu theme, read from config.json at startup. "system" follows the desktop.</summary>
     public string TrayTheme { get; set; } = "system";
 
+#if WINDOWS
+    /// <summary>Empty follows the primary display. Every other value requires an exact device interface path.</summary>
+    public string WindowsMonitor { get; set; } = "";
+
+    // Cannot match a device interface. A bad selection must never authorize capturing the primary.
+    private const string InvalidMonitor = "unavailable";
+#endif
+
     /// <summary>
     /// Which video encoder runs. "nvenc_direct" (the default) is the native bridge: the captured
     /// texture goes into NVENC where it already sits, so nothing is copied out of VRAM and no ffmpeg
@@ -287,6 +295,13 @@ public sealed class ClippyConfig
             problem = $"config.json could not be read, so the default settings are in use ({ex.Message}).";
         }
 
+#if WINDOWS
+        if (config is null)
+        {
+            config = new ClippyConfig { WindowsMonitor = InvalidMonitor };
+            problem += " Choose a monitor before recording.";
+        }
+#endif
         if (problem is not null)
             Console.WriteLine($"Config: {problem}");
 
@@ -368,6 +383,13 @@ public sealed class ClippyConfig
     {
         List<string> unusable = wrongType is null ? [] : [.. wrongType.Split(", ")];
         var report = "";
+#if WINDOWS
+        if (unusable.Remove(nameof(WindowsMonitor)))
+        {
+            WindowsMonitor = InvalidMonitor;
+            report += " Invalid WindowsMonitor. Choose a monitor before recording.";
+        }
+#endif
 
         void Check(string name, bool usable, Action useDefault)
         {

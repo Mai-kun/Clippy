@@ -32,6 +32,7 @@ internal static class ConfigSelfTest
         results.Check("Self-tests: skip, failure and strict exit accounting", SelfTestReportingTests.Run);
         results.Check("Config: a change leaves the rest of the file alone", ChangeKeepsTheFile);
         results.Check("Config: replay defaults, migration and explicit Hybrid survive reload", ReplaySettings);
+        results.Check("Config: monitor selection survives upgrade and unrelated settings changes", MonitorSettings);
         results.Check("Config: tray theme defaults, normalization and fallback", TrayThemeSettings);
         results.Check("Config: a broken file is kept and reported", BrokenFile);
         results.Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
@@ -249,6 +250,54 @@ internal static class ConfigSelfTest
                 Expect((c.BufferStorageMode, c.MaxBufferMemoryMB, c.ShortClipSeconds, c.LongClipSeconds, c.VideoBitrateMbps),
                     ("ram_only", 1024, 30.0, 180.0, 20), "invalid fields");
             });
+    }
+
+    private static void MonitorSettings()
+    {
+#if WINDOWS
+        foreach (var storage in new[] { "ram_only", "hybrid" })
+        {
+            var old = $$"""{ "BufferStorageMode": "{{storage}}", "ShortClipHotkey": "NumPad2", "LongClipHotkey": "F12" }""";
+            WithConfigFile(old, path =>
+            {
+                var config = ClippyConfig.LoadFrom(path);
+                Expect(config.WindowsMonitor, "", "upgrade follows primary");
+                const string id = @"\\?\DISPLAY#OLD#1&2#{missing}";
+                config.Update(c => c.WindowsMonitor = id);
+                var saved = ClippyConfig.LoadFrom(path);
+                Expect((saved.WindowsMonitor, saved.BufferStorageMode, saved.ShortClipHotkey, saved.LongClipHotkey),
+                    (id, storage, "NumPad2", "F12"), "unavailable display and existing settings");
+                saved.Update(c => c.WindowsMonitor = "");
+                Expect(ClippyConfig.LoadFrom(path).WindowsMonitor, "", "automatic restored");
+            });
+        }
+
+        foreach (var value in new[] { "null", "3", "false", "{}", "\" \"" })
+        {
+            var json = $$"""{ "WindowsMonitor": {{value}}, "LongClipHotkey": "F12" }""";
+            WithConfigFile(json, path =>
+            {
+                var config = ClippyConfig.LoadFrom(path);
+                Expect(config.WindowsMonitor.Length > 0, true, "invalid selection fell back to primary");
+                Expect(config.LongClipHotkey, "F12", "independent setting");
+                config.Save();
+                Expect(File.ReadAllText(path), json, "invalid selection preserved");
+                config.Update(c => c.WindowsMonitor = "");
+                Expect(ClippyConfig.LoadFrom(path).WindowsMonitor, "", "repair from tray");
+            });
+        }
+        WithConfigFile("{", path => Expect(ClippyConfig.LoadFrom(path).WindowsMonitor.Length > 0, true,
+            "malformed file fell back to primary"));
+#else
+        const string shared = """{ "WindowsMonitor": "missing", "VideoBitrateMbps": 6 }""";
+        WithConfigFile(shared, path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect(config.Problem, null, "Windows display ignored on Linux");
+            PickBitrate(config, 12);
+            Expect(File.ReadAllText(path), shared.Replace("6", "12"), "preserved Windows selection");
+        });
+#endif
     }
 
     private static void TrayThemeSettings()
