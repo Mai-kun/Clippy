@@ -1084,6 +1084,7 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
     // --- LinuxTrayIcon.IHost ---
 
     ClippyConfig LinuxTrayIcon.IHost.Config => config;
+    object LinuxTrayIcon.IHost.VideoGate => videoRestartGate;
 
     string LinuxTrayIcon.IHost.ClipsFolder => outputDirectory;
 
@@ -1136,11 +1137,12 @@ internal sealed partial class LinuxRecorder : IDisposable, LinuxTrayIcon.IHost
         }
     }
 
-    private (int BitrateMbps, bool Hevc, string Encoder) CurrentEncoding =>
-        (config.VideoBitrateMbps, config.UseHevc, config.VideoEncoder.ToLowerInvariant());
+    private (int BitrateMbps, bool Hevc, string Encoder, int Fps, string Resolution) CurrentEncoding =>
+        (config.VideoBitrateMbps, config.UseHevc, config.VideoEncoder.ToLowerInvariant(),
+            config.VideoFrameRate, config.VideoResolution);
 
     /// <summary>The settings the current pipeline was started with.</summary>
-    private (int BitrateMbps, bool Hevc, string Encoder) runningEncoding;
+    private (int BitrateMbps, bool Hevc, string Encoder, int Fps, string Resolution) runningEncoding;
 
     /// <summary>One portal handshake at a time. Taken before videoRestartGate, never while holding it.</summary>
     private readonly object portalGate = new();

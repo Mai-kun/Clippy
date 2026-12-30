@@ -35,6 +35,7 @@ internal sealed class LinuxTrayIcon : IDisposable
         /// live NVENC sessions would sit in VRAM side by side.
         /// </summary>
         void SetVideoEncoding(int bitrateMbps, string codec, string encoder);
+        object VideoGate => this;
         IReadOnlyList<(string Name, string Description)> ListAudioSinks();
 
         /// <summary>Points the recorder at a new clips folder (the config is saved by the tray).</summary>
@@ -798,8 +799,12 @@ internal sealed class LinuxTrayIcon : IDisposable
 
         void SaveEncoding(string what, Action<ClippyConfig> change)
         {
-            Save(what, change);
-            host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
+            // A retry or Resume must see the whole preset, never a partial change.
+            lock (host.VideoGate)
+            {
+                Save(what, change);
+                host.SetVideoEncoding(config.VideoBitrateMbps, config.VideoCodec, config.VideoEncoder);
+            }
         }
 
         void SaveAudio(string what, Action<ClippyConfig> change)
