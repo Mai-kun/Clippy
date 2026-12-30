@@ -103,6 +103,9 @@ public sealed partial class TrayIcon : IDisposable
     private const uint IDC_MIC_DEFAULT = 1702;
     private const uint IDC_IGNORE_DISCORD = 1703;
     private const uint MicDeviceIdBase = 5101;
+    private const uint IDC_PRIMARY_MONITOR = 6000;
+    private const uint MonitorIdBase = 6001;
+    private const uint IDC_MISSING_MONITOR = 6300;
     private const uint IDC_ENCODER_NVENC = 1401;
     private const uint IDC_ENCODER_X264 = 1402;
     private const uint IDC_CODEC_HEVC = 1404;
@@ -333,6 +336,9 @@ public sealed partial class TrayIcon : IDisposable
     internal Action<bool>? setPaused;
     internal Action<bool>? setSuspended;
     internal Action? displayChanged;
+    internal Action? monitorSelected;
+    private WindowsDisplay[] monitors = [];
+    private bool menuOpen;
 
     /// <summary>Set by ScreenCapture.RunVideo so a pick from the Audio Device menu retargets the
     /// live loopback, not just the config file. Invoked with the endpoint's ID.</summary>
@@ -628,7 +634,7 @@ public sealed partial class TrayIcon : IDisposable
         if (message == WM_TRAY)
         {
             // A message box pumps messages. A second menu would open a second question over the first.
-            if (asking)
+            if (asking || menuOpen)
                 return 0;
 
             var mouseMessage = (int)(lParam & 0xFFFF);
@@ -684,6 +690,8 @@ public sealed partial class TrayIcon : IDisposable
         if (menu == 0)
             return;
 
+        // TrackPopupMenuEx pumps messages. A nested menu would replace the device snapshots.
+        menuOpen = true;
         try
         {
             // The mandatory dismissal sequence. GetCursorPos, then SetForegroundWindow, then
@@ -700,12 +708,13 @@ public sealed partial class TrayIcon : IDisposable
         }
         finally
         {
+            menuOpen = false;
             DestroyMenu(menu);
         }
     }
 
     /// <summary>The whole menu, for the caller to show and destroy; 0 when Windows has no menu to give.</summary>
-    internal nint BuildMenu()
+    internal nint BuildMenu(WindowsDisplay[]? displays = null)
     {
         var menu = CreatePopupMenu();
         if (menu == 0)
@@ -723,7 +732,7 @@ public sealed partial class TrayIcon : IDisposable
         AppendMenu(menu, MF_STRING, IDC_OPEN_FOLDER, "Open Clips Folder");
         AppendMenu(menu, MF_STRING, IDC_OPEN_LAST_CLIP, "Open Last Clip");
         AppendMenu(menu, MF_SEPARATOR, 0, "");
-        AppendSettingsMenus(menu);
+        AppendSettingsMenus(menu, displays ?? WindowsDisplays.Enumerate());
         Submenu(menu, "Advanced",
             new(IDC_OPEN_CONFIG, "Open Config", false),
             new(IDC_PICK_FOLDER, "Select Clips Folder...", false),
@@ -775,6 +784,23 @@ public sealed partial class TrayIcon : IDisposable
         if (id >= LimitIdBase && id - LimitIdBase < ClippyConfig.SupportedClipLimitsGB.Length)
         {
             ApplyLimit(ClippyConfig.SupportedClipLimitsGB[id - LimitIdBase]);
+            return;
+        }
+
+        if (id == IDC_PRIMARY_MONITOR || (id >= MonitorIdBase && id - MonitorIdBase < monitors.Length))
+        {
+            // Never resolve the row by its position in a new enumeration after the click.
+            var selected = id == IDC_PRIMARY_MONITOR ? "" : monitors[id - MonitorIdBase].Id;
+            if (!string.Equals(selected, config.WindowsMonitor, StringComparison.OrdinalIgnoreCase))
+            {
+                var notice = config.Update(c =>
+                {
+                    c.WindowsMonitor = selected;
+                    // Stop submissions before file I/O. Update also edits a separate disk copy.
+                    if (ReferenceEquals(c, config)) monitorSelected?.Invoke();
+                });
+                if (notice is not null) ShowNotification("Clippy", notice);
+            }
             return;
         }
 
@@ -904,7 +930,7 @@ public sealed partial class TrayIcon : IDisposable
     /// "string", which is why each submenu is created, filled and then handed over; DestroyMenu on
     /// the parent takes the children with it, so nothing leaks.
     /// </summary>
-    private void AppendSettingsMenus(nint menu)
+    private void AppendSettingsMenus(nint menu, WindowsDisplay[] displays)
     {
         var replay = Submenu(menu, "Replay Settings");
         Submenu(replay, "Short Clip Duration", [.. TraySettings.ShortClips
@@ -945,6 +971,8 @@ public sealed partial class TrayIcon : IDisposable
             new(IDC_ENCODER_NVENC, $"NVIDIA NVENC via ffmpeg (h264_nvenc){needs}", !direct && config.VideoEncoder == "h264_nvenc", ffmpeg),
             new(IDC_ENCODER_X264, $"CPU x264 (libx264){needs}", !direct && config.VideoEncoder == "libx264", ffmpeg));
 
+        AppendMonitorSubmenu(video, displays);
+
         var audio = Submenu(menu, "Audio Settings");
         AppendAudioSubmenu(audio);
         AppendMicrophoneSubmenu(audio);
@@ -963,6 +991,22 @@ public sealed partial class TrayIcon : IDisposable
             new(IDC_NOTIFY_NONE, "Sound Only", !config.UseOverlayNotification && !config.UseWindowsToastNotification));
         AppendMenu(notifications, MF_SEPARATOR, 0, "");
         AppendMenu(notifications, MF_STRING | (config.PlaySoundNotification ? MF_CHECKED : 0), IDC_NOTIFY_SOUND, "Play Sound");
+    }
+
+    private void AppendMonitorSubmenu(nint video, WindowsDisplay[] displays)
+    {
+        monitors = [.. displays.Where(d => d.Id != "" && WindowsDisplays.Resolve(displays, d.Id) is not null)];
+        var selected = config.WindowsMonitor;
+        var rows = new List<Row> { new(IDC_PRIMARY_MONITOR, "Primary Monitor (Automatic)", selected == "") };
+        for (var i = 0; i < monitors.Length; i++)
+        {
+            var display = monitors[i];
+            var label = $"{display.Name.Replace("&", "&&")} ({display.Width}×{display.Height})";
+            rows.Add(new(MonitorIdBase + (uint)i, label, string.Equals(display.Id, selected, StringComparison.OrdinalIgnoreCase)));
+        }
+        if (!rows.Any(row => row.Checked))
+            rows.Add(new(IDC_MISSING_MONITOR, "Saved monitor (unavailable)", true, false));
+        Submenu(video, "Monitor", [.. rows]);
     }
 
     /// <summary>

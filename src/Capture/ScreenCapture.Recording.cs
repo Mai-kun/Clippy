@@ -91,7 +91,7 @@ internal sealed partial class ScreenCapture
         lock (lifecycle)
         {
             if (disposed || stopped.IsSet) return;
-            var restart = Interlocked.Exchange(ref restartPending, 0) != 0;
+            var restart = Volatile.Read(ref restartPending) != 0;
             if (!Paused && (restart || suspended || userPaused))
             {
                 // Block new submissions before waiting for a frame already in the encoder.
@@ -110,6 +110,12 @@ internal sealed partial class ScreenCapture
                         finally { ReleaseDevice(); }
                     }
                 }
+                catch (Exception ex)
+                {
+                    // All producers have been detached. A failed native release must
+                    // not leave an automatic restart parked in the paused generation.
+                    CrashLog.Write($"Recording teardown: {ex}");
+                }
                 finally
                 {
                     encoder = null;
@@ -121,14 +127,16 @@ internal sealed partial class ScreenCapture
                     PublishStatus(generation);
                 }
             }
+            if (restart) Interlocked.Exchange(ref restartPending, 0);
             if (Paused && !Interrupted && !stopped.IsSet)
             {
                 // A timed-out encoder reader can only reach the old rings. Start both tracks
                 // empty, on the same hardware clock, with no silence spanning the pause.
-                CreateReplay(historyDuration);
+                if (videoPath is not null) CreateReplay(historyDuration);
                 recovery = new();
                 directRefusals = 0;
-                failureShown = historyWarning = monitorChanged = frameFailed = false;
+                failureShown = historyWarning = frameFailed = false;
+                capturedMonitor = null;
                 problem = NotStarted;
                 previousOutput = null;
                 audioFormat = null;

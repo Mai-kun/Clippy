@@ -25,6 +25,7 @@ internal static class TraySelfTest
         results.Check("Tray: an update is announced once and stays in the menu", UpdateRow);
 #if WINDOWS
         results.Check("Tray: native groups and recording actions follow the recorder", WindowsMenu);
+        results.Check("Tray: monitor commands preserve the selected display across topology changes", MonitorMenu);
 #endif
 #if LINUX
         results.Check("Tray: grouped desktop settings", LinuxGroups);
@@ -320,7 +321,7 @@ internal static class TraySelfTest
             "Audio Settings | Hotkeys | Notifications | Advanced | - | " +
             TraySettings.UpdateLabel(UpdateService.AvailableTag) + " | Restart | Exit", "root");
         Expect(groups["Replay Settings"], "Short Clip Duration | Long Clip Duration | Buffer Storage | Clips Storage Limit", "replay");
-        Expect(groups["Video Settings"], "Video Bitrate | Video Codec | Video Encoder", "video");
+        Expect(groups["Video Settings"], "Video Bitrate | Video Codec | Video Encoder | Monitor", "video");
         Expect(groups["Audio Settings"], "Audio Device | Microphone (now off) | Ignore Discord Sound", "audio");
         Expect(groups["Hotkeys"], "Short Clip Hotkey (now F8) | Long Clip Hotkey (now F9)", "keys");
         Expect(groups["Advanced"], "Open Config | Select Clips Folder... | Open Logs Folder | Copy Diagnostics", "advanced");
@@ -359,7 +360,38 @@ internal static class TraySelfTest
 
         menu.Click(rows.Single(r => r.Label.StartsWith("12 Mbps", StringComparison.Ordinal)).Id);
         menu.Rows(groups);
-        Expect(groups["Video Settings"], "Video Bitrate (after Restart) | Video Codec | Video Encoder", "pending bitrate");
+        Expect(groups["Video Settings"], "Video Bitrate (after Restart) | Video Codec | Video Encoder | Monitor", "pending bitrate");
+    });
+
+    private static void MonitorMenu() => WithConfigFile("{}", path =>
+    {
+        using var menu = new Menu(path);
+        var changes = 0;
+        menu.Tray.monitorSelected = () => changes++;
+        var first = new WindowsDisplay(1, "id-a", "Office", 1920, 1080, 0, true);
+        var second = new WindowsDisplay(2, "id-b", "Studio", 2560, 1440, 0, false);
+        WindowsDisplay[] snapshot = [first, second];
+        var groups = new Dictionary<string, string>();
+        var rows = menu.Rows(groups, snapshot);
+        const string automatic = "Primary Monitor (Automatic)";
+        const string studio = "Studio (2560×1440)";
+        Expect(groups["Monitor"], $"{automatic} | Office (1920×1080) | {studio}", "monitor names");
+        Expect(rows.Single(r => r.Label == automatic).Checked, true, "automatic default");
+        snapshot[1] = first;
+        var choice = rows.Single(r => r.Label == studio).Id;
+        menu.Click(choice);
+        menu.Click(choice);
+        Expect((ClippyConfig.LoadFrom(path).WindowsMonitor, changes), ("id-b", 1), "stable menu identity");
+
+        rows = menu.Rows(groups, [first, first with { Id = "" }]);
+        Expect(groups["Monitor"], $"{automatic} | Office (1920×1080) | Saved monitor (unavailable)", "missing display");
+        var missing = rows.Single(r => r.Label == "Saved monitor (unavailable)");
+        Expect((missing.Checked, missing.Enabled), (true, false), "unavailable choice");
+        menu.Click(missing.Id);
+        rows = menu.Rows(groups, [second with { Handle = 3 }, first]);
+        Expect(rows.Single(r => r.Label == studio).Checked, true, "display returns at a new index");
+        menu.Click(rows.Single(r => r.Label == automatic).Id);
+        Expect((ClippyConfig.LoadFrom(path).WindowsMonitor, changes), ("", 2), "restore automatic");
     });
 
     /// <summary>The Windows menu, built but never shown, and read back from Windows.</summary>
@@ -369,10 +401,10 @@ internal static class TraySelfTest
         private TrayIcon? tray;
         public TrayIcon Tray => tray ??= new TrayIcon(Config, () => Path.Combine(Path.GetDirectoryName(configPath)!, "clips"), () => { });
 
-        public List<Row> Rows(Dictionary<string, string>? groups = null)
+        public List<Row> Rows(Dictionary<string, string>? groups = null, WindowsDisplay[]? displays = null)
         {
             var rows = new List<Row>();
-            var menu = Tray.BuildMenu();
+            var menu = Tray.BuildMenu(displays);
             try { Read(menu, ""); }
             finally { DestroyMenu(menu); }
             return rows;

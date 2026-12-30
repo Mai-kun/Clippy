@@ -490,6 +490,8 @@ internal sealed partial class ScreenCapture : IDisposable
             // The Audio Device menu has to reach the live loopback, not just the config file.
             trayIcon.switchAudioDevice = capture.SwitchAudioDevice;
             trayIcon.applyAudioSettings = capture.ApplyAudioSettings;
+            trayIcon.monitorSelected = capture.RestartSource;
+            trayIcon.displayChanged = () => Interlocked.Increment(ref capture.topologyVersion);
             trayIcon.setSuspended = capture.SetSuspended;
             trayIcon.recordingStatus = capture.GetRecordingStatus;
             if (untilExit)
@@ -724,6 +726,13 @@ internal sealed partial class ScreenCapture : IDisposable
             if (frame is null)
                 return;
 
+            if (TopologyPending)
+            {
+                // Keep the pool draining until the notification has been validated.
+                frame.Dispose();
+                return;
+            }
+
             // From here on the frame belongs to heldFrame, on every way out of this method. That covers
             // the ones the limiter skips: the last of a burst is what stays on the screen.
             HoldFrame(frame);
@@ -736,20 +745,10 @@ internal sealed partial class ScreenCapture : IDisposable
 
             if (frame.ContentSize.Width != videoWidth || frame.ContentSize.Height != videoHeight)
             {
-                var size = frame.ContentSize;
+                // Do not wait on lifecycle from a frame callback holding sync. Retire
+                // both tracks before the first picture of a different size is accepted.
                 HoldFrame(null);
-                // Before the textures go: the direct encoder has one of them registered.
-                encoder?.Dispose();
-                pool.Recreate(
-                    direct3DDevice,
-                    DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                    FramePoolBufferCount,
-                    size);
-
-                RestartVideoPipeline(size.Width, size.Height);
-                previousOutput = videoRing?.LatestTimestamp;
-                recovery.Opened(stopwatch.Elapsed.TotalSeconds, previousOutput);
-                Console.WriteLine($"[wgc] Resolution changed to {size.Width}x{size.Height}, encoder restarted.");
+                RestartSource();
                 return;
             }
 
@@ -859,9 +858,27 @@ internal sealed partial class ScreenCapture : IDisposable
     private bool failureShown;
     private bool historyWarning;
 
-    /// <summary>The monitor that is captured, and whether the last check found another one in its place.</summary>
-    private nint capturedMonitor;
-    private bool monitorChanged;
+    /// <summary>Reject frames while a topology broadcast awaits validation by the health timer.</summary>
+    private WindowsDisplay? capturedMonitor;
+    private int topologyVersion, verifiedTopology;
+    private bool TopologyPending => Volatile.Read(ref topologyVersion) != Volatile.Read(ref verifiedTopology);
+
+    private bool ValidateTopology(WindowsDisplay previous, WindowsDisplay[] displays, int revision)
+    {
+        if (!previous.SameSource(WindowsDisplays.Resolve(displays, config.WindowsMonitor)))
+        {
+            RestartSource();
+            return false;
+        }
+        Volatile.Write(ref verifiedTopology, revision);
+        return !TopologyPending;
+    }
+
+    private void RestartSource()
+    {
+        if (Interlocked.Exchange(ref restartPending, 1) == 0)
+            QueueTransition();
+    }
     private int healthCheckRunning;
     private bool frameFailed;
 
@@ -927,6 +944,14 @@ internal sealed partial class ScreenCapture : IDisposable
             {
                 if (!IsActive(current))
                     return;
+                if (capturedMonitor is { } previous &&
+                    (TopologyPending || (config.WindowsMonitor == "" && CaptureInterop.PrimaryMonitor() != previous.Handle)))
+                {
+                    var revision = Volatile.Read(ref topologyVersion);
+                    if (!ValidateTopology(previous, WindowsDisplays.Enumerate(), revision))
+                        return;
+                }
+
                 if (callbacks is { Closed: true })
                     captureLost = true;
                 fps = pendingFps;
@@ -947,12 +972,6 @@ internal sealed partial class ScreenCapture : IDisposable
                     captureLost = true;
                 }
 
-                if (!captureLost && PrimaryMonitorChanged())
-                {
-                    UpdateService.LogDiagnostic("Capture: another monitor is the primary one now; recording that one.");
-                    captureLost = true;
-                }
-
                 if (!captureLost)
                 {
                     if (latest is { } picture && recovery.Observe(picture))
@@ -962,7 +981,7 @@ internal sealed partial class ScreenCapture : IDisposable
                         failureShown = false;
                         UpdateService.LogDiagnostic($"Capture: recording at {videoWidth}x{videoHeight}.");
                     }
-                    KeepAlive();
+                    if (IsActive(current) && !TopologyPending) KeepAlive();
                     return;
                 }
 
@@ -991,12 +1010,13 @@ internal sealed partial class ScreenCapture : IDisposable
                 if (ex is NoEncoderException)
                     recovery.NoEncoder(stopwatch.Elapsed.TotalSeconds);
 
-                var reason = (ex as NoEncoderException)?.Reason ?? "The display or its driver is not ready";
+                var reason = ex is MonitorUnavailableException ? ex.Message :
+                    (ex as NoEncoderException)?.Reason ?? "The display or its driver is not ready";
                 if (recovery.Attempts <= 1 || reason != problem)
                     UpdateService.LogDiagnostic($"Capture: not running ({ex.GetType().Name}: {ex.Message}); trying again until it is.");
                 Console.WriteLine($"[wgc] recovery attempt {recovery.Attempts} failed ({ex.Message}).");
                 problem = reason;
-                if (recovery.Attempts >= 3 && !failureShown && CaptureInterop.PrimaryMonitor() != 0)
+                if (!failureShown && (ex is MonitorUnavailableException || (recovery.Attempts >= 3 && CaptureInterop.PrimaryMonitor() != 0)))
                 {
                     failureShown = true;
                     Tell("Not Recording", reason, notRecording: true);
@@ -1051,13 +1071,20 @@ internal sealed partial class ScreenCapture : IDisposable
             throw new PlatformNotSupportedException("Windows.Graphics.Capture is unavailable on this system.");
 
         // Outside the lock: this sleeps between its own tries while the display settles.
-        var target = CaptureInterop.CreateItemForPrimaryMonitor(out var monitor);
+        var revision = Volatile.Read(ref topologyVersion);
+        var target = CaptureInterop.CreateItemForMonitor(config.WindowsMonitor, out var monitor);
         using (new CaptureSync(sync, SyncOperation.RecoverOpen))
         {
             if (!IsActive(current))
                 return;
 
             // From here on the new item can be lost as well.
+            if (capturedMonitor is { } previous && !previous.SameSource(monitor))
+            {
+                RestartSource();
+                return;
+            }
+            Volatile.Write(ref verifiedTopology, revision);
             try
             {
                 RestoreCapture(target);
@@ -1077,26 +1104,6 @@ internal sealed partial class ScreenCapture : IDisposable
         }
     }
 
-    /// <summary>
-    /// After a sleep the monitors come back one by one, and the capture starts on the first of them. Nothing
-    /// ends that capture when the real primary monitor follows, nor when the player chooses another one.
-    /// Twice in a row, because in between Windows can name a monitor that is gone a moment later.
-    /// </summary>
-    private bool PrimaryMonitorChanged()
-    {
-        var primary = CaptureInterop.PrimaryMonitor();
-        var changedBefore = monitorChanged;
-        monitorChanged = primary != 0 && primary != capturedMonitor;
-        return monitorChanged && changedBefore;
-    }
-
-    /// <summary>
-    /// Fills short gaps at the configured rate. A still screen needs fewer repeats to keep IDRs sharp.
-    /// </summary>
-    /// <remarks>
-    /// Not for ffmpeg, where every picture is a copy through system memory and maybe work for the CPU.
-    /// There the keep-alive has to do.
-    /// </remarks>
     private void RepeatStillPicture()
     {
         // Whoever has the lock is encoding a new picture or rebuilding the capture. The next check is near.
@@ -1110,7 +1117,7 @@ internal sealed partial class ScreenCapture : IDisposable
 
         try
         {
-            if (!IsActive(generation) || captureLost || callbacks is { Closed: true } || heldFrame is not { } frame
+            if (!IsActive(generation) || captureLost || TopologyPending || callbacks is { Closed: true } || heldFrame is not { } frame
                 || encoder is not NvencDirectVideoEncoder { Failed: false } target)
                 return;
 

@@ -10,6 +10,7 @@ internal sealed partial class ScreenCapture
     {
         private sealed class TestEncoder(ManualResetEventSlim? closed = null) : IVideoEncoder, IAudioEncoder
         {
+            public bool ThrowOnClose;
             public StreamFormat? Format { get; } = new([1], [2], null, 16, 16);
             public bool Failed { get; private set; }
             public void StartDrain(RingBuffer target) { }
@@ -18,6 +19,7 @@ internal sealed partial class ScreenCapture
             {
                 Failed = true;
                 closed?.Set();
+                if (ThrowOnClose) throw new InvalidOperationException("Injected encoder close failure");
             }
         }
 
@@ -26,7 +28,7 @@ internal sealed partial class ScreenCapture
             foreach (var storage in new[] { "ram_only", "hybrid" })
             {
                 var config = new ClippyConfig { BufferStorageMode = storage, PlaySoundNotification = false };
-                using var capture = new ScreenCapture(Path.GetTempPath(), config);
+                using var capture = new ScreenCapture(Path.GetTempPath(), config) { videoPath = "synthetic" };
                 capture.stopwatch.Reset(); // Synthetic timestamps must not go stale on a busy runner.
                 capture.CreateReplay(null);
                 try
@@ -168,7 +170,16 @@ internal sealed partial class ScreenCapture
                         capture.SetSuspended(false); // Both notifications arrived before teardown.
                     }
                     else
-                        Interlocked.Exchange(ref capture.restartPending, 1);
+                    {
+                        var first = new WindowsDisplay(1, "A", "Same", 1920, 1080, 0, true);
+                        var second = first with { Id = "B", Handle = 2 };
+                        capture.config.WindowsMonitor = i == 2 ? "A" : "";
+                        ((TestEncoder)video).ThrowOnClose = i == 3;
+                        var revision = ++capture.topologyVersion;
+                        if (!capture.ValidateTopology(first, [first], revision) || capture.TopologyPending ||
+                            capture.ValidateTopology(first, [second], ++capture.topologyVersion))
+                            throw new InvalidOperationException("A missing or changed monitor was retained.");
+                    }
 
                     if (capture.IsActive(current) || capture.ExportRefusal(current) is null)
                         throw new InvalidOperationException("A queued restart accepted a stale request.");

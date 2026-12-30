@@ -8,6 +8,9 @@ using Vortice.DXGI;
 
 namespace Clippy;
 
+internal sealed class MonitorUnavailableException()
+    : InvalidOperationException("The selected monitor is unavailable.") { }
+
 internal static partial class CaptureInterop
 {
     private const uint MonitorDefaultToPrimary = 1;
@@ -33,8 +36,16 @@ internal static partial class CaptureInterop
         return IsMonitorEnumerated(monitor) ? monitor : 0;
     }
 
-    public static GraphicsCaptureItem CreateItemForPrimaryMonitor(out nint monitor)
+    public static GraphicsCaptureItem CreateItemForMonitor(string id, out WindowsDisplay display)
     {
+        WindowsDisplay? Resolve()
+        {
+            var selected = WindowsDisplays.Resolve(WindowsDisplays.Enumerate(), id);
+            if (selected is null && id != "")
+                throw new MonitorUnavailableException();
+            return selected;
+        }
+
         // WGC re-validates the HMONITOR against its own view of the display topology, and that view
         // can disagree with user32's for a while: right after the monitor sleeps, after an HDR or
         // resolution change, and on some Windows 11 24H2 builds where Microsoft confirmed
@@ -43,11 +54,10 @@ internal static partial class CaptureInterop
         // the fresh process re-read the topology. Retrying here is that same restart, minus asking
         // the user to do anything -- each attempt re-fetches the handle and re-checks it against
         // the current enumeration, so once the display settles the next try goes through.
-        var lastProblem = "the primary monitor was never fetched.";
+        string lastProblem;
         for (var attempt = 0; ; attempt++)
         {
-            monitor = PrimaryMonitor();
-            if (monitor == 0)
+            if (Resolve() is not { } selected)
             {
                 lastProblem = "there is no primary HMONITOR in the live display enumeration (the topology may be changing).";
             }
@@ -56,12 +66,19 @@ internal static partial class CaptureInterop
                 using var factory = ActivationFactory.Get("Windows.Graphics.Capture.GraphicsCaptureItem");
                 var interop = factory.AsInterface<IGraphicsCaptureItemInterop>();
 
-                var hresult = interop.CreateForMonitor(monitor, GraphicsCaptureItemIid, out var item);
+                var hresult = interop.CreateForMonitor(selected.Handle, GraphicsCaptureItemIid, out var item);
                 if (hresult >= 0)
                 {
                     try
                     {
-                        return MarshalInspectable<GraphicsCaptureItem>.FromAbi(item)!;
+                        // Windows can reuse HMONITOR during a topology change. Never start a
+                        // session on an item whose mapping changed while WGC opened it.
+                        if (Resolve() == selected)
+                        {
+                            display = selected;
+                            return MarshalInspectable<GraphicsCaptureItem>.FromAbi(item)!;
+                        }
+                        lastProblem = "the monitor changed during capture initialization.";
                     }
                     finally
                     {
@@ -69,16 +86,16 @@ internal static partial class CaptureInterop
                     }
                 }
 
-                // "Value does not fall within the expected range" is the .NET rendering of
-                // E_INVALIDARG; keeping it verbatim means a clippy-error.log from a user greps
-                // against the crash reports this retry loop is for.
-                lastProblem = $"CreateForMonitor failed with 0x{hresult:X8} " +
-                              $"({Marshal.GetExceptionForHR(hresult)?.Message}).";
+                else
+                {
+                    lastProblem = $"CreateForMonitor failed with 0x{hresult:X8} " +
+                                  $"({Marshal.GetExceptionForHR(hresult)?.Message}).";
+                }
             }
 
             if (attempt >= MonitorCreateRetryDelaysMs.Length)
                 throw new InvalidOperationException(
-                    $"Windows.Graphics.Capture refused the primary monitor after " +
+                    $"Windows.Graphics.Capture refused the selected monitor after " +
                     $"{MonitorCreateRetryDelaysMs.Length + 1} tries: {lastProblem} " +
                     "E_INVALIDARG on a valid monitor is the known Windows bug (confirmed by Microsoft on some " +
                     "Windows 11 24H2 builds; it also happens right after the display wakes or the topology " +

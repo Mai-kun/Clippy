@@ -38,6 +38,23 @@ internal static class SmokeTest
         return results.Finish("WINDOWS");
     }
 
+    private static void MonitorSelection()
+    {
+        var a = new WindowsDisplay(1, "A", "Same", 1920, 1080, 0, true);
+        var b = a with { Handle = 2, Id = "B", Primary = false };
+        var switched = new[] { b with { Primary = true }, a with { Primary = false } };
+        if (WindowsDisplays.Resolve([b, a], "") != a ||
+            WindowsDisplays.Resolve(switched, "") != switched[0] ||
+            !a.SameSource(WindowsDisplays.Resolve(switched, "a")) ||
+            WindowsDisplays.Resolve([b], "A") != null ||
+            WindowsDisplays.Resolve([], "") != null ||
+            WindowsDisplays.Resolve([a, a], "A") != null ||
+            WindowsDisplays.Resolve([a with { Handle = 3 }, b], "A")?.Handle != 3 ||
+            a.SameSource(b with { Handle = 1 }) || a.SameSource(a with { Orientation = 2 }) ||
+            a.SameSource(a with { Width = 1280 }) || a.SameSource(null))
+            throw new InvalidOperationException("Display changes were not isolated by identity and mode.");
+    }
+
     private static void RunWindowsChecks(SelfTestResults results)
     {
         ConfigSelfTest.WithOwnLogs(() =>
@@ -45,6 +62,7 @@ internal static class SmokeTest
             results.Check("Notification: supported styles and fallback", NotificationTypes);
             results.Check("Tray menu: Windows theme selection and native fallback", TrayMenuTheme);
             WindowsMenuLifetime.Run(results);
+            results.Check("Monitor: automatic, explicit, unavailable and restored displays", MonitorSelection);
             results.Check("Export notification: custom sound path resolution", CustomSoundPath);
             results.Check("Folder picker: runs on an STA thread", FolderPickerApartment);
             results.Check("Update: waits for the clip being written", UpdateWaitsForExport);
