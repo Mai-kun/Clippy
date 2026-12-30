@@ -19,7 +19,7 @@ Most modern game recorders (Medal, Outplayed) are built on Electron: 300–500 M
 **Clippy attacks the problem from the systems side:**
 
 * 🚀 **Direct NVENC on Windows** — Clippy passes the desktop texture from `Windows.Graphics.Capture` to NVENC in GPU memory.
-* **Idle recording on Windows** — Direct NVENC targets 30 repeats per second after one second without new desktop frames. The first new frame restores normal pacing. [Measurements and limitations](docs/idle-v1.15.0.md)
+* **Idle recording on Windows** — After one second without new desktop frames, Direct NVENC targets half the selected rate (30 repeats per second at 60 FPS, 15 at 30 FPS). The first new frame restores normal pacing. [Earlier measurements at 60 FPS](docs/idle-v1.15.0.md)
 * **Audio levels on Windows** — Clippy uses SIMD when available to measure peak levels without modifying the audio samples. [CPU, audio and memory measurements](docs/cpu-audio-memory-optimization.md)
 * 📦 **Tiny footprint (~8 MB):** a fully native executable (Native AOT) with no .NET Runtime requirement. The release archive weighs about 4 MB.
 * 🧠 **Only RAM by default.** Clippy keeps replay history in memory without writing temporary video or audio files. Choose **Hybrid (RAM + SSD)** in the tray to use less RAM.
@@ -96,7 +96,9 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 | `WindowsMonitor` | `""` | Windows only. Empty or missing follows the primary display. The tray saves a specific monitor’s device interface path here. |
 | `VideoEncoder` | `nvenc_direct` | Encoder: `nvenc_direct` (0-copy VRAM) / `h264_nvenc` / `h264_qsv` (Intel) / `h264_amf` (AMD) / `libx264` (CPU). On Windows all but the first need ffmpeg, and the first is used when there is none. On Linux `libx264` is the CPU and every other value is NVENC |
 | `VideoCodec` | `hevc` | Video codec: `hevc` (H.265, ~2× more efficient) / `h264` |
-| `VideoBitrateMbps` | `6` | Target video bitrate in Mbps (2–50). The CPU encoder ignores it and keeps a constant quality |
+| `VideoFrameRate` | `60` | Recording target in FPS. Choose `30` or `60` |
+| `VideoResolution` | `native` | Output bounds. Choose `native`, `1080p`, `900p`, `720p` or `480p` |
+| `VideoBitrateMbps` | `6` | Hardware video target in Mbps (2–50). CPU encoding keeps CRF 20 |
 | `MaxClipsFolderSizeGB` | `0` | Disk quota for clips in GB. `0` = unlimited (10 / 20 / 30 / 50) |
 | `AudioEncoder` | `media_foundation` | Windows only. What encodes the sound: `media_foundation` (Windows' own AAC) / `ffmpeg` |
 | `AudioDevice` | `default` | Which system output to capture: `default` (follows the system) or an exact device name/ID from the tray **Audio Device** menu |
@@ -132,6 +134,25 @@ In Only RAM, `MaxBufferMemoryMB` limits the allocated video and audio packet buf
 Hybrid allows up to 16 MiB of pending video buffers and 1 MiB of audio, with at most 4,096 packets per track including the write in progress. After a replay disk error, Clippy waits for 30 seconds of recording before trying to write new packets. The history fills again without changing your storage setting.
 
 Total process memory also includes the encoders, up to 16 MiB of reusable packet buffers and temporary export data. Only RAM reads the selected packets directly during export. If capture evicts them before the save finishes, those buffers stay in memory until the export releases them. A stalled save can hold up to one additional replay limit of packet arrays. [Export memory measurements](docs/storage-export-optimization.md)
+
+### Video quality
+
+Open **Video Settings → Quality Preset** to set all three values together. A preset leaves your codec, encoder, monitor, audio, replay settings, hotkeys and clip folder alone. **Only RAM** remains the default.
+
+| Preset | Resolution | Frame rate | Hardware bitrate |
+|---|---|---:|---:|
+| Performance | 720p | 30 FPS | 3 Mbps |
+| Balanced (default) | Native | 60 FPS | 6 Mbps |
+| Quality | Native | 60 FPS | 12 Mbps |
+| Custom | Last manual combination | | |
+
+You can change **Resolution**, **Frame Rate** or **Video Bitrate** separately. An exact match selects the corresponding preset automatically. Other combinations show **Custom**. When you leave Custom through the tray, Clippy remembers one combination in `LastCustomVideo`. Custom becomes available once you have used a manual combination. Upgrading keeps your existing bitrate. Missing resolution and frame rate settings mean Native and 60 FPS.
+
+Save any replay you want to keep before switching. **Windows** marks saved changes with **(after Restart)**. Choose **Restart** once to apply them and start a fresh history. **Linux** restarts the video pipeline when you apply a change, or uses the settings when you resume. A change to frame rate or output size starts new video history. Exports that already own a snapshot can finish.
+
+**Native** keeps the capture size, rounded down to even dimensions when needed. The other options fit the full picture within 1920×1080, 1600×900, 1280×720 or 854×480. Portrait sources use the same bounds rotated. Clippy keeps the aspect ratio within even-pixel rounding and never enlarges a smaller source. For example, 2560×1080 at 720p gives 1280×540. Actual frame timing depends on desktop activity and encoder load. Lowering FPS reduces the number of frames processed.
+
+Windows scales on the GPU with D3D11. If scaling is unavailable, choose Native and restart. On Linux, resizing PipeWire video requires GStreamer with `videoscale`. The in-process CUDA path handles unchanged dimensions. Direct X11 capture can also resize through FFmpeg. CPU encoding uses CRF 20, so Balanced and Quality produce the same CPU settings. Actual bitrate and clip size vary with content.
 
 ### HEVC (H.265) codec efficiency
 
@@ -184,7 +205,10 @@ Use **Replay Settings** for durations and storage, **Video Settings** and **Audi
 | **Short Clip Duration** | short clip length: 15 / 30 / 60 seconds |
 | **Long Clip Duration** | long clip length: 1 / 2 / 3 / 5 minutes |
 | **Buffer Storage** | choose **Only RAM (Default)** or **Hybrid (RAM + SSD)**, then select **Restart** |
-| **Video Bitrate** | bitrate: 2 to 50 Mbps; every row says how large a minute of clip gets |
+| **Quality Preset** | apply Performance, Balanced or Quality, or restore Custom |
+| **Resolution** | keep Native or fit the picture within the selected bounds |
+| **Frame Rate** | target 30 or 60 FPS |
+| **Video Bitrate** | target 2 to 50 Mbps on hardware. Each row estimates the size of one minute of video |
 | **Video Encoder** | encoder. Windows: `nvenc_direct` (0-copy VRAM), `h264_nvenc` or `libx264`. Linux: NVENC or the CPU. A row that needs ffmpeg is grey until there is one |
 | **Video Codec** | codec: `HEVC (H.265)` or `H.264` |
 | **Short Clip Hotkey** | independent hotkey (F1–F12, NumPad 0–9) |
@@ -200,7 +224,7 @@ Use **Replay Settings** for durations and storage, **Video Settings** and **Audi
 | **Restart** | soft-restart Clippy |
 | **Exit** | quit safely |
 
-Most settings apply immediately. **Buffer Storage** requires **Restart** on both platforms. On Windows a new bitrate, codec or encoder also requires **Restart**. Clippy saves changes to `config.json` automatically and keeps your comments and manual edits. If the file has a mistake that makes it unreadable, Clippy says so, runs on the defaults, and keeps your file as `config.json.bad` before writing a new one. A single value that cannot be used is reported at startup and its default is used until you correct it.
+Most settings apply immediately. **Buffer Storage** requires **Restart** on both platforms. On Windows a new resolution, frame rate, bitrate, codec or encoder also requires **Restart**. Clippy saves changes to `config.json` automatically and keeps your comments and manual edits. If the file has a mistake that makes it unreadable, Clippy says so, runs on the defaults, and keeps your file as `config.json.bad` before writing a new one. A single value that cannot be used is reported at startup and its default is used until you correct it.
 
 ---
 
