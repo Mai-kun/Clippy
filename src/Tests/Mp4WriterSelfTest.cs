@@ -18,6 +18,10 @@ internal static class Mp4WriterSelfTest
         results.Check("mp4: preflight uses the exact two-track file plus reserve and permits retry", ClipFreeSpace);
         results.Check("mp4: a clip past 4 GB or 71 minutes is refused, not broken", RefusesWhatDoesNotFit);
         results.Check("mp4: both tracks survive in one file", BothTracksSurvive);
+        results.Check("mp4: independent AAC tracks keep their formats, payloads and clocks",
+            () => SeparateTracks(system: true, microphone: true));
+        results.Check("mp4: absent sources leave no empty or hidden audio tracks",
+            () => SeparateTracks(true, false) ?? SeparateTracks(false, true) ?? SeparateTracks(false, false));
         results.Check("mp4: audio PTS match the capture clock", AudioPtsMatch);
         results.Check("mp4: audio mutation check (halved timestamps must fail)", AudioMutationIsCaught);
         results.Check("mp4: both tracks share one zero when video starts late", SharedZeroVideoLate);
@@ -365,6 +369,75 @@ internal static class Mp4WriterSelfTest
         Console.WriteLine($"       video {videoPackets.Count} packets, audio {audioPackets.Count} packets, " +
                           $"durations v={ReadDuration(path, "v:0"):F3}s a={ReadDuration(path, "a:0"):F3}s");
         return null;
+    }
+
+    private static string? SeparateTracks(bool system, bool microphone)
+    {
+        var root = AppContext.BaseDirectory;
+        var (sps, pps, samples) = SplitStream(File.ReadAllBytes(Path.Combine(root, "mp4-selftest-frames.bin")));
+        var writer = new Mp4Writer { SeparateAudioTracks = true };
+        writer.SetParameterSets(sps, pps);
+        writer.SetDimensions(1920, 1080);
+        foreach (var (nals, t) in samples)
+            writer.AddVideoSample(nals, t, IsIdrUnit(nals));
+
+        // Different rates, layouts and counts expose accidentally shared esds, stts and chunk tables.
+        var tracks = new List<(string Name, int Rate, int Channels, List<byte[]> Frames)>();
+        if (system)
+            tracks.Add(("System Audio", 44100, 1, SplitAdts(File.ReadAllBytes(Path.Combine(root, "mp4-selftest-audio.aac")))));
+        if (microphone)
+            tracks.Add(("Microphone", 48000, 2, Enumerable.Repeat(Convert.FromHexString("FFF14C80011FFC211004608C1C"), 110).ToList()));
+        foreach (var (name, rate, _, frames) in tracks)
+            for (int i = 0; i < frames.Count; i++)
+                writer.AddAudioSample(frames[i], i * 1024.0 / rate, microphone: name == "Microphone");
+        if (writer.AudioSampleRate != (system ? 44100 : microphone ? 48000 : 0))
+            return "the first available sound track has the wrong sample rate";
+
+        var path = Path.Combine(Path.GetTempPath(), $"clippy-tracks-{Guid.NewGuid():N}.mp4");
+        try
+        {
+            writer.BuildToFile(path);
+            var bytes = File.ReadAllBytes(path);
+            if (Mp4BoxWalker.Check(bytes) is { } problem)
+                return problem;
+            using var probe = System.Text.Json.JsonDocument.Parse(RunProbe(["-v", "error", "-show_entries",
+                "stream=id,codec_name,sample_rate,channels,duration_ts:stream_tags=handler_name:stream_disposition=default:packet=stream_index,pts,dts,pos,size",
+                "-of", "json", path]));
+            var streams = probe.RootElement.GetProperty("streams");
+            if (streams.GetArrayLength() != tracks.Count + 1 || streams[0].GetProperty("id").GetString() != "0x1")
+                return "wrong stream count or video track id";
+            var packets = probe.RootElement.GetProperty("packets").EnumerateArray().ToLookup(p => p.GetProperty("stream_index").GetInt32());
+            if (packets[0].Count() != samples.Count)
+                return "video samples were lost during interleaving";
+            for (int i = 0; i < tracks.Count; i++)
+            {
+                var (name, rate, channels, frames) = tracks[i];
+                var stream = streams[i + 1];
+                if (stream.GetProperty("id").GetString() != $"0x{i + 2}" ||
+                    stream.GetProperty("tags").GetProperty("handler_name").GetString() != name ||
+                    stream.GetProperty("disposition").GetProperty("default").GetInt32() != (i == 0 ? 1 : 0) ||
+                    stream.GetProperty("codec_name").GetString() != "aac" ||
+                    stream.GetProperty("sample_rate").GetString() != rate.ToString() ||
+                    stream.GetProperty("channels").GetInt32() != channels ||
+                    Math.Abs(stream.GetProperty("duration_ts").GetInt64() - frames.Count * 1024e6 / rate) > 1)
+                    return $"incorrect {name} format, duration or default selection";
+                int index = 0;
+                foreach (var packet in packets[i + 1])
+                {
+                    var pts = (long)Math.Round(index * 1024e6 / rate);
+                    var position = int.Parse(packet.GetProperty("pos").GetString()!);
+                    var size = int.Parse(packet.GetProperty("size").GetString()!);
+                    if (packet.GetProperty("pts").GetInt64() != pts || packet.GetProperty("dts").GetInt64() != pts ||
+                        !bytes.AsSpan(position, size).SequenceEqual(frames[index].AsSpan(7)))
+                        return $"{name} packet {index} moved or changed";
+                    index++;
+                }
+                if (index != frames.Count)
+                    return $"missing {name} packets";
+            }
+            return null;
+        }
+        finally { File.Delete(path); }
     }
 
     private static string? AudioPtsMatch()

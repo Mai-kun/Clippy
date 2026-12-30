@@ -30,26 +30,36 @@ internal sealed partial class Mp4Writer
     /// <summary>True once a VPS has been supplied: HEVC writes hvc1/hvcC, H.264 writes avc1/avcC.</summary>
     private bool hevc;
 
-    private readonly List<byte[]> audioSamples = [];
-    private readonly List<ulong> audioTimes = [];
-    private byte[]? audioSpecificConfig;
-    private int audioSampleRate;
-    private int audioChannels;
+    private sealed class AudioTrack
+    {
+        public readonly List<byte[]> Samples = [];
+        public readonly List<ulong> Times = [];
+        public byte[]? Config;
+        public int SampleRate;
+        public int Channels;
+        public uint FrameDuration => SampleRate == 0 ? 0 : (uint)Math.Round(1024.0 * Timescale / SampleRate);
+        public ulong End => Times.Count == 0 ? 0 : Times[^1] + FrameDuration;
+    }
+
+    private readonly AudioTrack audio = new();
+    private AudioTrack? mic;
+    public bool SeparateAudioTracks { get; set; }
 
     public int Width { get; private set; }
 
     public int Height { get; private set; }
 
-    public int AudioSampleRate => audioSampleRate;
+    public int AudioSampleRate => audio.Samples.Count > 0 ? audio.SampleRate : mic?.SampleRate ?? 0;
+    public double AudioEndSeconds => Math.Max(audio.End, mic?.End ?? 0) / (double)Timescale;
 
-    public int SampleCount => samples.Count + audioSamples.Count;
+    public int SampleCount => samples.Count + audio.Samples.Count + (mic?.Samples.Count ?? 0);
 
     /// <summary>
     /// Adds one AAC sample from a complete ADTS frame. The 7-byte ADTS header is stripped: mp4a
     /// carries raw AAC plus a single AudioSpecificConfig, and keeping the per-frame header would make
     /// every sample a second, redundant copy of that configuration.
     /// </summary>
-    public void AddAudioSample(ReadOnlySpan<byte> adtsFrame, double captureSeconds)
+    public void AddAudioSample(ReadOnlySpan<byte> adtsFrame, double captureSeconds, bool microphone = false)
     {
         if (adtsFrame.Length < 7)
             throw new ArgumentException("ADTS frame is shorter than its header", nameof(adtsFrame));
@@ -72,12 +82,21 @@ internal sealed partial class Mp4Writer
         // ADTS stores the audio object type MINUS ONE in its two profile bits, AudioSpecificConfig
         // stores the type itself: AAC-LC is 1 there and 2 here. Copying the bits across declares
         // AAC Main, which Windows' own decoder refuses.
-        audioSpecificConfig ??= [.. AudioSpecificConfig(profile + 1, frequencyIndex, channelConfig)];
-        audioSampleRate = SampleRateForIndex(frequencyIndex);
-        audioChannels = channelConfig;
+        if (microphone && !SeparateAudioTracks)
+            throw new InvalidOperationException("A mixed clip cannot have a microphone track.");
+        var track = microphone ? (mic ??= new AudioTrack()) : audio;
+        var rate = SampleRateForIndex(frequencyIndex);
+        if (track.Config is null)
+        {
+            track.Config = AudioSpecificConfig(profile + 1, frequencyIndex, channelConfig);
+            track.SampleRate = rate;
+            track.Channels = channelConfig;
+        }
+        else if (track.SampleRate != rate || track.Channels != channelConfig || track.Config[0] >> 3 != profile + 1)
+            throw new InvalidDataException("AAC format changed within one track.");
 
-        audioSamples.Add(adtsFrame[7..].ToArray());
-        audioTimes.Add(Microseconds(captureSeconds));
+        track.Samples.Add(adtsFrame[7..].ToArray());
+        track.Times.Add(Microseconds(captureSeconds));
     }
 
     /// <summary>Sample rate an ADTS frame declares in its header.</summary>
@@ -195,25 +214,28 @@ internal sealed partial class Mp4Writer
 
     private void BuildTo(Stream output)
     {
-        if (samples.Count == 0 && audioSamples.Count == 0)
+        if (SampleCount == 0)
             throw new InvalidOperationException("Cannot build an MP4 with no samples.");
 
         // avc1 and hvc1 put the length of each NAL unit in front of it, in four bytes.
         var videoSizes = samples.ConvertAll(nals => nals.Sum(nal => checked(4 + nal.Length)));
-        var audioSizes = audioSamples.ConvertAll(frame => frame.Length);
+        var audioSizes = audio.Samples.ConvertAll(frame => frame.Length);
+        var micSizes = mic?.Samples.ConvertAll(frame => frame.Length);
 
-        // Each track is one chunk: all of the video, then all of the audio.
         var ftyp = BuildFtyp();
         var videoOffset = checked(ftyp.Length + 8L); // behind the header of mdat
-        var audioOffset = checked(videoOffset + videoSizes.Sum(size => (long)size));
-        var end = checked(audioOffset + audioSizes.Sum(size => (long)size));
+        var end = checked(videoOffset + videoSizes.Sum(size => (long)size) +
+            audioSizes.Sum(size => (long)size) + (micSizes?.Sum(size => (long)size) ?? 0));
+        var duration = Math.Max(VideoDuration,
+            SeparateAudioTracks ? Math.Max(audio.End, mic?.End ?? 0) : DurationOf(audio.Times));
 
         // Offsets and durations have 32 bits in the boxes written here, which is 4 GB and 71 minutes.
         // Beyond that they would wrap, and the file would be broken without anyone being told.
-        if (end > uint.MaxValue || Math.Max(DurationOf(timesMicroseconds), DurationOf(audioTimes)) > uint.MaxValue)
+        if (end > uint.MaxValue || duration > uint.MaxValue)
             throw new InvalidOperationException("The clip is larger than 4 GB or longer than 70 minutes. Choose a shorter one or a lower bitrate.");
 
-        var moov = BuildMoov(videoSizes, (uint)videoOffset, audioSizes, (uint)audioOffset);
+        var chunks = PlanChunks((uint)videoOffset, videoSizes, audioSizes, micSizes);
+        var moov = BuildMoov(videoSizes, audioSizes, micSizes, chunks, (uint)duration);
         if (output is FileStream file)
         {
             var required = checked(end + moov.LongLength + SpaceReserve);
@@ -224,7 +246,7 @@ internal sealed partial class Mp4Writer
         }
 
         output.Write(ftyp);
-        WriteMdat(output, (uint)(end - ftyp.Length));
+        WriteMdat(output, (uint)(end - ftyp.Length), chunks);
         output.Write(moov);
     }
 
@@ -282,21 +304,56 @@ internal sealed partial class Mp4Writer
         return ms.ToArray();
     }
 
-    private void WriteMdat(Stream output, uint boxSize)
+    private readonly record struct Chunk(AudioTrack? Audio, int First, int Count, uint Offset);
+
+    // Keep the original one-chunk-per-track layout for mixed clips. For separate AAC streams
+    // interleave one second at a time, using the very same plan for mdat, stco and stsc.
+    private List<Chunk> PlanChunks(uint offset, List<int> videoSizes, List<int> audioSizes, List<int>? micSizes)
+    {
+        var chunks = new List<Chunk>();
+        int v = 0, a = 0, m = 0;
+        while (v < samples.Count || a < audioSizes.Count || m < (micSizes?.Count ?? 0))
+        {
+            var first = Math.Min(Next(timesMicroseconds, v), Math.Min(Next(audio.Times, a), Next(mic?.Times, m)));
+            var second = SeparateAudioTracks ? first / Timescale : ulong.MaxValue;
+            Append(null, timesMicroseconds, videoSizes, ref v, second);
+            Append(audio, audio.Times, audioSizes, ref a, second);
+            if (mic is not null)
+                Append(mic, mic.Times, micSizes!, ref m, second);
+        }
+        return chunks;
+
+        static ulong Next(List<ulong>? times, int i) => times != null && i < times.Count ? times[i] : ulong.MaxValue;
+
+        void Append(AudioTrack? track, List<ulong> times, List<int> sizes, ref int index, ulong second)
+        {
+            var start = index;
+            var position = offset;
+            while (index < sizes.Count && times[index] / Timescale <= second)
+                offset += (uint)sizes[index++];
+            if (index > start)
+                chunks.Add(new Chunk(track, start, index - start, position));
+        }
+    }
+
+    private void WriteMdat(Stream output, uint boxSize, List<Chunk> chunks)
     {
         W32(output, boxSize);
         output.Write("mdat"u8);
-        foreach (var nals in samples)
+        foreach (var chunk in chunks)
         {
-            foreach (var nal in nals)
+            for (int i = chunk.First; i < chunk.First + chunk.Count; i++)
             {
-                W32(output, (uint)nal.Length);
-                output.Write(nal.Span);
+                if (chunk.Audio is { } track)
+                    output.Write(track.Samples[i]);
+                else
+                    foreach (var nal in samples[i])
+                    {
+                        W32(output, (uint)nal.Length);
+                        output.Write(nal.Span);
+                    }
             }
         }
-
-        foreach (var frame in audioSamples)
-            output.Write(frame);
     }
 
     private static readonly uint[] Matrix =
@@ -304,27 +361,25 @@ internal sealed partial class Mp4Writer
         0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000,
     ];
 
-    private byte[] BuildMoov(List<int> videoSizes, uint videoOffset, List<int> audioSizes, uint audioOffset)
+    private byte[] BuildMoov(List<int> videoSizes, List<int> audioSizes, List<int>? micSizes,
+        List<Chunk> chunks, uint duration)
     {
-        var hasAudio = audioSamples.Count > 0;
-        var videoDuration = DurationOf(timesMicroseconds);
-        var audioDuration = DurationOf(audioTimes);
-        // The movie duration is the longer of the two: the tracks themselves keep their own lengths.
-        var duration = Math.Max(videoDuration, audioDuration);
+        var hasAudio = audioSizes.Count > 0;
+        var hasMic = micSizes is { Count: > 0 };
 
         var mvhd = FullBox("mvhd", 0, 0, mvhd =>
         {
             W32(mvhd, 0);            // creation time
             W32(mvhd, 0);            // modification time
             W32(mvhd, Timescale);
-            W32(mvhd, (uint)duration);
+            W32(mvhd, duration);
             W32(mvhd, 0x00010000);    // rate 1.0
             W16(mvhd, 0x0100);        // volume
             mvhd.Write(new byte[10]);                                   // reserved
             foreach (var m in Matrix)
                 W32(mvhd, m);
             mvhd.Write(new byte[24]);                                   // pre_defined
-            W32(mvhd, hasAudio ? 3u : 2u); // next track id
+            W32(mvhd, 2u + (hasAudio ? 1u : 0u) + (hasMic ? 1u : 0u));
         });
 
         using var moov = new MemoryStream();
@@ -333,25 +388,36 @@ internal sealed partial class Mp4Writer
             body.Write(mvhd);
             if (samples.Count > 0)
             {
-                body.Write(BuildTrak(1u, videoDuration, isVideo: true,
-                    BuildStbl(videoSizes, timesMicroseconds, videoOffset, BuildStsd, keyframeNumbers)));
+                body.Write(BuildTrak(1u, VideoDuration, "VideoHandler",
+                    BuildStbl(videoSizes, timesMicroseconds, chunks.FindAll(c => c.Audio is null), BuildStsd, keyframeNumbers)));
             }
 
             if (hasAudio)
-            {
-                body.Write(BuildTrak(2u, audioDuration, isVideo: false,
-                    BuildStbl(audioSizes, audioTimes, audioOffset, BuildAudioStsd)));
-            }
+                body.Write(AudioTrak(2, audio, audioSizes, SeparateAudioTracks ? "System Audio" : "SoundHandler"));
+            if (hasMic)
+                body.Write(AudioTrak(hasAudio ? 3u : 2u, mic!, micSizes!, "Microphone"));
         });
         return moov.ToArray();
+
+        byte[] AudioTrak(uint id, AudioTrack track, List<int> sizes, string name) =>
+            BuildTrak(id, SeparateAudioTracks ? track.End : DurationOf(track.Times), name,
+                BuildStbl(sizes, track.Times, chunks.FindAll(c => c.Audio == track),
+                    () => BuildAudioStsd(track), frameDuration: SeparateAudioTracks ? track.FrameDuration : null));
     }
 
     private static ulong DurationOf(List<ulong> times) =>
         times.Count < 2 ? 0 : times[^1] - times[0];
 
-    private byte[] BuildTrak(uint trackId, ulong duration, bool isVideo, byte[] stbl)
+    // Separate clips include each final sample in the movie and track durations, matching stts.
+    // Preserve the established mixed timeline.
+    private ulong VideoDuration => DurationOf(timesMicroseconds) +
+        (SeparateAudioTracks && timesMicroseconds.Count != 0 ? LastDelta(timesMicroseconds) : 0u);
+
+    private byte[] BuildTrak(uint trackId, ulong duration, string handler, byte[] stbl)
     {
-        var tkhd = FullBox("tkhd", 0, 0x000007, tkhd => // enabled, in movie, in preview
+        var isVideo = trackId == 1;
+        // The first present sound track is the default. Keep the second selectable in the same alternate group.
+        var tkhd = FullBox("tkhd", 0, trackId == 3 ? 6 : 7, tkhd =>
         {
             W32(tkhd, 0);
             W32(tkhd, 0);
@@ -360,7 +426,7 @@ internal sealed partial class Mp4Writer
             W32(tkhd, (uint)duration);
             tkhd.Write(new byte[8]);                                     // reserved
             W16(tkhd, 0);              // layer
-            W16(tkhd, 0);              // alternate group
+            W16(tkhd, !isVideo && SeparateAudioTracks ? (ushort)1 : (ushort)0);
             W16(tkhd, isVideo ? (ushort)0 : (ushort)0x0100);
             W16(tkhd, 0);              // reserved
             foreach (var m in Matrix)
@@ -384,7 +450,7 @@ internal sealed partial class Mp4Writer
             W32(hdlr, 0);
             hdlr.Write(isVideo ? "vide"u8 : "soun"u8);
             hdlr.Write(new byte[12]);
-            hdlr.Write(isVideo ? "VideoHandler"u8 : "SoundHandler"u8);
+            hdlr.Write(System.Text.Encoding.ASCII.GetBytes(handler));
             hdlr.WriteByte(0);
         });
 
@@ -441,15 +507,15 @@ internal sealed partial class Mp4Writer
         return trak.ToArray();
     }
 
-    private byte[] BuildStbl(List<int> sampleSizes, List<ulong> trackTimes, uint chunkOffset, Func<byte[]> stsd,
-        List<uint>? syncSamples = null)
+    private byte[] BuildStbl(List<int> sampleSizes, List<ulong> trackTimes, List<Chunk> chunks, Func<byte[]> stsd,
+        List<uint>? syncSamples = null, uint? frameDuration = null)
     {
         // stts: durations come from the deltas between neighbouring capture times, so a variable
         // frame rate is stored exactly. Run-length encoded, as the format requires.
         var durations = new List<(uint Count, uint Delta)>();
         for (var i = 0; i < sampleSizes.Count; i++)
         {
-            var next = i + 1 < trackTimes.Count ? trackTimes[i + 1] : trackTimes[i] + LastDelta(trackTimes);
+            var next = i + 1 < trackTimes.Count ? trackTimes[i + 1] : trackTimes[i] + (frameDuration ?? LastDelta(trackTimes));
             var delta = (uint)Math.Max(1, next - trackTimes[i]);
             if (durations.Count > 0 && durations[^1].Delta == delta)
                 durations[^1] = (durations[^1].Count + 1, delta);
@@ -475,21 +541,23 @@ internal sealed partial class Mp4Writer
                 W32(stsz, (uint)size);
         });
 
-        // stsc: one entry describing the single chunk that holds every sample. samples_per_chunk must
-        // be the full sample count: with 1 here the file described exactly one packet and ffprobe read
-        // one packet out of ninety, because samples_per_chunk says how many samples each chunk holds.
+        // stsc indexes this track's own chunks, even when other tracks are interleaved in mdat.
         var stsc = FullBox("stsc", 0, 0, stsc =>
         {
-            W32(stsc, 1);
-            W32(stsc, 1);                            // first_chunk
-            W32(stsc, (uint)sampleSizes.Count);     // samples_per_chunk
-            W32(stsc, 1);                            // sample_description_index
+            W32(stsc, (uint)chunks.Count);
+            for (int i = 0; i < chunks.Count; i++)
+            {
+                W32(stsc, (uint)i + 1);
+                W32(stsc, (uint)chunks[i].Count);
+                W32(stsc, 1);
+            }
         });
 
         var stco = FullBox("stco", 0, 0, stco =>
         {
-            W32(stco, 1);
-            W32(stco, chunkOffset);
+            W32(stco, (uint)chunks.Count);
+            foreach (var chunk in chunks)
+                W32(stco, chunk.Offset);
         });
 
         using var stbl = new MemoryStream();
@@ -661,9 +729,9 @@ internal sealed partial class Mp4Writer
     /// bits per byte, high bit set on all but the last). That is a different length encoding from the
     /// 4-byte size+type used everywhere else, which is why Mp4BoxWalker needs its own branch for esds.
     /// </summary>
-    private byte[] BuildEsds()
+    private static byte[] BuildEsds(AudioTrack track)
     {
-        var config = audioSpecificConfig ?? throw new InvalidOperationException("No audio sample was added.");
+        var config = track.Config ?? throw new InvalidOperationException("No audio sample was added.");
 
         var decoderSpecific = Descriptor(0x05, d => d.Write(config));
         var decoderConfig = Descriptor(0x04, d =>
@@ -713,7 +781,7 @@ internal sealed partial class Mp4Writer
         return result.ToArray();
     }
 
-    private byte[] BuildAudioStsd()
+    private static byte[] BuildAudioStsd(AudioTrack track)
     {
         // AudioSampleEntry, matched field by field against a real ffmpeg-produced m4a:
         //   6 reserved | 2 data_reference_index | 8 reserved | 2 channelcount (+24) | 2 samplesize
@@ -724,14 +792,14 @@ internal sealed partial class Mp4Writer
         mp4a.Write(new byte[6]);                            // reserved[6]
         W16(mp4a, 1);                                      // data_reference_index
         mp4a.Write(new byte[8]);                            // reserved[2] as two uint32
-        W16(mp4a, (ushort)audioChannels);                   // channelcount, box offset 24
+        W16(mp4a, (ushort)track.Channels);                  // channelcount, box offset 24
         W16(mp4a, 16);                                     // samplesize, 26
         W16(mp4a, 0);                                      // pre_defined, 28
         W16(mp4a, 0);                                      // reserved, 30
-        W32(mp4a, (uint)(audioSampleRate << 16));           // samplerate 16.16, 32
+        W32(mp4a, (uint)(track.SampleRate << 16));          // samplerate 16.16, 32
         // Already a complete box. Wrapping it in a second esds hid the descriptors from every reader,
         // which then had to guess the AAC configuration.
-        mp4a.Write(BuildEsds());
+        mp4a.Write(BuildEsds(track));
 
         using var entry = new MemoryStream();
         WriteBox(entry, "mp4a", body => body.Write(mp4a.ToArray()));
