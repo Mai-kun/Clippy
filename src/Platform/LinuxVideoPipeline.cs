@@ -33,13 +33,34 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     public byte[]? Vps { get; private set; }
 
     /// <summary>
-    /// The size of the recorded pictures, which the stream itself knows best. Until it has begun, what
-    /// the desktop says about the screen: on a scaled one that is less than its pixels.
+    /// The size of the recorded pictures. Prefer the actual SPS to the configured output size.
     /// </summary>
-    public int Width => pictureSize?.Width ?? sourceWidth;
-    public int Height => pictureSize?.Height ?? sourceHeight;
+    public int Width => pictureSize?.Width ?? outputWidth;
+    public int Height => pictureSize?.Height ?? outputHeight;
     private (int Width, int Height)? pictureSize;
     private int sourceWidth, sourceHeight;
+    private int outputWidth, outputHeight;
+    private bool Resize => sourceWidth != outputWidth || sourceHeight != outputHeight;
+
+    // The supervisor retries independently of the tray. Retain the complete settings of
+    // this pipeline even if a preset is being saved as a child process exits.
+    private void ConfigureVideo(ClippyConfig config)
+    {
+        startConfig = new ClippyConfig
+        {
+            VideoCodec = config.VideoCodec, VideoEncoder = config.VideoEncoder,
+            VideoBitrateMbps = config.VideoBitrateMbps, VideoFrameRate = config.VideoFrameRate,
+            VideoResolution = config.VideoResolution,
+        };
+        IsHevc = startConfig.UseHevc;
+        Framerate = startConfig.VideoFrameRate;
+    }
+
+    private void SetSize(int width, int height)
+    {
+        (outputWidth, outputHeight) = VideoSize.Fit(width, height, startConfig.VideoResolution);
+        (sourceWidth, sourceHeight) = (width, height);
+    }
 
     public int Framerate { get; private set; } = 60;
     private string RateCaps => $"video/x-raw,framerate={Framerate}/1";
@@ -163,13 +184,15 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     {
         startFd = pipeWireFd;
         startNode = nodeId;
-        startConfig = config;
+        ConfigureVideo(config);
         startLogDirectory = logDirectory;
         history = videoHistory;
-        IsHevc = config.UseHevc;
-        sourceWidth = width;
-        sourceHeight = height;
-        Framerate = config.VideoFrameRate;
+        if (width < 2 || height < 2)
+        {
+            Console.WriteLine($"Video: invalid portal source size {width}x{height}.");
+            return false;
+        }
+        SetSize(width, height);
 
         // The inherited descriptor must not be closed on exec, or the gst child would inherit a
         // number pointing at nothing. Received without MSG_CMSG_CLOEXEC it is already clear; this
@@ -187,23 +210,16 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// </summary>
     public bool StartDirect(ClippyConfig config, string? logDirectory, LinuxVideoHistory videoHistory)
     {
-        var (width, height) = ProbeScreenSize();
-        sourceWidth = width;
-        sourceHeight = height;
-        Framerate = config.VideoFrameRate;
-        IsHevc = config.UseHevc;
+        ConfigureVideo(config);
         directCapture = true;
-        startConfig = config;
         startLogDirectory = logDirectory;
         history = videoHistory;
-        Console.WriteLine($"Video: no screen from the portal; capturing display {DirectDisplay} directly at {width}x{height}.");
         return supervisor.Start();
     }
 
     /// <summary>
     /// The X screen's size, from xrandr's "current W x H" summary line and xdpyinfo's
-    /// "dimensions:" as the second opinion. 1920x1080 is the last resort a dead probe leaves;
-    /// a wrong guess shows up as a stretched or cropped clip, not as a failure.
+    /// "dimensions:" as the second opinion.
     /// </summary>
     private static (int Width, int Height) ProbeScreenSize()
     {
@@ -222,8 +238,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 width > 0 && height > 0)
                 return (width, height);
         }
-        Console.WriteLine("Video: could not probe the screen size (xrandr/xdpyinfo); assuming 1920x1080.");
-        return (1920, 1080);
+        return default;
     }
 
     /// <summary>
@@ -235,6 +250,23 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     {
         var pipeWireFd = startFd;
         var config = startConfig;
+        if (directCapture)
+        {
+            // A mode change may have killed the last pipeline. Recompute the bounds on retry.
+            var (width, height) = ProbeScreenSize();
+            if (width < 2 || height < 2)
+            {
+                if (config.VideoResolution != "native")
+                {
+                    Console.WriteLine($"Video: cannot fit {config.VideoResolution} without an X11 size from xrandr or xdpyinfo.");
+                    return false;
+                }
+                Console.WriteLine("Video: could not probe the screen size (xrandr/xdpyinfo); assuming 1920x1080.");
+                (width, height) = (1920, 1080);
+            }
+            SetSize(width, height);
+            Console.WriteLine($"Video: capturing display {DirectDisplay} directly at {width}x{height}.");
+        }
 
         // The third restart without a picture counts as well: the connection can be alive while the
         // stream behind it is gone, which is how a restarted compositor looks from here.
@@ -249,7 +281,11 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
         // Path 0: native in-process capture + CUDA NVENC encoding via libclippy_linux.so.
         var nvencElement = DesiredNvencElement(config);
-        if (!directCapture && nvencElement is not null && LinuxNativeBridge.IsAvailable)
+        // The native bridge requires a 1:1 mapping. Reduce pixels in the existing gst
+        // pipelines instead, before cudaupload or the FIFO, never in the managed drain.
+        if (Resize)
+            Console.WriteLine($"Video: scaling {sourceWidth}x{sourceHeight} to {outputWidth}x{outputHeight} with GStreamer videoscale or direct X11 FFmpeg.");
+        if (!directCapture && !Resize && nvencElement is not null && LinuxNativeBridge.IsAvailable)
         {
             if (StartNativePipeline(pipeWireFd, config))
                 return true;
@@ -273,7 +309,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                     return false;
                 if (!gst.HasExited)
                 {
-                    Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [{nvencElement}] at " +
+                    Console.WriteLine($"Video: encoding {outputWidth}x{outputHeight} [{nvencElement}] at " +
                         $"{config.VideoBitrateMbps} Mbit/s in a single gst process, GOP 1 s, no B-frames, " +
                         $"codec {(IsHevc ? "HEVC" : "H.264")}.");
                     return true;
@@ -293,11 +329,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         // The encoder is settled before gst starts. An ffmpeg that opens the FIFO and then gives up
         // on its encoder takes gst down with a broken pipe, and the next ffmpeg would wait forever
         // for somebody to open the other end.
-        //
-        // The size it is given has to be even for 4:2:0. The portal reports the size on the desktop,
-        // and there a 2560x1440 screen at 150 % is 1707 wide.
-        sourceWidth &= ~1;
-        sourceHeight &= ~1;
         var encoderName = DesiredFfmpegEncoder(config);
         if (!FfmpegArguments.IsSoftware(encoderName) && !FfmpegCanEncode(encoderName, config.VideoBitrateMbps))
         {
@@ -313,7 +344,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             : StartGstCapture(pipeWireFd, startNode, fifo);
         if (gst is null || gst.HasExited)
         {
-            Console.WriteLine("Video: gst-launch could not be started -- is gst-launch-1.0 installed?");
+            Console.WriteLine(Resize
+                ? $"Video: could not start scaling to {outputWidth}x{outputHeight}. Check gst-launch-1.0 and videoscale."
+                : "Video: gst-launch could not be started -- is gst-launch-1.0 installed?");
             gst?.Dispose();
             gst = null;
             // Path 3, direct mode only: no gst at all, ffmpeg reads the X display itself and
@@ -329,10 +362,12 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             return false;
         if (gst.HasExited)
         {
-            Console.WriteLine("Video: gst exited immediately -- the portal stream is dead. Last stderr:");
+            Console.WriteLine("Video: gst exited immediately. Last stderr:");
             while (fallbackStderr.TryDequeue(out var line))
                 Console.WriteLine($"  {line}");
-            return false;
+            gst.Dispose();
+            gst = null;
+            return directCapture && StartFfmpegX11Grab(encoderName, config);
         }
         Console.WriteLine($"Video: capture {sourceWidth}x{sourceHeight} at {Framerate:F0} fps via pipewiresrc fd={pipeWireFd}.");
 
@@ -340,7 +375,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         if (ffmpeg is null)
             return false;
 
-        Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [{encoderName}] at {config.VideoBitrateMbps} Mbit/s, " +
+        Console.WriteLine($"Video: encoding {outputWidth}x{outputHeight} [{encoderName}] at {config.VideoBitrateMbps} Mbit/s, " +
             $"GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
         StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         return true;
@@ -363,7 +398,8 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         foreach (var argument in new[]
         {
             "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{sourceWidth}x{sourceHeight}", "-i", "/dev/zero",
+            "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{outputWidth}x{outputHeight}",
+            "-framerate", Framerate.ToString(CultureInfo.InvariantCulture), "-i", "/dev/zero",
             "-frames:v", "1",
         }
         .Concat(FfmpegArguments.Codec(encoderName, bitrateMbps))
@@ -548,17 +584,18 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (var argument in new[]
-        {
+        foreach (var argument in (string[])
+        [
             // path= (NOT target-object=): pipewiresrc treats a numeric target-object as a node
             // SERIAL, while the portal hands out node IDS -- and without a usable target the
             // stream dies with "target not found". keepalive-time resends the last frame on a
             // static screen, which is what keeps the ring fresh while nothing moves; do-timestamp
             // stamps buffers on arrival.
             "pipewiresrc", $"fd={pipeWireFd}", $"path={nodeId}", "keepalive-time=1000", "always-copy=false", "do-timestamp=true", "!",
-            "video/x-raw", "!", "videorate", "!", RateCaps, "!",
+            InputCaps, "!", "videorate", "!", RateCaps, "!",
             "queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream", "!",
-            // ALL-CUDA PATH: cudaupload DMAs the BGRx frame into VRAM and NVENC eats BGRx
+            .. HardwareScale,
+            // cudaupload DMAs the BGRx frame into VRAM and NVENC eats BGRx
             // directly (its CUDAMemory sink template lists BGRx/BGRA/RGBA) -- the colour
             // conversion to NV12 happens inside the encoder hardware, so videoconvert and its
             // ~57% of a CPU core are simply gone. No cudaconvert needed: nothing to convert.
@@ -566,7 +603,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             "bitrate=" + config.VideoBitrateMbps * 1000, GopSize, "bframes=0",
             "rc-mode=vbr", "zerolatency=true", "repeat-sequence-header=true", "!",
             parse, "config-interval=-1", "!", byteStreamCaps, "!", "fdsink", "fd=1",
-        })
+        ])
         {
             startInfo.ArgumentList.Add(argument);
         }
@@ -607,7 +644,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // variable one (0/1), and there max-rate limits nothing. max-duplication-time (20 ms)
             // keeps videorate from filling a slow stream up to the cap: each raw frame goes through
             // the FIFO, and a copy buys nothing.
-            "video/x-raw", "!", "videorate", "max-duplication-time=20000000", "!", RateCaps, "!",
+            InputCaps, "!", "videorate", "max-duplication-time=20000000", "!", RateCaps, "!",
             "videoscale", "!", "videoconvert", "!",
             RawCaps, "!", "filesink", $"location={fifo}",
         })
@@ -626,13 +663,26 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         }
     }
 
+    // Refuse to upscale a smaller source after a mode change. Renegotiation failure
+    // triggers a fresh X11 probe or portal session through the supervisor.
+    private string InputCaps => startConfig.VideoResolution == "native" ? "video/x-raw"
+        : directCapture ? $"video/x-raw,width={sourceWidth},height={sourceHeight}"
+        : $"video/x-raw,width=(int)[{outputWidth},{int.MaxValue}],height=(int)[{outputHeight},{int.MaxValue}]";
+
     /// <summary>
     /// What gst writes into the FIFO, and it has to be exactly what ffmpeg is told to expect: raw video
     /// carries no size. On a scaled desktop the stream has more pixels than the portal says, so the size
     /// is enforced here; where the two agree videoscale passes the frames through untouched. BGRx maps
     /// byte-for-byte onto ffmpeg's bgra rawvideo input.
     /// </summary>
-    private string RawCaps => $"video/x-raw,format=BGRx,width={sourceWidth},height={sourceHeight}";
+    private string RawCaps => $"video/x-raw,format=BGRx,width={outputWidth},height={outputHeight},pixel-aspect-ratio=1/1";
+
+    // Keep the 1:1 CUDA path untouched. For bounded portal captures the actual stream
+    // can be larger than its logical desktop size, so enforce the output caps even
+    // when the reported size already fits. videoscale passes matching frames through.
+    private string[] HardwareScale => Resize || (!directCapture && startConfig.VideoResolution != "native")
+        ? ["videoscale", "!", RawCaps, "!"]
+        : [];
 
     /// <summary>
     /// Direct mode, path 1: the whole capture+encode in ONE gst process, with ximagesrc reading
@@ -653,16 +703,17 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (var argument in new[]
-        {
+        foreach (var argument in (string[])
+        [
             "ximagesrc", $"display-name={DirectDisplay}", "use-damage=0", "show-pointer=true", "!",
-            "video/x-raw", "!", "videorate", "!", RateCaps, "!",
+            InputCaps, "!", "videorate", "!", RateCaps, "!",
             "queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream", "!",
+            .. HardwareScale,
             "cudaupload", "!", "video/x-raw(memory:CUDAMemory),format=BGRx", "!", encoderElement,
             "bitrate=" + config.VideoBitrateMbps * 1000, GopSize, "bframes=0",
             "rc-mode=vbr", "zerolatency=true", "repeat-sequence-header=true", "!",
             parse, "config-interval=-1", "!", byteStreamCaps, "!", "fdsink", "fd=1",
-        })
+        ])
         {
             startInfo.ArgumentList.Add(argument);
         }
@@ -693,7 +744,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             "ximagesrc", $"display-name={DirectDisplay}", "use-damage=0", "show-pointer=true", "!",
             // Keep the original negotiated X11 rate at the default. In 30 fps mode
             // constrain ximagesrc itself, before conversion and the raw FIFO.
-            Framerate == 30 ? RateCaps : "video/x-raw", "!", "videoscale", "!", "videoconvert", "!",
+            Framerate == 30 ? InputCaps + ",framerate=30/1" : InputCaps, "!", "videoscale", "!", "videoconvert", "!",
             RawCaps, "!", "filesink", $"location={fifo}",
         })
         {
@@ -727,7 +778,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             RedirectStandardOutput = true,
         };
         string[] input = ["-f", "x11grab", "-framerate", Framerate.ToString(CultureInfo.InvariantCulture), "-i", DirectDisplay];
-        foreach (var argument in FfmpegArgumentsFor(input, encoderName, config.VideoBitrateMbps))
+        foreach (var argument in FfmpegArgumentsFor(input, encoderName, config.VideoBitrateMbps, x11Grab: true))
             startInfo.ArgumentList.Add(argument);
 
         try
@@ -754,7 +805,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             return false;
         }
 
-        Console.WriteLine($"Video: encoding {sourceWidth}x{sourceHeight} [{encoderName}] via x11grab at " +
+        Console.WriteLine($"Video: encoding {outputWidth}x{outputHeight} [{encoderName}] via x11grab at " +
             $"{config.VideoBitrateMbps} Mbit/s, GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
         StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         return true;
@@ -799,7 +850,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         string[] input =
         [
             "-f", "rawvideo", "-pix_fmt", "bgra",
-            "-s", $"{sourceWidth}x{sourceHeight}",
+            "-s", $"{outputWidth}x{outputHeight}",
             // All input options precede the -i they apply to. Same wallclock-PTS policy as the
             // Windows encoder; the container-side PTS are ignored either way, because every output
             // NAL is stamped here on arrival.
@@ -828,15 +879,18 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         }
     }
 
-    /// <summary>What ffmpeg makes of its input is the same wherever that comes from.</summary>
-    private string[] FfmpegArgumentsFor(string[] input, string encoderName, int bitrateMbps) =>
+    // The FIFO is already scaled. For direct X11 fold resizing into the existing
+    // RGB-to-YUV filter and preserve its BT.709 matrix and limited range.
+    private string[] FfmpegArgumentsFor(string[] input, string encoderName, int bitrateMbps, bool x11Grab = false) =>
     [
         .. FfmpegArguments.Logging, "-y",
         .. input,
         "-an", "-fps_mode", "passthrough",
         .. FfmpegArguments.Codec(encoderName, bitrateMbps),
         .. FfmpegArguments.KeyframeEverySecond,
-        "-vf", FfmpegArguments.ToYuv,
+        "-vf", x11Grab && Resize
+            ? FfmpegArguments.ToYuv.Replace("scale=", $"scale=w={outputWidth}:h={outputHeight}:") + ",setsar=1"
+            : FfmpegArguments.ToYuv,
         "-f", IsHevc ? "hevc" : "h264", "pipe:1",
     ];
 
@@ -954,7 +1008,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             // first SPS of the replacement with the previous encoder's PPS.
             Sps = Pps = Vps = null;
             pictureSize = null;
-            format = $"{(IsHevc ? "HEVC" : "H.264")} {sourceWidth}x{sourceHeight} {Framerate} fps [{encoderName}]";
+            format = $"{(IsHevc ? "HEVC" : "H.264")} {sourceWidth}x{sourceHeight} to {outputWidth}x{outputHeight} {Framerate} fps [{encoderName}]";
         }
     }
 

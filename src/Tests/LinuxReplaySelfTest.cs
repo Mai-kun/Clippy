@@ -9,6 +9,7 @@ internal sealed partial class LinuxVideoPipeline
         {
             IsHevc = format.Hevc, Vps = format.Vps, Sps = format.Sps, Pps = format.Pps,
             sourceWidth = format.Width, sourceHeight = format.Height,
+            outputWidth = format.Width, outputHeight = format.Height,
         };
 }
 

@@ -8,6 +8,38 @@ namespace Clippy;
 
 internal sealed partial class LinuxVideoPipeline
 {
+    internal static string? CheckScaling()
+    {
+        var (ring, _, _, _) = RingBuffer.CreateReplay(new ClippyConfig(), null, 32);
+        var history = new LinuxVideoHistory(ring, null);
+        using var pipeline = new LinuxVideoPipeline(Stopwatch.StartNew()) { history = history };
+        var config = new ClippyConfig();
+        pipeline.ConfigureVideo(config);
+        pipeline.SetSize(1920, 1080);
+        if (pipeline.Resize || pipeline.HardwareScale.Length != 0)
+            return "native dimensions introduced an unnecessary scaler";
+        pipeline.BeginStream("libx264");
+        history.Enter(pipeline.format);
+        ring.Push([1], 0, true);
+
+        config.VideoResolution = "720p";
+        pipeline.ConfigureVideo(config);
+        config.VideoResolution = "native"; // A retry must retain its original bounds.
+        pipeline.SetSize(1920, 1080);
+        pipeline.BeginStream("libx264");
+        history.Enter(pipeline.format);
+        if (ring.Count != 0 || (pipeline.Width, pipeline.Height) != (1280, 720) ||
+            !pipeline.HardwareScale.Contains(pipeline.RawCaps) ||
+            !pipeline.RawCaps.Contains("width=1280,height=720", StringComparison.Ordinal))
+            return "scaled hardware and FIFO output must agree and retire incompatible packets";
+        var direct = pipeline.FfmpegArgumentsFor([], "libx264", 6, x11Grab: true);
+        if (!direct.Any(s => s.StartsWith("scale=w=1280:h=720:out_color_matrix=bt709", StringComparison.Ordinal)) ||
+            !pipeline.FfmpegArgumentsFor([], "libx264", 6).Contains(FfmpegArguments.ToYuv))
+            return "scale the X11 source once, preserving the BT.709 conversion";
+        pipeline.SetSize(480, 640);
+        return (pipeline.Width, pipeline.Height) == (480, 640) ? null : "upscaled a smaller source";
+    }
+
     internal static string? CheckFrameRate()
     {
         var (ring, audio, _, _) = RingBuffer.CreateReplay(new ClippyConfig(), null, 32);
@@ -66,6 +98,7 @@ internal static partial class LinuxSelfTest
         results.Check("video: rejected RAM snapshot releases its borrowed range", StaleRamSnapshot);
         results.Check("video: a new portal selection retires same-size pictures", PortalSelectionHistory);
         results.Check("video: FPS changes reset timing and keep accepted snapshots", LinuxVideoPipeline.CheckFrameRate);
+        results.Check("video: scaled bounds agree across hardware, FIFO and direct X11", LinuxVideoPipeline.CheckScaling);
         results.Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
         results.Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
         results.Check("export: Pause during a Hybrid read refuses the pending HEVC save", LinuxRecorder.CheckPendingExport);
