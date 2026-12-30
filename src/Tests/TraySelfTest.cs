@@ -622,6 +622,15 @@ internal static class TraySelfTest
         Expect(Row(TraySettings.BitrateLabel(7)).ToggleState, 1, "custom bitrate");
         host.Config.VideoEncoder = "libx264";
         Expect(Row("Video Bitrate (hardware only)").Children.Count > 0, true, "CPU bitrate limitation");
+        // A read-only installation supports session-only changes.
+        var calls = host.Asked.Count;
+        var previous = VideoQuality.From(host.Config);
+        File.Delete(path);
+        Directory.CreateDirectory(path);
+        Choose("Performance");
+        Expect(host.Asked.Count, calls + 1, "one session-only restart");
+        Expect(VideoQuality.From(host.Config), new VideoQuality("720p", 30, 3), "entire session-only preset");
+        Expect(host.Config.LastCustomVideo == previous, true, "session-only Custom choice retained");
     });
 
     private static void LinuxRecordingMenu() => InFolder(folder =>
