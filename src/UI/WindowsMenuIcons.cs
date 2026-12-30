@@ -78,6 +78,9 @@ public sealed partial class TrayIcon
         {
             var path = PathFor(glyph);
             var scale = size / 16f;
+            // At 96 DPI, a stroke on an integer coordinate straddles two pixel centers.
+            // Keep at least one fully opaque pixel on the stroke for light and dark menus.
+            var radius = Math.Max(1f, .8f * scale);
             pixels.Clear();
             for (var i = 2; i < path.Length; i += 2)
             {
@@ -91,7 +94,7 @@ public sealed partial class TrayIcon
                 {
                     var p = new Vector2(x + .5f, y + .5f) - a;
                     var t = Math.Clamp(Vector2.Dot(p, segment) / length, 0f, 1f);
-                    var coverage = .5f + .8f * scale - (p - segment * t).Length();
+                    var coverage = .5f + radius - (p - segment * t).Length();
                     if (coverage <= 0) continue;
                     var alpha = (uint)(255 * Math.Min(1, coverage));
                     var colour = (alpha << 24) | ((alpha / 2) * 0x010101u); // premultiplied BGRA

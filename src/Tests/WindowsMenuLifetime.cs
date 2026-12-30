@@ -40,6 +40,15 @@ internal static class WindowsMenuLifetime
 
         foreach (var dpi in new uint[] { 96, 120, 144, 192 })
         {
+            // Both straight strokes need opaque cores even when they fall between pixels.
+            // A translucent grey core fades into the menu on both light and dark backgrounds.
+            var size = (int)dpi / 6;
+            var pixels = new uint[size * size];
+            TrayIcon.MenuIcons.Render(TrayIcon.Glyph.Folder, size, pixels);
+            if (pixels[(size / 2) * size + 2 * size / 16] != 0xff7f7f7f ||
+                pixels[(13 * size / 16) * size + size / 2] != 0xff7f7f7f)
+                throw new InvalidOperationException($"Low-contrast menu strokes at {dpi} DPI.");
+
             using var icons = tray.CreateMenuIcons(dpi, () => false);
             var menu = tray.BuildMenu([], icons);
             try
