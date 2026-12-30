@@ -50,10 +50,12 @@ function Invoke-UpgradeRehearsal {
     $candidate = (Get-FileHash "$work\Clippy.exe").Hash
     if ($candidate -eq $r.previousHash) { throw 'Baseline already contains the candidate executable' }
 
-    # No FPS or resolution in the old file. Both clips are byte sentinels.
+    # v1.20 settings without AudioMode or TrayMenuIcons. Both clips are byte sentinels.
     @{
         BufferStorageMode='hybrid'; ShortClipHotkey='F6'; LongClipHotkey='F7'
         WindowsMonitor=$monitor
+        VideoFrameRate=30; VideoResolution='900p'; VideoCodec='hevc'; TrayTheme='light'
+        RecordMicrophone=$true; IgnoreDiscord=$true; MicrophoneDevice='default'; AudioDevice='default'
         VideoBitrateMbps=20; CheckForUpdates=$false; NotificationType='none'
         PlaySoundNotification=$false; OutputFolder='clips'
     } | ConvertTo-Json | Set-Content $config -Encoding Ascii
