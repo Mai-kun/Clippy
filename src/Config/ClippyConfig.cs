@@ -120,6 +120,14 @@ public sealed class ClippyConfig
     [JsonIgnore]
     public bool UseHevc => string.Equals(VideoCodec, "hevc", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Recording cadence ceiling in frames per second.</summary>
+    public int VideoFrameRate { get; set; } = 60;
+    public static readonly int[] SupportedVideoFrameRates = [30, 60];
+
+    /// <summary>Aspect-preserving upper bound on the output size. Native leaves the source size unchanged.</summary>
+    public string VideoResolution { get; set; } = "native";
+    public static readonly string[] SupportedVideoResolutions = ["native", "1080p", "900p", "720p", "480p"];
+
     /// <summary>
     /// Video bitrate in Mbps, used by the hardware (NVENC) rate control. The replay holds encoded
     /// video, so this is close to a direct multiplier on the size of the history and each saved clip.
@@ -420,6 +428,9 @@ public sealed class ClippyConfig
         // encoder: a typo in a config file must not stop the recorder, same as everywhere else.
         Check(nameof(VideoCodec), SupportedVideoCodecs.Contains(VideoCodec, StringComparer.OrdinalIgnoreCase),
             () => VideoCodec = "hevc");
+        Check(nameof(VideoFrameRate), SupportedVideoFrameRates.Contains(VideoFrameRate), () => VideoFrameRate = 60);
+        VideoResolution = VideoResolution.Trim().ToLowerInvariant();
+        Check(nameof(VideoResolution), SupportedVideoResolutions.Contains(VideoResolution), () => VideoResolution = "native");
         Check(nameof(NotificationType), SupportedNotificationTypes.Contains(NotificationType, StringComparer.OrdinalIgnoreCase),
             () => NotificationType = "overlay");
         TrayTheme = TrayTheme.Trim().ToLowerInvariant();

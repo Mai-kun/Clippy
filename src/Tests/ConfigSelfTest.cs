@@ -32,6 +32,7 @@ internal static class ConfigSelfTest
         results.Check("Self-tests: skip, failure and strict exit accounting", SelfTestReportingTests.Run);
         results.Check("Config: a change leaves the rest of the file alone", ChangeKeepsTheFile);
         results.Check("Config: replay defaults, migration and explicit Hybrid survive reload", ReplaySettings);
+        results.Check("Config: video defaults, bounds and frame rates preserve existing profiles", VideoSettings);
         results.Check("Config: monitor selection survives upgrade and unrelated settings changes", MonitorSettings);
         results.Check("Config: tray theme defaults, normalization and fallback", TrayThemeSettings);
         results.Check("Config: a broken file is kept and reported", BrokenFile);
@@ -250,6 +251,53 @@ internal static class ConfigSelfTest
                 Expect((c.BufferStorageMode, c.MaxBufferMemoryMB, c.ShortClipSeconds, c.LongClipSeconds, c.VideoBitrateMbps),
                     ("ram_only", 1024, 30.0, 180.0, 20), "invalid fields");
             });
+    }
+
+    private static void VideoSettings()
+    {
+        WithConfigFile(null, path =>
+        {
+            var fresh = ClippyConfig.LoadFrom(path);
+            Expect((fresh.VideoResolution, fresh.VideoFrameRate, fresh.VideoBitrateMbps), ("native", 60, 6), "fresh video");
+        });
+
+        foreach (var storage in new[] { "ram_only", "hybrid" })
+        {
+            var old = $$"""{ "BufferStorageMode": "{{storage}}", "VideoBitrateMbps": 17, "ShortClipHotkey": "F6" }""";
+            WithConfigFile(old, path =>
+            {
+                var config = ClippyConfig.LoadFrom(path);
+                Expect((config.VideoResolution, config.VideoFrameRate, config.VideoBitrateMbps), ("native", 60, 17), "upgrade video");
+                Expect(File.ReadAllText(path), old, "untouched profile");
+                foreach (var resolution in ClippyConfig.SupportedVideoResolutions)
+                foreach (var rate in ClippyConfig.SupportedVideoFrameRates)
+                {
+                    config.Update(c => (c.VideoResolution, c.VideoFrameRate) = (resolution, rate));
+                    var saved = ClippyConfig.LoadFrom(path);
+                    Expect((saved.VideoResolution, saved.VideoFrameRate, saved.VideoBitrateMbps, saved.BufferStorageMode,
+                        saved.ShortClipHotkey, saved.Problem), (resolution, rate, 17, storage, "F6", (string?)null), "video reload");
+                }
+            });
+        }
+
+        foreach (var (rate, bound, expectedRate, expectedBound) in new[]
+        {
+            ("120", "\" 720P \"", 60, "720p"), ("30", "\"4k\"", 30, "native"),
+            ("\"30\"", "720", 60, "native"), ("null", "null", 60, "native"),
+        })
+        {
+            var json = $$"""{ "VideoFrameRate": {{rate}}, "VideoResolution": {{bound}}, "VideoBitrateMbps": 3 }""";
+            WithConfigFile(json, path =>
+            {
+                var config = ClippyConfig.LoadFrom(path);
+                Expect((config.VideoFrameRate, config.VideoResolution, config.VideoBitrateMbps),
+                    (expectedRate, expectedBound, 3), "independent corrections");
+                Expect(config.Problem?.Contains("VideoFrameRate") == true, rate != "30", "frame rate diagnostic");
+                Expect(config.Problem?.Contains("VideoResolution") == true, expectedBound == "native", "resolution diagnostic");
+                config.Save();
+                Expect(File.ReadAllText(path), json, "corrections leave file alone");
+            });
+        }
     }
 
     private static void MonitorSettings()
