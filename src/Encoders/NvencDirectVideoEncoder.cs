@@ -128,19 +128,36 @@ internal sealed unsafe class NvencDirectVideoEncoder : IVideoEncoder
             return null;
         }
 
-        // Without them nothing this session encodes could ever be played.
-        if (ReadFormat(ctx, hevc, width, height) is not { } format)
-        {
+        var encoder = Adopt((nint)ctx, Initialize, static handle => NvencNative.Close((void*)handle));
+        if (encoder is null)
             refusal = $"the driver gives no parameter sets: {NvencNative.ErrorText}";
-            NvencNative.Close(ctx);
-            return null;
-        }
-
-        var encoder = new NvencDirectVideoEncoder(ctx, format);
-        Console.WriteLine($"[nvenc-direct] NVENC session open at {width}x{height} @ {fps}fps, " +
-                          $"{bitrateBps / 1_000_000} Mbit/s, codec {(hevc ? "HEVC (H.265)" : "H.264")}. " +
-                          "No ffmpeg process will be started.");
         return encoder;
+
+        NvencDirectVideoEncoder? Initialize(nint handle)
+        {
+            if (ReadFormat((void*)handle, hevc, width, height) is not { } format)
+                return null;
+
+            var result = new NvencDirectVideoEncoder((void*)handle, format);
+            Console.WriteLine($"[nvenc-direct] NVENC session open at {width}x{height} @ {fps}fps, " +
+                              $"{bitrateBps / 1_000_000} Mbit/s, codec {(hevc ? "HEVC (H.265)" : "H.264")}. " +
+                              "No ffmpeg process will be started.");
+            return result;
+        }
+    }
+
+    // The native session owns a device reference even if reading the headers or
+    // allocating the managed encoder fails. Transfer ownership only on success.
+    internal static NvencDirectVideoEncoder? Adopt(nint handle,
+        Func<nint, NvencDirectVideoEncoder?> initialize, Action<nint> close)
+    {
+        NvencDirectVideoEncoder? owner = null;
+        try { return owner = initialize(handle); }
+        finally
+        {
+            if (owner is null)
+                close(handle);
+        }
     }
 
     /// <summary>

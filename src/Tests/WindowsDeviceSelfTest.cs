@@ -105,6 +105,16 @@ internal sealed partial class ScreenCapture
             ReleaseDeviceSet(ref device, ref context, ref wrapper);
             Expect(device is null && context is null && wrapper is null, true, "shutdown retained a device");
             Expect(released.SequenceEqual(remaining), true, "shutdown after failed recovery must release once");
+
+            var closed = new List<nint>();
+            Expect(NvencDirectVideoEncoder.Adopt(1, _ => null, closed.Add) is null, true, "missing headers");
+            try
+            {
+                NvencDirectVideoEncoder.Adopt(2, _ => throw new InjectedFailure(), closed.Add);
+                throw new InvalidOperationException("NVENC initialization failure lost");
+            }
+            catch (InjectedFailure) { }
+            Expect(closed.SequenceEqual(new nint[] { 1, 2 }), true, "partial NVENC sessions released once");
         }
     }
 }
