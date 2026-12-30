@@ -57,6 +57,38 @@ internal static class TraySettings
     public static readonly (int Seconds, string Label)[] LongClips = [(60, "1 minute"), (120, "2 minutes"), (180, "3 minutes"), (300, "5 minutes")];
 
     public const uint OnlyRam = 1801, Hybrid = 1802;
+    public const uint MixedAudio = 1803, SeparateTracks = 1804;
+
+    public static string AudioModeLabel(bool activeSeparate, bool savedSeparate, bool separate)
+    {
+        if (activeSeparate == savedSeparate)
+            return separate ? "Separate Tracks" : "Mixed (Default)";
+        return (separate ? "Separate Tracks" : "Mixed") +
+            (activeSeparate == separate ? " (active)" : " (after Restart)");
+    }
+
+    public static void ChooseAudioMode(ClippyConfig config, bool activeSeparate, uint id)
+    {
+        var separate = id == SeparateTracks;
+        if (config.SeparateAudioTracks == separate)
+            return;
+
+        var previous = config.AudioMode;
+        var mode = separate ? "separate" : "mixed";
+        var notice = config.Update(c => c.AudioMode = mode);
+        // A restart-only preference cannot take effect if the file was read-only.
+        if (notice is not null && config.OnDisk()?.AudioMode != mode)
+        {
+            config.AudioMode = previous;
+            NotificationCenter.Reply(notice);
+            return;
+        }
+
+        var message = separate == activeSeparate
+            ? "Audio mode change cancelled. Replay history is unchanged."
+            : $"Choose Restart to switch to {(separate ? "Separate Tracks" : "Mixed")}. Restart clears replay history.";
+        NotificationCenter.Reply(notice is null ? message : $"{notice} {message}", holdMs: 8000);
+    }
 
     private static string StorageName(string mode) => mode == "hybrid" ? "Hybrid (RAM + SSD)" : "Only RAM (Default)";
 

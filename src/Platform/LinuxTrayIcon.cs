@@ -140,10 +140,12 @@ internal sealed class LinuxTrayIcon : IDisposable
     private const uint IdSubPreset = 6018;
     private const uint IdSubResolution = 6019;
     private const uint IdSubFrameRate = 6020;
+    private const uint IdSubAudioMode = 6021;
     private const uint IdSepBase = 7000;            // separators take sequential ids from here
 
     private readonly IHost host;
     private readonly string activeStorage;
+    private readonly bool activeSeparate;
     private LinuxDbus? bus;
     private Thread? registrationThread;
     private uint menuRevision = 1;
@@ -160,6 +162,7 @@ internal sealed class LinuxTrayIcon : IDisposable
     {
         this.host = host;
         activeStorage = host.Config.BufferStorageMode;
+        activeSeparate = host.Config.SeparateAudioTracks;
     }
 
     /// <summary>
@@ -551,7 +554,11 @@ internal sealed class LinuxTrayIcon : IDisposable
         video.Children.Add(Submenu(IdSubEncoder, "Video Encoder",
             RadioInt(IdEncoderHardware, "Hardware (NVIDIA NVENC)", cpu, 0), cpuRow));
 
-        root.Children.Add(Submenu(IdAudioSettings, "Audio Settings", AudioSubmenu(IdSubAudio), MicSubmenu(IdSubMic)));
+        var separate = config.SeparateAudioTracks;
+        var mode = Submenu(IdSubAudioMode, "Audio Mode",
+            RadioInt(TraySettings.MixedAudio, TraySettings.AudioModeLabel(activeSeparate, separate, false), separate ? 1 : 0, 0),
+            RadioInt(TraySettings.SeparateTracks, TraySettings.AudioModeLabel(activeSeparate, separate, true), separate ? 1 : 0, 1));
+        root.Children.Add(Submenu(IdAudioSettings, "Audio Settings", mode, AudioSubmenu(IdSubAudio), MicSubmenu(IdSubMic)));
         root.Children.Add(Submenu(IdHotkeys, "Hotkeys",
             HotkeySubmenu(IdSubShortHotkey, "Short Clip Hotkey", isShort: true),
             HotkeySubmenu(IdSubLongHotkey, "Long Clip Hotkey", isShort: false)));
@@ -1008,6 +1015,11 @@ internal sealed class LinuxTrayIcon : IDisposable
             case TraySettings.OnlyRam:
             case TraySettings.Hybrid:
                 TraySettings.ChooseStorage(config, activeStorage, (uint)id);
+                BumpMenu();
+                break;
+            case TraySettings.MixedAudio:
+            case TraySettings.SeparateTracks:
+                TraySettings.ChooseAudioMode(config, activeSeparate, (uint)id);
                 BumpMenu();
                 break;
             case IdEncoderHardware: SaveEncoding("Video encoder NVENC", c => c.VideoEncoder = "nvenc_direct"); break;

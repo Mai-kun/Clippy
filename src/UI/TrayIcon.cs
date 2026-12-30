@@ -359,6 +359,7 @@ public sealed partial class TrayIcon : IDisposable
     private List<(string Id, string Name)> microphones = [];
     private readonly Action onExit;
     private readonly string activeStorage;
+    private readonly bool activeSeparate;
     private readonly (VideoQuality Quality, string Codec, string Encoder) startupVideo;
     private readonly Func<string> outputFolder;
     private Thread? thread;
@@ -389,6 +390,7 @@ public sealed partial class TrayIcon : IDisposable
     {
         this.config = config;
         activeStorage = config.BufferStorageMode;
+        activeSeparate = config.SeparateAudioTracks;
         startupVideo = (VideoQuality.From(config), config.VideoCodec, config.VideoEncoder);
         this.outputFolder = outputFolder;
         this.onExit = onExit;
@@ -892,6 +894,10 @@ public sealed partial class TrayIcon : IDisposable
             case TraySettings.Hybrid:
                 TraySettings.ChooseStorage(config, activeStorage, id);
                 break;
+            case TraySettings.MixedAudio:
+            case TraySettings.SeparateTracks:
+                TraySettings.ChooseAudioMode(config, activeSeparate, id);
+                break;
             case IDC_ENCODER_DIRECT:
                 ApplySetting("Encoder: Direct NVENC.", c => c.VideoEncoder = "nvenc_direct", needsRestart: true);
                 break;
@@ -1021,6 +1027,10 @@ public sealed partial class TrayIcon : IDisposable
 
         var audio = Submenu(menu, "Audio Settings");
         icons?.AddLast(menu, Glyph.Audio);
+        var separate = config.SeparateAudioTracks;
+        Submenu(audio, "Audio Mode",
+            new(TraySettings.MixedAudio, TraySettings.AudioModeLabel(activeSeparate, separate, false), !separate),
+            new(TraySettings.SeparateTracks, TraySettings.AudioModeLabel(activeSeparate, separate, true), separate));
         AppendAudioSubmenu(audio);
         AppendMicrophoneSubmenu(audio);
         AppendMenu(audio, MF_STRING | (config.IgnoreDiscord ? MF_CHECKED : 0), IDC_IGNORE_DISCORD, "Ignore Discord Sound");

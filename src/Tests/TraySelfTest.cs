@@ -19,6 +19,7 @@ internal static class TraySelfTest
         results.Check("Tray: a storage limit names what it deletes", LimitTexts);
         results.Check("Tray: every setting that is clicked is in force and in the file", ClicksAreSaved);
         results.Check("Tray: replay storage changes on Restart and a pending change can be cancelled", ReplayStorage);
+        results.Check("Tray: audio mode is saved for Restart independently of microphone changes", AudioMode);
         results.Check("Tray: only encoders that can run are offered", Encoders);
         results.Check("Tray: a clip can be saved from the menu", SaveRows);
         results.Check("Tray: the last clip is the newest one", LastClip);
@@ -241,6 +242,33 @@ internal static class TraySelfTest
         }
     });
 
+    private static void AudioMode() => WithConfigFile("{}", path =>
+    {
+        using var menu = new Menu(path);
+        static string Checked(Menu m) => m.Rows().Single(row =>
+            row.Checked && (row.Id == TraySettings.MixedAudio || row.Id == TraySettings.SeparateTracks)).Label;
+        string Choose(uint id) => string.Join(" ", Cards.During(() => menu.Click((int)id)));
+
+        Expect(Checked(menu), "Mixed (Default)", "old configuration");
+        Expect(Choose(TraySettings.MixedAudio), "", "already active");
+        Expect(File.ReadAllText(path), "{}", "unchanged configuration");
+        Expect(Choose(TraySettings.SeparateTracks).Contains("Restart clears replay history"), true, "restart warning");
+        Expect(Checked(menu), "Separate Tracks (after Restart)", "pending");
+        Expect(menu.Rows().Single(row => row.Id == TraySettings.MixedAudio).Label, "Mixed (active)", "running");
+        menu.Click(menu.Rows().Single(row => row.Label == "Record Microphone").Id);
+        Expect(Checked(menu), "Separate Tracks (after Restart)", "still pending after microphone toggle");
+        using var restarted = new Menu(path);
+        Expect(Checked(restarted), "Separate Tracks", "after restart");
+        Choose(TraySettings.MixedAudio);
+        Expect(Checked(menu), "Mixed (Default)", "change cancelled");
+        Expect(ClippyConfig.LoadFrom(path).RecordMicrophone, true, "microphone choice preserved");
+
+        File.Delete(path);
+        Directory.CreateDirectory(path);
+        Expect(Choose(TraySettings.SeparateTracks).Contains("could not be saved"), true, "write failure reported");
+        Expect(Checked(menu), "Mixed (Default)", "no pending change on failed save");
+    });
+
     private static void ReplayStorage() => WithConfigFile("{}", path =>
     {
         using var menu = new Menu(path);
@@ -345,7 +373,7 @@ internal static class TraySelfTest
         Expect(groups["Replay Settings"], "Short Clip Duration | Long Clip Duration | Buffer Storage | Clips Storage Limit", "replay");
         Expect(groups["Video Settings"], "Monitor | Quality Preset | Resolution | Frame Rate | Video Bitrate | Video Codec | Video Encoder", "video");
         Expect(rows.Single(r => r.Label == "Custom").Enabled, false, "no custom settings yet");
-        Expect(groups["Audio Settings"], "Audio Device | Microphone (now off) | Ignore Discord Sound", "audio");
+        Expect(groups["Audio Settings"], "Audio Mode | Audio Device | Microphone (now off) | Ignore Discord Sound", "audio");
         Expect(groups["Hotkeys"], "Short Clip Hotkey (now F8) | Long Clip Hotkey (now F9)", "keys");
         Expect(groups["Advanced"], "Open Config | Select Clips Folder... | Open Logs Folder | Copy Diagnostics", "advanced");
         var sensitive = new ClippyConfig
@@ -612,7 +640,7 @@ internal static class TraySelfTest
         string Group(string name) => string.Join("|", rows.Single(r => r.Label == name).Children.Select(r => r.Label));
         Expect(Group("Replay Settings"), "Short Clip Duration|Long Clip Duration|Buffer Storage|Clips Storage Limit", "replay");
         Expect(Group("Video Settings"), "Select Screen / Monitor...|Quality Preset|Resolution|Frame Rate|Video Bitrate|Video Codec|Video Encoder", "video");
-        Expect(Group("Audio Settings"), "Audio Device|Microphone", "audio");
+        Expect(Group("Audio Settings"), "Audio Mode|Audio Device|Microphone", "audio");
         Expect(Group("Advanced"), "Open Config|Select Clips Folder...|Open Logs Folder|Start with System", "advanced");
     });
 
