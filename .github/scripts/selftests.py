@@ -12,8 +12,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SUITES = ("parsers", "ring", "mp4", "audio-timeline", "card", "config")
 MINIMUM = {
-    "windows": (12, 39, 32, 3, 13, 38, 18),
-    "linux": (12, 39, 32, 4, 9, 39, 31),
+    "windows": (12, 40, 35, 3, 13, 40, 21),
+    "linux": (12, 40, 35, 4, 9, 41, 34),
 }
 
 
