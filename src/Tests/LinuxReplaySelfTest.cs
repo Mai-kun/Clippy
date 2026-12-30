@@ -3,6 +3,41 @@ namespace Clippy;
 
 internal sealed partial class LinuxVideoPipeline
 {
+    private sealed class DelayedOutput(byte marker, CountdownEvent waiting, ManualResetEventSlim release)
+        : MemoryStream(new byte[] { 0, 0, 1, 0x65, marker, 0, 0, 1, 0x41, 5 })
+    {
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (Position == 0)
+            {
+                waiting.Signal();
+                if (!release.Wait(TimeSpan.FromSeconds(10))) return 0;
+            }
+            return base.Read(buffer, offset, count);
+        }
+    }
+
+    internal static string? CheckLateDrain()
+    {
+        using var waiting = new CountdownEvent(2);
+        using var release = new ManualResetEventSlim();
+        using var first = new DelayedOutput(10, waiting, release);
+        using var second = new DelayedOutput(20, waiting, release);
+        var ring = new RingBuffer(30, true);
+        using var pipeline = new LinuxVideoPipeline(System.Diagnostics.Stopwatch.StartNew())
+            { history = new LinuxVideoHistory(ring, null) };
+        pipeline.StartDrain(first, "nvh264enc");
+        var retired = pipeline.drainThread!;
+        pipeline.StartDrain(second, "libx264");
+        pipeline.supervisor.NextSource(); // Test EOF must not request a real capture restart.
+        var both = waiting.Wait(TimeSpan.FromSeconds(5));
+        release.Set();
+        if (!retired.Join(5000) || !pipeline.drainThread!.Join(5000) || !both)
+            return "the two readers did not finish";
+        var packets = ring.Slice(0, double.PositiveInfinity);
+        return packets.Count == 1 && packets[0].Span[1] == 20 ? null : "wrong source after fallback";
+    }
+
     // The test picture is already below the 720p bound. Only the cadence changes
     // when applying Performance, so a size-only history check would miss it.
     internal void TestVideoSettings(LinuxVideoHistory replay, ClippyConfig config)

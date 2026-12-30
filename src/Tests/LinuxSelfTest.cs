@@ -99,6 +99,7 @@ internal static partial class LinuxSelfTest
         results.Check("video: a new portal selection retires same-size pictures", PortalSelectionHistory);
         results.Check("video: FPS changes reset timing and keep accepted snapshots", LinuxVideoPipeline.CheckFrameRate);
         results.Check("video: scaled bounds agree across hardware, FIFO and direct X11", LinuxVideoPipeline.CheckScaling);
+        results.Check("video: late bytes from a failed probe cannot enter the replacement stream", LinuxVideoPipeline.CheckLateDrain);
         results.Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
         results.Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
         results.Check("export: Pause during a Hybrid read refuses the pending HEVC save", LinuxRecorder.CheckPendingExport);

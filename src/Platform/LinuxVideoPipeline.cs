@@ -74,6 +74,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private readonly Stopwatch stopwatch;
     private readonly LinuxPipelineSupervisor supervisor;
     public bool Restarting => supervisor.Attempts > 0;
+    private readonly object drainGate = new();
     private Thread? drainThread;
 
     private IntPtr nativeStream = IntPtr.Zero;
@@ -900,12 +901,10 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     /// </summary>
     private void StartDrain(Stream stdout, string encoderName)
     {
-        BeginStream(encoderName);
         var parser = new AnnexBParser(IsHevc);
         var buffer = new byte[8 * 1024]; // small reads: 8 KB is ~10 ms of stream at 6 Mbit/s
         var source = supervisor.NextSource();
-        lastStamp = -1;
-        drainThread = new Thread(() =>
+        var thread = new Thread(() =>
         {
             var endReason = "stdout closed";
             try
@@ -913,9 +912,15 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
                 var read = 0;
                 while (!supervisor.Stopped && (read = stdout.Read(buffer, 0, buffer.Length)) > 0)
                 {
-                    supervisor.DataArrived();
                     var arrival = stopwatch.Elapsed.TotalSeconds;
-                    parser.Append(buffer.AsSpan(0, read), arrival, PushNal);
+                    // A failed gst probe can still have buffered output when the
+                    // fallback starts. Never parse those bytes as the new stream.
+                    lock (drainGate)
+                    {
+                        if (Thread.CurrentThread != drainThread) return;
+                        supervisor.DataArrived();
+                        parser.Append(buffer.AsSpan(0, read), arrival, PushNal);
+                    }
                 }
                 if (read == 0)
                     endReason = "stdout reached EOF";
@@ -932,7 +937,13 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
             supervisor.Ended(source, endReason);
         })
         { IsBackground = true, Name = "clippy-video-drain" };
-        drainThread.Start();
+        lock (drainGate)
+        {
+            BeginStream(encoderName);
+            lastStamp = -1;
+            drainThread = thread;
+        }
+        thread.Start();
     }
 
     /// <summary>
@@ -942,6 +953,12 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
     private void KillChildren()
     {
         supervisor.NextSource(); // the ends caused below are ours
+        Thread? retired;
+        lock (drainGate)
+        {
+            retired = drainThread;
+            drainThread = null;
+        }
         if (nativeStream != IntPtr.Zero)
         {
             try
@@ -971,8 +988,7 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         }
         finally
         {
-            drainThread?.Join(3000); // reads what is left in the dead child's pipe, then sees EOF
-            drainThread = null;
+            retired?.Join(3000); // A later read can no longer publish packets.
             ffmpeg?.Dispose();
             gst?.Dispose();
             ffmpeg = null;
