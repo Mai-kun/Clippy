@@ -206,6 +206,25 @@ internal static class TraySelfTest
                 "NVIDIA NVENC via ffmpeg (h264_nvenc) | *CPU x264 (libx264) | Direct NVENC (0-copy VRAM, no ffmpeg) | " +
                 "-HEVC / H.265 (Direct NVENC only) | *H.264  (wider compatibility)",
                 "menu for libx264 with ffmpeg");
+            var pathToConfig = Path.Combine(folder, "codec.json");
+            File.WriteAllText(pathToConfig, "{}");
+            using var menu = new Menu(pathToConfig);
+            void CheckCodec(int id, bool pending)
+            {
+                var groups = new Dictionary<string, string>();
+                var rows = menu.Rows(groups);
+                Expect(rows.Single(r => r.Id is 1404 or 1405 && r.Checked).Id, id, "single checked codec");
+                Expect(groups["Video Settings"].Contains("Video Codec (after Restart)"), pending, "effective codec change");
+            }
+            CheckCodec(1404, false);
+            menu.Click(1405);
+            CheckCodec(1405, true);
+            menu.Click(1404);
+            CheckCodec(1404, false);
+            menu.Click(1402); // FFmpeg uses H.264 even with an HEVC preference.
+            CheckCodec(1405, true);
+            menu.Click(1403);
+            CheckCodec(1404, false);
 #else
             const string codecs = " | *HEVC / H.265  (sharper at the same bitrate) | H.264  (wider compatibility)";
             Expect(Menu("h264_nvenc"), "-CPU (x264 or x265, follows Video Codec) - needs ffmpeg | *Hardware (NVIDIA NVENC)" + codecs,

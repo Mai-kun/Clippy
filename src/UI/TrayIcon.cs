@@ -997,10 +997,13 @@ public sealed partial class TrayIcon : IDisposable
         // bridge can be told which one to open. HEVC carries about twice the detail per bit, so the
         // same picture survives roughly half the bitrate -- which is what halves the RAM head and the
         // clip size. Through ffmpeg the clips are H.264 whatever the config says.
-        Submenu(video, Title("Video Codec", startupVideo.Codec != config.VideoCodec),
+        var startupHevc = (startupVideo.Encoder == "nvenc_direct" || !ffmpeg) &&
+            string.Equals(startupVideo.Codec, "hevc", StringComparison.OrdinalIgnoreCase);
+        var savedHevc = direct && config.UseHevc;
+        Submenu(video, Title("Video Codec", startupHevc != savedHevc),
             new(IDC_CODEC_HEVC, direct ? "HEVC / H.265  (sharper at the same bitrate)" : "HEVC / H.265 (Direct NVENC only)",
-                direct && config.UseHevc, direct),
-            new(IDC_CODEC_H264, "H.264  (wider compatibility)", !direct || !config.UseHevc));
+                savedHevc, direct),
+            new(IDC_CODEC_H264, "H.264  (wider compatibility)", !savedHevc));
         Submenu(video, Title("Video Encoder", startupVideo.Encoder != config.VideoEncoder),
             new(IDC_ENCODER_DIRECT, "Direct NVENC (0-copy VRAM, no ffmpeg)", direct),
             new(IDC_ENCODER_NVENC, $"NVIDIA NVENC via ffmpeg (h264_nvenc){needs}", !direct && config.VideoEncoder == "h264_nvenc", ffmpeg),
