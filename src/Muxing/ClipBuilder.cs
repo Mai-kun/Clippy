@@ -15,7 +15,7 @@ internal sealed record StreamFormat(byte[] Sps, byte[] Pps, byte[]? Vps, int Wid
 /// <param name="SilentFrames">AAC frames of silence in front of the sound, for the log.</param>
 internal sealed record BuiltClip(Mp4Writer Writer, double Seconds, int SilentFrames);
 
-/// <summary>Turns the packets of a slice of the history into the two tracks of one clip.</summary>
+/// <summary>Turns the packets of a slice of the history into the tracks of one clip.</summary>
 internal static class ClipBuilder
 {
     /// <summary>Take all tracks from the same point in history, starting at the first saved picture.</summary>
@@ -110,7 +110,8 @@ internal static class ClipBuilder
     /// The first keyframe becomes the start of the clip, for both tracks. Null when there is none, so
     /// that nothing in the slice could be decoded. A slice without sound gives a clip without sound.
     /// </summary>
-    public static BuiltClip? Build(StreamFormat format, List<StoredPacket> video, List<StoredPacket> audio)
+    public static BuiltClip? Build(StreamFormat format, List<StoredPacket> video, List<StoredPacket> audio,
+        List<StoredPacket>? microphone = null)
     {
         var start = video.FindIndex(p => p.IsKeyframe);
         if (start < 0)
@@ -124,7 +125,7 @@ internal static class ClipBuilder
         var times = TrackAligner.Align(Times(pictures), Times(audio));
         Console.WriteLine($"[align] video slice {Range(video)}, first keyframe at {times.Zero:F3} s, audio slice {Range(audio)}");
 
-        var writer = new Mp4Writer();
+        var writer = new Mp4Writer { SeparateAudioTracks = microphone is not null };
         writer.SetParameterSets(format.Sps, format.Pps, format.Vps);
         writer.SetDimensions(format.Width, format.Height);
 
@@ -140,26 +141,31 @@ internal static class ClipBuilder
             unit.Clear();
         }
 
-        // Sound from before the keyframe has no picture to go with it.
-        var sound = audio.Zip(times.AudioTimes).Where(p => p.Second >= 0).ToList();
-        var silentFrames = 0;
-        if (sound.Count > 0)
-        {
-            silentFrames = AddSilence(writer, sound[0].First.Span, sound[0].Second);
-            foreach (var (packet, time) in sound)
-                writer.AddAudioSample(packet.Span, time);
-        }
+        // A null microphone means Mixed. Each separate source keeps its own onset on
+        // the video clock, including when the other source never produced a packet.
+        var silentFrames = AddSound(audio, false);
+        if (microphone is not null)
+            silentFrames += AddSound(microphone, true);
+        var seconds = microphone is null ? Seconds(times, writer.AudioSampleRate)
+            : Math.Max(Seconds(times, 0), writer.AudioEndSeconds);
+        return new BuiltClip(writer, seconds, silentFrames);
 
-        Console.WriteLine($"[align] {picture} pictures, {sound.Count} audio frames behind {silentFrames} silent ones, " +
-            $"{audio.Count - sound.Count} from before the keyframe dropped");
-        return new BuiltClip(writer, Seconds(times, writer.AudioSampleRate), silentFrames);
+        int AddSound(List<StoredPacket> packets, bool mic)
+        {
+            var first = packets.FindIndex(p => p.CaptureClockSeconds >= times.Zero);
+            if (first < 0) return 0;
+            var padding = AddSilence(writer, packets[first].Span, packets[first].CaptureClockSeconds - times.Zero, mic);
+            for (var i = first; i < packets.Count; i++)
+                writer.AddAudioSample(packets[i].Span, packets[i].CaptureClockSeconds - times.Zero, mic);
+            return padding;
+        }
     }
 
     /// <summary>
     /// Fills the track up to its first sound. A player starts both tracks at zero whatever their first
     /// timestamps say, so a gap that is not filled would move the sound to the front.
     /// </summary>
-    private static int AddSilence(Mp4Writer writer, ReadOnlySpan<byte> firstFrame, double until)
+    private static int AddSilence(Mp4Writer writer, ReadOnlySpan<byte> firstFrame, double until, bool microphone)
     {
         if (until <= 0.0005)
             return 0;
@@ -171,7 +177,7 @@ internal static class ClipBuilder
         var secondsPerFrame = 1024.0 / Mp4Writer.AdtsSampleRate(firstFrame);
         var frames = (int)Math.Ceiling(until / secondsPerFrame);
         for (var i = 0; i < frames; i++)
-            writer.AddAudioSample(silentFrame, i * secondsPerFrame);
+            writer.AddAudioSample(silentFrame, i * secondsPerFrame, microphone);
         return frames;
     }
 

@@ -28,6 +28,7 @@ internal static class ClipBuilderSelfTest
         results.Check("clip: HEVC pictures are told from the other units", HevcPictures);
         results.Check("clip: sound from before the first picture is dropped", EarlySound);
         results.Check("clip: a late start of the sound is filled with silence", LateSound);
+        results.Check("clip: independent AAC tracks start on the video clock", SeparateSound);
         results.Check("clip: no sound gives a clip without a sound track", NoSound);
         results.Check("clip: nothing that can be decoded gives no clip", NoKeyframe);
         results.Check("clip: only streams of the same kind can share one", SameFormat);
@@ -190,6 +191,19 @@ internal static class ClipBuilderSelfTest
                 "0:6501, 100:4102", $"0:{Silence}, 21:{Silence}, 43:{Silence}, 45:A1", seconds: 0.2, silentFrames: 3)
             ?? Compare(ClipBuilder.Build(H264, video, [Unit(10.045, Stereo44 + "A1")]),
                 "0:6501, 100:4102", $"0:{Silence}, 23:{Silence}, 45:A1", seconds: 0.2, silentFrames: 2);
+    }
+
+    private static string? SeparateSound()
+    {
+        List<StoredPacket> video = [Unit(10, "6501"), Unit(10.04, "4102")];
+        List<StoredPacket> mic = [Unit(9, Stereo44 + "A0"), Unit(10.1, Stereo44 + "A1")];
+        var both = ClipBuilder.Build(H264, video, [Unit(10, Stereo48 + "A2")], mic)!;
+        var voice = ClipBuilder.Build(H264, video, [], mic)!;
+        if (both.SilentFrames != 5 || both.Writer.SampleCount != 9 || voice.Writer.SampleCount != 8 ||
+            voice.Writer.AudioSampleRate != 44100 || Math.Abs(voice.Seconds - (0.1 + 1024d / 44100)) > .00001 ||
+            voice.Seconds != both.Seconds)
+            return "a late microphone was shifted, dropped or coupled to the system source";
+        return null;
     }
 
     private static string? NoSound() =>
