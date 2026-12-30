@@ -14,13 +14,18 @@ internal sealed partial class D3D11Scaler : IDisposable
     private const string Shader = """
         Texture2D picture : register(t0);
         SamplerState linearClamp : register(s0);
-        float4 vertex(uint id : SV_VertexID, out float2 uv : TEXCOORD) : SV_Position
+        // Both shaders must agree on register order, including SV_Position.
+        struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+        Vertex vertex(uint id : SV_VertexID)
         {
-            uv = float2((id << 1) & 2, id & 2);
-            return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+            Vertex result;
+            result.uv = float2((id << 1) & 2, id & 2);
+            result.position = float4(result.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+            return result;
         }
-        float4 pixel(float2 uv : TEXCOORD) : SV_Target
+        float4 pixel(Vertex input) : SV_Target
         {
+            float2 uv = input.uv;
             float2 a = float2(ddx(uv.x), ddy(uv.y)) * 0.25;
             float2 b = float2(a.x, -a.y);
             return 0.25 * (picture.Sample(linearClamp, uv - a) + picture.Sample(linearClamp, uv + a)
