@@ -91,6 +91,7 @@ internal static partial class LinuxSelfTest
         results.Check("portal: the cursor is asked for, and the end of the session is noticed", PortalSession);
         results.Check("portal: the lock screen is recognised", LockScreen);
         results.Check("tray: a panel that reads one property at a time gets its value", TrayProperties);
+        results.Check("tray: 1000 menu builds keep optional icons separate from toggle marks", MenuIcons);
         results.Check("ipc: clients of this and of an earlier version reach each other's recorder", CommandSocket);
         results.Check("hotkeys: timed recording only starts key listeners with --hotkeys and always accepts IPC", LinuxRecorder.CheckHotkeyModes);
         results.Check("hotkeys: the portal's shortcuts save clips, and come back with a new portal", PortalKeys);
@@ -915,6 +916,43 @@ internal static partial class LinuxSelfTest
         desktop.SendSignal(sessionPath, "org.freedesktop.portal.Session", "Closed", "a{sv}", w => w.WriteOptionsDict(nothing));
         if (!closed.Wait(5000) || !closed.Result)
             return "the end of the session went unnoticed";
+        return null;
+    }
+
+    private static string? MenuIcons()
+    {
+        var host = new TraySelfTest.Host(new ClippyConfig(), Path.GetTempPath());
+        using var tray = new LinuxTrayIcon(host);
+        byte[] Request(params int[] ids) => Body(w =>
+        {
+            var (length, start) = w.BeginArray(4);
+            foreach (var id in ids) w.Int32(id);
+            w.EndArray(length, start);
+            w.WriteStringArray([]);
+        });
+
+        var settings = LinuxTrayIcon.FlattenMenu(tray.BuildMenu()).Where(e => e.ToggleType != null);
+        using var query = new DbusReader(Request(settings.Select(e => e.Id).ToArray()));
+        var toggles = tray.ServeGetGroupProperties(query);
+        if (toggles.AsSpan().IndexOf("toggle-state"u8) < 0 || toggles.AsSpan().IndexOf("icon-name"u8) >= 0)
+            return "a toggle lost its native mark or gained an icon";
+
+        var pause = Request(1012);
+        var resume = Request(1013);
+        for (var i = 0; i < 1000; i++)
+        {
+            var paused = i % 2 == 1;
+            host.Status = paused ? new(RecordingState.Paused) : new(RecordingState.Recording, 90);
+            host.Config.TrayMenuIcons = i % 4 < 2;
+            using var request = new DbusReader(paused ? resume : pause);
+            using var reply = new DbusReader(tray.ServeGetGroupProperties(request));
+            reply.ReadUInt64(); // array length and alignment before the first (ia{sv})
+            if (reply.ReadInt32() != (paused ? 1013 : 1012)) return "wrong recording action";
+            var props = reply.ReadStringVariantDict();
+            var expected = paused ? "media-playback-start" : "media-playback-pause";
+            if (props.GetValueOrDefault("icon-name")?.String != (host.Config.TrayMenuIcons ? expected : null))
+                return $"unexpected icon-name on build {i}";
+        }
         return null;
     }
 

@@ -735,6 +735,27 @@ internal sealed class LinuxTrayIcon : IDisposable
         w.EndArray(childrenLength, childrenContent);
     }
 
+    // D-Bus Menu resolves icon-name through the panel's own theme. There is no bundled
+    // bitmap to scale and the names never occupy the check column of a setting.
+    private static string? MenuIcon(uint id) => id switch
+    {
+        IdSaveShort or IdSaveLong => "document-save",
+        IdPause => "media-playback-pause",
+        IdResume => "media-playback-start",
+        IdOpenFolder => "folder-open",
+        IdOpenLastClip => "video-x-generic",
+        IdReplaySettings => "preferences-desktop-multimedia",
+        IdVideoSettings => "video-display",
+        IdAudioSettings => "multimedia-volume-control",
+        IdHotkeys => "input-keyboard",
+        IdSubNotifications => "dialog-information",
+        IdAdvanced => "preferences-system",
+        IdCheckUpdates => "system-software-update",
+        IdRestart => "view-refresh",
+        IdExit => "application-exit",
+        _ => null,
+    };
+
     private void WriteEntryProperties(DbusWriter w, MenuEntry entry)
     {
         // Dict entries are structs: every one sits on an 8-byte boundary, or the broker rejects
@@ -753,6 +774,8 @@ internal sealed class LinuxTrayIcon : IDisposable
         }
 
         Prop("label", "s", x => x.String(entry.Label));
+        if (host.Config.TrayMenuIcons && MenuIcon((uint)entry.Id) is { } icon)
+            Prop("icon-name", "s", x => x.String(icon));
         Prop("enabled", "b", x => x.Bool(entry.Enabled));
         Prop("visible", "b", x => x.Bool(true));
         if (entry.Children.Count > 0)
