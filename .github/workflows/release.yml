@@ -27,6 +27,11 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Record revision and SDK
+        run: |
+          git rev-parse HEAD
+          dotnet --version
+
       - name: Set up FFmpeg and ffprobe for tests
         shell: pwsh
         run: ./.github/scripts/setup-ffmpeg.ps1
@@ -50,6 +55,7 @@ jobs:
           -c Release
           -r win-x64
           -p:PublishAot=true
+          -p:TrimmerSingleWarn=false
           -o publish
 
       - name: Verify the selftests
@@ -182,6 +188,11 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Record revision and SDK
+        run: |
+          git rev-parse HEAD
+          dotnet --version
+
       - name: Set up Linux build and test prerequisites
         run: bash .github/scripts/setup-linux.sh --aot
 
@@ -190,6 +201,10 @@ jobs:
 
       - name: Build the native Linux bridge
         run: |
+          rustc -Vv
+          cargo --version
+          cc --version
+          clang --version
           cargo build --release --locked --manifest-path src/native-linux/Cargo.toml
 
       - name: Publish (Native AOT)

@@ -23,6 +23,7 @@ call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
 if errorlevel 1 goto :novcvars
 
 echo [build] toolchain: %VSPATH%
+echo [build] MSVC tools %VCToolsVersion% Windows SDK %WindowsSDKVersion%
 pushd "%~dp0"
 
 REM /O2 is the only optimisation worth having: the time goes into NVENC, not into this file.
