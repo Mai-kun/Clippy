@@ -45,6 +45,7 @@ internal static class AudioPipelineSelfTest
         MixesOnTheClock();
         MixesTwoClocks();
         MicrophoneInCapture();
+        SeparateMicrophoneInCapture();
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
@@ -616,6 +617,58 @@ internal static class AudioPipelineSelfTest
         Require(overlap < 200_000, $"the sound handed to the encoder overlaps by {overlap / 10_000.0:F1} ms");
         Require(microphones.Opened.All(m => m.Disposed), "the microphone outlived the capture");
         Console.WriteLine("       microphone: switched, changed, unplugged and alone, always at the right level");
+    }
+
+    private static void SeparateMicrophoneInCapture()
+    {
+        LoopbackPacketHandler? system = null, voice = null;
+        var mono = PcmFormat.Float32(16000, 1);
+        var outputs = new FakeEndpoints
+        {
+            Devices = { ["speakers"] = Stereo },
+            OnStart = send => Volatile.Write(ref system, send),
+        };
+        var microphones = new FakeEndpoints
+        {
+            Devices = { ["speakers"] = mono },
+            OnStart = send => Volatile.Write(ref voice, send),
+        };
+        var heard = new List<(long Time, float Peak)>();
+        var spoken = new List<(long Time, float Peak)>();
+        static float Peak(ReadOnlySpan<byte> packet) => AudioCapture.Peak(MemoryMarshal.Cast<byte, float>(packet));
+        using var capture = new AudioCapture(System.Diagnostics.Stopwatch.StartNew(), null, outputs, microphones, Fast)
+        {
+            SeparateAudioTracks = true,
+            Sink = (packet, time) => heard.Add((time, Peak(packet))),
+            MicrophoneSink = (packet, time) => spoken.Add((time, Peak(packet))),
+        };
+        // A pending change back to Mixed must not take effect when the tray changes the microphone.
+        var config = new ClippyConfig { RecordMicrophone = true, AudioMode = "mixed" };
+        capture.Start();
+        capture.ApplySettings(config);
+        Require(SpinWait.SpinUntil(() => Volatile.Read(ref system) != null && Volatile.Read(ref voice) != null, 3000),
+            "independent audio sources did not start");
+        var start = Position(System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency - 1);
+        var later = start + Position(0.25);
+        voice!(Level(mono, 2f), later);
+        system!(Level(Stereo, 0.25f), start);
+        Require(spoken.Count == 1 && spoken[0].Time == later && spoken[0].Peak is > 0.99f and <= 1f,
+            "resampled microphone lost its timestamp or limiter");
+        Require(heard.Count == 1 && heard[0] == (start, 0.25f), "microphone changed the loopback samples or clock");
+
+        var savedSink = capture.Sink;
+        capture.Sink = null;
+        voice(Level(mono, 0.5f), later + Position(PacketSeconds));
+        Require(spoken.Count == 2, "microphone depended on the system encoder");
+        capture.MicrophoneSink = null;
+        capture.Sink = savedSink;
+        voice(Level(mono, 0.5f), later + Position(2 * PacketSeconds));
+        system(Level(Stereo, 0f), later);
+        Require(heard.Count == 2 && heard[1] == (later, 0f) && spoken.Count == 2,
+            "microphone reached loopback or a retired encoder");
+        config.RecordMicrophone = false;
+        capture.ApplySettings(config);
+        Require(microphones.Last.Disposed && !outputs.Last.Disposed, "switching off the microphone affected system capture");
     }
 
     // Audio may arrive on the capture thread before Start returns. Force that ordering, with

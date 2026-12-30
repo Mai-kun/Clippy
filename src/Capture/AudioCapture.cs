@@ -6,8 +6,8 @@ using NAudio.CoreAudioApi;
 namespace Clippy;
 
 /// <summary>
-/// System audio via WASAPI loopback, on the same capture clock as the video, with the microphone mixed in
-/// and Discord left out if the user wants that.
+/// System audio via WASAPI loopback on the video clock. The microphone can be mixed in or sent
+/// to its own encoder. Discord exclusion only applies to the loopback source.
 ///
 /// ponytail: raw PCM goes to the encoder, so there is no WAV header and nothing to patch. The mix
 /// format of the endpoint the recording starts on is passed through verbatim rather than resampled:
@@ -30,14 +30,21 @@ internal sealed class AudioCapture : IDisposable
     public delegate void AudioDataHandler(ReadOnlySpan<byte> buffer, long qpcPosition);
 
     /// <summary>
-    /// Set after construction, read on the WASAPI callback thread. volatile because the assignment
-    /// happens on the recording thread while the callback may already be running.
+    /// Replacing either sink waits for any in-flight delivery before the old encoder can be retired.
     /// </summary>
     private AudioDataHandler? sink;
     public AudioDataHandler? Sink
     {
-        get => sink;
-        set => sink = value;
+        get { lock (mixGate) return sink; }
+        set { lock (mixGate) sink = value; }
+    }
+
+    internal bool SeparateAudioTracks { get; init; }
+    private AudioDataHandler? microphoneSink;
+    internal AudioDataHandler? MicrophoneSink
+    {
+        get { lock (mixGate) return microphoneSink; }
+        set { lock (mixGate) microphoneSink = value; }
     }
 
     // Written on the WASAPI callback thread, read on the recording thread in Dispose, so these need
@@ -70,6 +77,7 @@ internal sealed class AudioCapture : IDisposable
     private GainRamp volumeGain = null!;
     private ILoopbackRecorder? currentMicrophone;
     private AudioFormatConverter microphoneConverter = null!;
+    private AudioLimiter? microphoneLimiter;
 
     private readonly AudioLimiter limiter;
 
@@ -265,6 +273,8 @@ internal sealed class AudioCapture : IDisposable
             microphoneOn = false;
             mixer?.Flush();
             mixer = null;
+            currentMicrophone = null;
+            microphoneLimiter = null;
         }
         microphone?.Dispose();
         microphone = null;
@@ -330,9 +340,12 @@ internal sealed class AudioCapture : IDisposable
     public string TakeLevelReport()
     {
         static string Db(float v) => v > 0 ? $"{20 * Math.Log10(v):F1} dBFS" : "silence";
+        var mic = !microphoneOn ? "off" :
+            SeparateAudioTracks && MicrophoneSink is null ? "encoder unavailable" :
+            currentMicrophone is null ? "on, nothing received yet" : $"peak {Db(microphonePeak)}";
         var report = $"WASAPI buffers={bufferCount}, peak raw {Db(rawPeak)} -> recorded {Db(outPeak)}, " +
             $"volume compensation +{20 * Math.Log10(lastGain):F1} dB, limiter {20 * Math.Log10(limiter.LowestGain):F1} dB, " +
-            (microphoneOn ? $"microphone {(mixer is null ? "on, nothing received yet" : $"peak {Db(microphonePeak)}")}" : "microphone off");
+            $"microphone {mic}";
         rawPeak = 0f;
         outPeak = 0f;
         microphonePeak = 0f;
@@ -395,7 +408,7 @@ internal sealed class AudioCapture : IDisposable
         var (position, _) = Place(source, buffer, qpcPosition);
         lock (mixGate)
         {
-            if (!microphoneOn || buffer.IsEmpty)
+            if (!microphoneOn || buffer.IsEmpty || (SeparateAudioTracks && microphoneSink is null))
                 return;
 
             if (!ReferenceEquals(source, currentMicrophone))
@@ -404,9 +417,19 @@ internal sealed class AudioCapture : IDisposable
                 microphoneConverter = new AudioFormatConverter(source.Format, OutputFormat);
             }
 
-            mixer ??= new AudioMixer(OutputFormat.SampleRate, OutputFormat.Channels, Math.Max(recordedUntil, position - 10_000_000), OnMixed);
             var samples = microphoneConverter.Convert(microphoneConverter.Decode(buffer));
             microphonePeak = Math.Max(microphonePeak, Peak(samples));
+            if (SeparateAudioTracks)
+            {
+                // Each encoder places its own gaps on the shared clock. A loud microphone must
+                // neither duck the loopback nor advance its timeline while the system is silent.
+                microphoneLimiter ??= new AudioLimiter(OutputFormat.SampleRate, OutputFormat.Channels);
+                microphoneLimiter.Process(samples);
+                microphoneSink!(microphoneConverter.Encode(samples), position);
+                return;
+            }
+
+            mixer ??= new AudioMixer(OutputFormat.SampleRate, OutputFormat.Channels, Math.Max(recordedUntil, position - 10_000_000), OnMixed);
             mixer.Add(AudioMixer.Microphone, samples, position);
         }
     }
