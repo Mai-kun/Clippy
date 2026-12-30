@@ -244,15 +244,15 @@ jobs:
           fail_on_unmatched_files: true
           overwrite_files: false
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
-          name: Clippy ${{ github.ref_name }} — Discord Audio Reliability
+          name: Clippy ${{ github.ref_name }} — Monitor Selection & Device Recovery
           body: |
-            - Fixed a Windows audio handoff that could discard the first packets from a replacement capture source.
-            - Fixed Discord exclusion reverting to unfiltered system audio after repeated activation failures.
-            - Improved recovery when Discord restarts or its exclusion stream becomes unavailable.
-            - System audio now pauses and retries automatically when exclusion cannot be established.
-            - Improved documentation of Discord detection and audio transition limitations.
-            - Preserved existing recording optimizations, native tray functionality, Only RAM defaults, Hybrid support and configuration compatibility.
-
-            Controlled tests eliminated a reproduced 50 ms recorder-induced audio interruption. Actual source initialization delays may still cause audio gaps.
+            - Added persistent Windows monitor selection through the existing native tray menu.
+            - Added automatic primary monitor selection.
+            - Explicitly selected monitors are not silently replaced when unavailable.
+            - Improved graphics and audio recording recovery.
+            - Preserved intentional Pause during recovery.
+            - Started fresh replay history after incompatible capture-source changes.
+            - Preserved accepted exports during source transitions.
+            - Only RAM remains the default storage mode.
           draft: false
           generate_release_notes: false
