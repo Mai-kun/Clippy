@@ -48,6 +48,7 @@ internal static class AudioPipelineSelfTest
         RecoversFromLostDevice();
         RetriesUntilDeviceReturns();
         SwitchesDevices();
+        SupersededStartup();
         FollowsDefaultDevice();
         StopsWhileBusy();
     }
@@ -1094,6 +1095,27 @@ internal static class AudioPipelineSelfTest
         rig.ExpectSoundFrom("headset", "once it starts");
 
         Console.WriteLine("       device: 50 switches under load, a failed one keeps the old device");
+    }
+
+    private static void SupersededStartup()
+    {
+        var endpoints = new FakeEndpoints { Devices = { ["speakers"] = Stereo, ["headset"] = Stereo } };
+        var accepted = new ConcurrentQueue<string>();
+        using var supervisor = new LoopbackSupervisor(endpoints, "speakers",
+            (source, _, _) => accepted.Enqueue(source.DeviceId), _ => { }, Fast);
+        endpoints.OnStart = send =>
+        {
+            // Change the target while the first stream is still opening. Both
+            // streams deliver a packet synchronously before Start returns.
+            endpoints.OnStart = replacement => replacement([1], 2);
+            supervisor.SwitchTo("headset");
+            send([0], 1);
+        };
+        supervisor.Prepare();
+        supervisor.Start();
+        Require(SpinWait.SpinUntil(() => accepted.Contains("headset"), 3000), "the latest choice did not start");
+        Require(accepted.Count == 1 && endpoints.Opened.First().Disposed,
+            "a superseded stream delivered audio or remained open");
     }
 
     private static void FollowsDefaultDevice()

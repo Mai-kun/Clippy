@@ -84,7 +84,7 @@ internal sealed class LoopbackSupervisor : IDisposable
         public readonly ILoopbackRecorder Recorder = recorder;
         public string? Target = target;
         public EndpointMatch Match = match;
-        public bool Ended;
+        public volatile bool Ended;
         public bool Received;
         public long StartedAt;
     }
@@ -99,7 +99,7 @@ internal sealed class LoopbackSupervisor : IDisposable
     // Guards the state below. Held for a few instructions at a time, never across a call into a recorder
     // or an endpoint.
     private readonly object gate = new();
-    private string? target;
+    private volatile string? target;
     private Session? prepared;
     private Session? current;
     private Thread? worker;
@@ -340,6 +340,10 @@ internal sealed class LoopbackSupervisor : IDisposable
 
             if (early is not null && string.Equals(early.Recorder.DeviceId, id, StringComparison.OrdinalIgnoreCase))
             {
+                // The choice can change between format probing and startup, even
+                // when both resolve to the same endpoint (chosen vs stand-in).
+                early.Target = wanted;
+                early.Match = match;
                 next = early;
                 early = null;
             }
@@ -352,7 +356,7 @@ internal sealed class LoopbackSupervisor : IDisposable
             var session = next;
             lock (gate)
             {
-                if (stopping || !Allowed(session))
+                if (stopping || wanted != target || !Allowed(session))
                     return;
                 // Start can deliver before it returns. If there is no compatible producer,
                 // let this one feed the sink immediately. A normal device switch with a
@@ -370,7 +374,7 @@ internal sealed class LoopbackSupervisor : IDisposable
 
             lock (gate)
             {
-                if (stopping || !Allowed(session))
+                if (stopping || wanted != target || !Allowed(session))
                     return;
                 if (session.Ended)
                     throw new InvalidOperationException("Audio stream ended during startup.");
@@ -432,7 +436,10 @@ internal sealed class LoopbackSupervisor : IDisposable
     {
         lock (packetGate)
         {
-            if (accepting && ReferenceEquals(session, starting ?? current) && Allowed(session))
+            // A superseded Start may still be delivering synchronously. An already
+            // committed producer remains usable until a successful handoff.
+            if (accepting && !session.Ended && ReferenceEquals(session, starting ?? current) &&
+                (starting is null || session.Target == target) && Allowed(session))
             {
                 if (!session.Received)
                 {
