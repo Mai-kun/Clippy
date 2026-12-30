@@ -1,4 +1,6 @@
 #if WINDOWS
+using System.Diagnostics;
+
 namespace Clippy;
 
 internal sealed partial class ScreenCapture
@@ -116,19 +118,36 @@ internal sealed partial class ScreenCapture
             Change(capture, true);
             Resume(capture, storage, resumed);
             CheckFreshHistory(capture, 20);
-            CheckRecovery(capture);
+            CheckRecovery(capture, storage);
             if (capture.ExportRefusal(before) is null || snapshot.Video[0].Data[0] != 1 ||
                 snapshot.Video[1].Data[0] != 3 || snapshot.Audio[0].Data[0] != 2)
                 throw new InvalidOperationException("Recovery revived an old request or damaged an in-progress export.");
         }
 
-        private static void CheckRecovery(ScreenCapture capture)
+        private static void CheckRecovery(ScreenCapture capture, string storage)
         {
+            // These are process observations, including runtime workers and asynchronous
+            // Hybrid shutdown. Only deterministic producer and packet counts are assertions.
+            using var process = Process.GetCurrentProcess();
+            void Sample(int cycle)
+            {
+                process.Refresh();
+                var producers = (capture.encoder is { Failed: false } ? 1 : 0) +
+                                (capture.audioEncoder is { Failed: false } ? 1 : 0);
+                var packets = (capture.videoRing?.Count ?? 0, capture.audioRing?.Count ?? 0);
+                Console.WriteLine($"       synthetic {storage} cycle={cycle} private={process.PrivateMemorySize64} " +
+                    $"workingSet={process.WorkingSet64} handles={process.HandleCount} threads={process.Threads.Count} " +
+                    $"producers={producers} video={packets.Item1} audio={packets.Item2}");
+                if (capture.Paused ? producers != 0 || packets != (0, 0) : producers != 2 || packets != (2, 1))
+                    throw new InvalidOperationException("Unexpected producer or replay packet count after recovery.");
+            }
+
             // Hold queued workers back and run their exact reconciliation step synchronously.
             lock (capture.lifecycle)
             {
                 using var accepted = ClipBuilder.SliceReplay(capture.videoRing!, capture.audioRing!,
                     capture.videoSpool, capture.audioSpool, 20, 20.5);
+                Sample(0);
                 for (var i = 0; i < 4; i++)
                 {
                     var current = capture.generation;
@@ -160,6 +179,7 @@ internal sealed partial class ScreenCapture
                         accepted.Video[1].Data[0] != 8 || accepted.Audio[0].Data[0] != 7)
                         throw new InvalidOperationException("Recovery reused history, restarted twice or lost an export.");
                     CheckFreshHistory(capture, 30 + i);
+                    Sample(i + 1);
                 }
 
                 capture.SetSuspended(true);
@@ -181,6 +201,7 @@ internal sealed partial class ScreenCapture
                 capture.ApplyRecordingIntent();
                 if (!capture.Paused || capture.generation != paused || capture.audioRing is not null)
                     throw new InvalidOperationException("A queued resume reopened a closed recorder.");
+                Sample(5);
             }
         }
 
