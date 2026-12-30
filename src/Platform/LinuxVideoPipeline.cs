@@ -797,7 +797,9 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
         ffmpegDebugLog?.Dispose();
         ffmpegDebugLog = LinuxDebugLog.Attach(ffmpeg, LogPaths.Resolve(startLogDirectory, $"clippy-video-{encoderName}", ".ffmpeg-debug.log"));
 
-        // The encoder has been tried out by now, so an early exit means there is no display to grab.
+        // Timestamp packets as they arrive, including during the startup probe.
+        // Waiting here with stdout undrained collapses the first 700 ms into a burst.
+        StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         if (supervisor.WaitOrStopped(700))
             return false;
         if (ffmpeg.HasExited)
@@ -808,7 +810,6 @@ internal sealed partial class LinuxVideoPipeline : IDisposable
 
         Console.WriteLine($"Video: encoding {outputWidth}x{outputHeight} [{encoderName}] via x11grab at " +
             $"{config.VideoBitrateMbps} Mbit/s, GOP 1 s, no B-frames, codec {(IsHevc ? "HEVC" : "H.264")}.");
-        StartDrain(ffmpeg.StandardOutput.BaseStream, encoderName);
         return true;
     }
 
