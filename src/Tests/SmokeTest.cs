@@ -73,10 +73,72 @@ internal static class SmokeTest
             results.Check("Recording: pause releases both encoders and resumes with fresh replay", ScreenCapture.WindowsPauseSelfTest.Run);
             results.Check("Exit: a closed window or session stops the recorder, after the clip being written", CloseMessagesStop);
             results.Check("Audio: Media Foundation AAC generations drain and release", AudioPipelineSelfTest.RunAac);
+            results.Check("Audio: paired AAC encoders survive independent failure and retirement", PairedAac);
             results.Check("Audio: Discord exclusion survives failed activation and restart", AudioPipelineSelfTest.DiscordIsLeftOut);
             results.Check("Audio: the first filtered packets survive source startup", AudioPipelineSelfTest.DiscordStartupPackets);
             results.Check("Audio: gaps, losses, levels and device changes keep the track in sync", AudioPipelineSelfTest.Run);
         });
+    }
+
+    private static void PairedAac()
+    {
+        if (!File.Exists(Path.Combine(Environment.SystemDirectory, "mfaacenc.dll")))
+            throw new SelfTestSkippedException("this Windows has no Media Foundation AAC encoder");
+
+        var stereo = PcmFormat.Float32(48000, 2);
+        var mono = PcmFormat.Float32(44100, 1);
+        var system = new RingBuffer(2, isVideo: false);
+        var microphone = new RingBuffer(2, isVideo: false);
+        using var speakers = MfAudioEncoder.Start(stereo, 0);
+        using var mic = MfAudioEncoder.Start(mono, 0);
+        speakers.StartDrain(system);
+        mic.StartDrain(microphone);
+        Feed(speakers, stereo, 0);
+        Feed(mic, mono, 25);
+        mic.Dispose();
+        Check(mic, microphone, 44100, 25, 50);
+
+        // A failed format check after MFStartup must leave the other worker usable.
+        try
+        {
+            using var invalid = MfAudioEncoder.Start(PcmFormat.Float32(96000, 1), 0);
+            throw new InvalidOperationException("Unsupported rate accepted by AAC encoder");
+        }
+        catch (NotSupportedException) { }
+        Feed(speakers, stereo, 25);
+        var replacement = new RingBuffer(2, isVideo: false);
+        using var next = MfAudioEncoder.Start(mono, 0);
+        next.StartDrain(replacement);
+        Feed(next, mono, 50);
+        speakers.Dispose();
+        Check(speakers, system, 48000, 0, 50);
+        Feed(next, mono, 75);
+        next.Dispose();
+        Check(next, replacement, 44100, 50, 100);
+
+        static void Feed(MfAudioEncoder encoder, PcmFormat format, int first)
+        {
+            if (encoder.Failed || encoder.NativeResourcesReleased)
+                throw new InvalidOperationException("Closing a sibling retired the live transform");
+            var packet = new byte[format.SampleRate / 100 * format.BlockAlign];
+            for (int i = first; i < first + 25; i++)
+                encoder.Write(packet, i * 100_000L);
+        }
+
+        static void Check(MfAudioEncoder encoder, RingBuffer ring, int rate, int first, int end)
+        {
+            var packets = ring.Packets;
+            if (!encoder.NativeResourcesReleased || encoder.DroppedPackets != 0 || packets.Count == 0 ||
+                Math.Abs(ring.NewestSeconds - end / 100.0) > 4 * AudioTimeline.SamplesPerFrame / (double)rate)
+                throw new InvalidOperationException("AAC track failed to drain or release independently");
+            for (int i = 0; i < packets.Count; i++)
+            {
+                var expected = first / 100.0 + i * AudioTimeline.SamplesPerFrame / (double)rate;
+                if (Math.Abs(packets[i].CaptureClockSeconds - expected) > 0.001 ||
+                    Mp4Writer.AdtsSampleRate(packets[i].Span) != rate)
+                    throw new InvalidOperationException("Paired AAC tracks crossed formats or clocks");
+            }
+        }
     }
 
     private static void TrayMenuTheme()
