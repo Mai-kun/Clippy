@@ -50,6 +50,14 @@
     <StripSymbols>true</StripSymbols>
   </PropertyGroup>
 
+  <!-- net10.0 is platform-neutral. Tell the compatibility analyzer when this
+       executable targets Linux, without narrowing builds that omit the RID. -->
+  <ItemGroup Condition="'$(IsWindowsTarget)' != 'true' AND $(RuntimeIdentifier.StartsWith('linux-'))">
+    <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
+      <_Parameter1>linux</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
   <!-- The icon for the executable, and the source for the taskbar, the Alt-Tab entry and the tray:
        TrayIcon reads it back out of this binary with ExtractIconExW, so all four show the same
        thing. It has to be a real size set, not one image: the tray needs the 16x16 drawn verbatim
