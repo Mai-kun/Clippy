@@ -5,8 +5,8 @@ using System.Diagnostics;
 namespace Clippy;
 
 /// <summary>
-/// The Linux audio half: the default sink's monitor (what the speakers play) -- optionally mixed
-/// with the microphone -- re-encoded to AAC by ffmpeg, frame by frame, into the ring buffer.
+/// One AAC stream per pipeline. A sink monitor, optionally mixed with the microphone, or a
+/// dedicated source for Separate Tracks. Each instance keeps its own supervisor and sample clock.
 ///
 /// The input is PulseAudio's "-f pulse" demuxer, which under PipeWire is exactly the monitor of
 /// whatever sink <c>pactl get-default-sink</c> names -- the same system sound the Windows loopback
@@ -19,7 +19,7 @@ namespace Clippy;
 /// 1024 samples, so the ordinal is exact regardless of how ffmpeg batches its writes.
 /// <see cref="LinuxAudioClock"/> keeps that line on this machine's clock over days and across gaps.
 /// </summary>
-internal sealed class LinuxAudioPipeline : IDisposable
+internal sealed partial class LinuxAudioPipeline : IDisposable
 {
     public const int SampleRate = 48000;
     public const int SamplesPerFrame = 1024;
@@ -29,7 +29,9 @@ internal sealed class LinuxAudioPipeline : IDisposable
     private readonly Stopwatch stopwatch;
     private readonly LinuxPipelineSupervisor supervisor;
     private Thread? drainThread;
-    private int nativeSource;
+    private readonly bool microphoneOnly;
+    private readonly object packetGate = new();
+    private int currentSource;
     private int framesIn;
     private readonly LinuxAudioClock clock = new();
 
@@ -39,17 +41,19 @@ internal sealed class LinuxAudioPipeline : IDisposable
     // The arguments Start() was given, kept so the pipeline can rebuild itself when ffmpeg dies
     // on its own (suspend/resume, a PipeWire restart).
     private string startDevice = "";
+    internal string Device => startDevice;
     private string? startMicrophone;
     private string? startLogDirectory;
     private RingBuffer startRing = null!;
 
-    /// <summary>Set while ffmpeg records the default output, which it was given by name.</summary>
-    private Timer? defaultOutputTimer;
+    /// <summary>Set while ffmpeg records a default endpoint, which it was given by name.</summary>
+    private Timer? defaultDeviceTimer;
 
-    public LinuxAudioPipeline(Stopwatch stopwatch)
+    public LinuxAudioPipeline(Stopwatch stopwatch, bool microphoneOnly = false)
     {
         this.stopwatch = stopwatch;
-        supervisor = new LinuxPipelineSupervisor("Audio", StartPipeline, KillFfmpeg);
+        this.microphoneOnly = microphoneOnly;
+        supervisor = new LinuxPipelineSupervisor(microphoneOnly ? "Microphone" : "Audio", StartPipeline, KillFfmpeg);
     }
 
     /// <summary>
@@ -187,16 +191,23 @@ internal sealed class LinuxAudioPipeline : IDisposable
     public static List<(string Name, string Description)> ListSources()
     {
         var output = RunPactl("list", "sources") ?? "";
+        return ParseSources(output);
+    }
+
+    private static List<(string Name, string Description)> ParseSources(string output)
+    {
         var sources = new List<(string, string)>();
         string? name = null;
         string? description = null;
+        var monitor = false;
 
         void FlushCurrent()
         {
-            if (!string.IsNullOrEmpty(name) && !name.EndsWith(".monitor", StringComparison.Ordinal))
+            if (!monitor && !string.IsNullOrEmpty(name) && !name.EndsWith(".monitor", StringComparison.OrdinalIgnoreCase))
                 sources.Add((name, description ?? ""));
             name = null;
             description = null;
+            monitor = false;
         }
 
         foreach (var rawLine in output.Split('\n'))
@@ -205,6 +216,10 @@ internal sealed class LinuxAudioPipeline : IDisposable
             if (line.StartsWith("Source #", StringComparison.Ordinal))
             {
                 FlushCurrent();
+            }
+            else if (line.StartsWith("Monitor of Sink:", StringComparison.Ordinal))
+            {
+                monitor = line["Monitor of Sink:".Length..].Trim() != "n/a";
             }
             else if (name is null && line.StartsWith("Name:", StringComparison.Ordinal))
             {
@@ -226,8 +241,8 @@ internal sealed class LinuxAudioPipeline : IDisposable
     /// Starts the audio capture: tries the native in-process PipeWire + FDK-AAC pipeline first,
     /// falling back to ffmpeg if the native library or FDK-AAC is unavailable.
     /// </summary>
-    /// <param name="device">config.AudioDevice.</param>
-    /// <param name="microphone">config.MicrophoneDevice, or null when it is not to be recorded.</param>
+    /// <param name="device">The output device, or the input device on a microphone-only pipeline.</param>
+    /// <param name="microphone">The input device for mixing, or null when not mixing.</param>
     /// <returns>False when there is no sound yet; it is tried again until <see cref="Dispose"/>.</returns>
     public bool Start(string device, string? microphone, string? logDirectory, RingBuffer ring)
     {
@@ -241,6 +256,18 @@ internal sealed class LinuxAudioPipeline : IDisposable
     private bool StartPipeline()
     {
         clock.Restart();
+        if (microphoneOnly)
+        {
+            // The native ABI always opens a sink and optionally mixes a microphone into it.
+            // Never use it (or the system-only fallback) for a dedicated microphone track.
+            var input = IsDefault(startDevice) ? CurrentDefaultMic() : startDevice;
+            if (!IsMicrophone(input, ListSources()))
+            {
+                Console.WriteLine("Microphone: Separate Tracks needs a non-monitor input listed by pactl. Retrying.");
+                return false;
+            }
+            return StartFfmpegPipeline(input!, null);
+        }
         // Asked for every build: a sound server that has just started does not know its devices yet.
         var monitorSource = ResolveMonitorSource(startDevice);
         // The pipeline itself rolls back to system-sound-only when the mic will not open.
@@ -255,12 +282,16 @@ internal sealed class LinuxAudioPipeline : IDisposable
         return StartFfmpegPipeline(monitorSource, micSource is "" ? CurrentDefaultMic() : micSource);
     }
 
+    private static bool IsMicrophone(string? input, List<(string Name, string Description)> sources) =>
+        !string.IsNullOrWhiteSpace(input) && !IsDefault(input) && !input.StartsWith('@') &&
+        !input.EndsWith(".monitor", StringComparison.OrdinalIgnoreCase) && sources.Any(s => s.Name == input);
+
     private bool StartNativeAudio(string monitorSource, string? micSource)
     {
         try
         {
-            nativeAudioCallback = OnNativeAudioPacket;
-            nativeSource = supervisor.NextSource();
+            var source = NextSource();
+            nativeAudioCallback = (_, data, len, _) => OnNativeAudioPacket(source, data, len);
             var recordMic = micSource is not null ? 1 : 0;
             // An unnamed source lets the session manager link the default one and move the stream
             // along when the user picks another.
@@ -300,30 +331,88 @@ internal sealed class LinuxAudioPipeline : IDisposable
         }
     }
 
-    private void OnNativeAudioPacket(IntPtr userData, IntPtr adtsData, uint len, long timestampNs)
+    private void OnNativeAudioPacket(int source, IntPtr adtsData, uint len)
     {
         if (adtsData == IntPtr.Zero || len == 0)
         {
-            supervisor.Ended(nativeSource, "native audio stream disconnected");
+            supervisor.Ended(source, "native audio stream disconnected");
             return;
         }
 
-        supervisor.DataArrived();
-
         unsafe
         {
-            var span = new ReadOnlySpan<byte>((void*)adtsData, (int)len);
+            Publish(source, new ReadOnlySpan<byte>((void*)adtsData, (int)len), stopwatch.Elapsed.TotalSeconds);
+        }
+    }
+
+    // Retire both callback kinds before the bounded drain join. An old reader waking later
+    // must not advance the replacement's clock or write into its replay.
+    private int NextSource()
+    {
+        lock (packetGate) return currentSource = supervisor.NextSource();
+    }
+
+    private void Publish(int source, ReadOnlySpan<byte> frame, double arrival)
+    {
+        lock (packetGate)
+        {
+            if (source != currentSource || supervisor.Stopped) return;
+            supervisor.DataArrived();
             Interlocked.Increment(ref framesIn);
-            startRing.Push(span, clock.Next(stopwatch.Elapsed.TotalSeconds), isKeyframe: true);
+            startRing.Push(frame, clock.Next(arrival), isKeyframe: true);
         }
     }
 
     /// <summary>Builds the ffmpeg process (and its drain) against the remembered start arguments.</summary>
-    private bool StartFfmpegPipeline(string monitorSource, string? micSource)
+    private bool StartFfmpegPipeline(string device, string? micSource)
     {
+        if (microphoneOnly && (device.Length == 0 || micSource != null))
+            throw new InvalidOperationException("A microphone track requires exactly one named input.");
         // @DEFAULT_MONITOR@ is PulseAudio's magic name for the default output's monitor -- the right
         // fallback without pactl, and never the microphone.
-        var input = monitorSource.Length > 0 ? monitorSource : CurrentDefaultMonitor() ?? "@DEFAULT_MONITOR@";
+        var input = device.Length > 0 ? device : CurrentDefaultMonitor() ?? "@DEFAULT_MONITOR@";
+        var startInfo = FfmpegInput(input, micSource);
+
+        try
+        {
+            ffmpeg = Process.Start(startInfo);
+            if (ffmpeg is null)
+                return false;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            Console.WriteLine($"Audio: could not start ffmpeg ({ex.GetType().Name}: {ex.Message}).");
+            return false;
+        }
+
+        var name = microphoneOnly ? "clippy-microphone" : "clippy-audio";
+        debugLog = LinuxDebugLog.Attach(ffmpeg, LogPaths.Resolve(startLogDirectory, name, ".ffmpeg-debug.log"));
+
+        if (micSource is not null)
+        {
+            // A rejected mix input may roll back to system sound only in Mixed mode.
+            if (supervisor.WaitOrStopped(700))
+                return false;
+            if (ffmpeg.HasExited)
+            {
+                Console.WriteLine($"Audio: the microphone mix failed to start (ffmpeg exited with {ffmpeg.ExitCode}); " +
+                    "falling back to the system sound only.");
+                KillFfmpeg();
+                return StartFfmpegPipeline(device, micSource: null);
+            }
+        }
+
+        Console.WriteLine(microphoneOnly ? "Microphone: capturing a separate AAC track via ffmpeg." :
+            micSource is not null ? $"Audio: capturing the system sound + microphone '{micSource}' as AAC."
+            : "Audio: capturing the system sound as AAC.");
+        var source = StartDrain(ffmpeg);
+        if (microphoneOnly ? IsDefault(startDevice) : device.Length == 0)
+            FollowDefaultDevice(input, source);
+        return true;
+    }
+
+    private static ProcessStartInfo FfmpegInput(string input, string? micSource)
+    {
         var startInfo = new ProcessStartInfo
         {
             FileName = FfmpegLocator.Executable,
@@ -374,71 +463,36 @@ internal sealed class LinuxAudioPipeline : IDisposable
             startInfo.ArgumentList.Add(argument);
         }
 
-        try
-        {
-            ffmpeg = Process.Start(startInfo);
-            if (ffmpeg is null)
-                return false;
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-        {
-            Console.WriteLine($"Audio: could not start ffmpeg ({ex.GetType().Name}: {ex.Message}).");
-            return false;
-        }
-
-        debugLog = LinuxDebugLog.Attach(ffmpeg, LogPaths.Resolve(startLogDirectory, "clippy-audio", ".ffmpeg-debug.log"));
-
-        if (micSource is not null)
-        {
-            // Same probe idea as the video pipeline: a rejected input (mic gone, busy device)
-            // makes ffmpeg exit within a moment. Roll back to system-sound-only rather than
-            // leaving the recording without any audio at all.
-            if (supervisor.WaitOrStopped(700))
-                return false;
-            if (ffmpeg.HasExited)
-            {
-                Console.WriteLine($"Audio: the microphone mix failed to start (ffmpeg exited with {ffmpeg.ExitCode}); " +
-                    "falling back to the system sound only.");
-                KillFfmpeg();
-                return StartFfmpegPipeline(monitorSource, micSource: null);
-            }
-        }
-
-        Console.WriteLine(micSource is not null
-            ? $"Audio: capturing the system sound + microphone '{micSource}' as AAC."
-            : "Audio: capturing the system sound as AAC.");
-        var source = StartDrain(ffmpeg, startRing);
-        if (monitorSource.Length == 0)
-            FollowDefaultOutput(input, source);
-        return true;
+        return startInfo;
     }
 
     /// <summary>
     /// ffmpeg stays on the output it was given, so clips would go silent once the user switches to a
     /// headset. The new default gets a new ffmpeg.
     /// </summary>
-    private void FollowDefaultOutput(string input, int source)
+    private void FollowDefaultDevice(string input, int source)
     {
         var timer = new Timer(self =>
         {
-            if (CurrentDefaultMonitor() is { } monitor && monitor != input)
+            var current = microphoneOnly ? CurrentDefaultMic() : CurrentDefaultMonitor();
+            if (current != input && (current != null || microphoneOnly))
             {
-                supervisor.Ended(source, "the default output changed");
+                supervisor.Ended(source, "the default audio device changed");
                 return;
             }
             try { ((Timer)self!).Change(10_000, Timeout.Infinite); }
             catch (ObjectDisposedException) { /* torn down meanwhile */ }
         });
-        defaultOutputTimer = timer;
+        defaultDeviceTimer = timer;
         timer.Change(10_000, Timeout.Infinite);
     }
 
     /// <summary>Ends the native stream or ffmpeg. When it returns, nothing of it pushes into the ring any more.</summary>
     private void KillFfmpeg()
     {
-        supervisor.NextSource(); // the ends caused below are ours
-        defaultOutputTimer?.Dispose();
-        defaultOutputTimer = null;
+        NextSource(); // the ends caused below are ours
+        defaultDeviceTimer?.Dispose();
+        defaultDeviceTimer = null;
         if (nativeAudio != IntPtr.Zero)
         {
             try
@@ -463,12 +517,12 @@ internal sealed class LinuxAudioPipeline : IDisposable
         debugLog = null;
     }
 
-    private int StartDrain(Process ffmpegProcess, RingBuffer target)
+    private int StartDrain(Process ffmpegProcess)
     {
         var stdout = ffmpegProcess.StandardOutput.BaseStream;
         var parser = new AdtsFrameParser();
         var buffer = new byte[32 * 1024];
-        var source = supervisor.NextSource();
+        var source = NextSource();
         drainThread = new Thread(() =>
         {
             var endReason = "stdout closed";
@@ -477,15 +531,8 @@ internal sealed class LinuxAudioPipeline : IDisposable
                 var read = 0;
                 while (!supervisor.Stopped && (read = stdout.Read(buffer, 0, buffer.Length)) > 0)
                 {
-                    supervisor.DataArrived();
                     var arrival = stopwatch.Elapsed.TotalSeconds;
-                    parser.Append(buffer.AsSpan(0, read), arrival, (frame, captureSeconds) =>
-                    {
-                        Interlocked.Increment(ref framesIn);
-
-                        // ADTS frames are self-contained: every packet is a keyframe.
-                        target.Push(frame, clock.Next(captureSeconds), isKeyframe: true);
-                    });
+                    parser.Append(buffer.AsSpan(0, read), arrival, (frame, time) => Publish(source, frame, time));
                 }
                 if (read == 0)
                     endReason = "stdout reached EOF";

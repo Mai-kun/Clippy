@@ -108,6 +108,7 @@ internal static partial class LinuxSelfTest
         results.Check("video: scaled bounds agree across hardware, FIFO and direct X11", LinuxVideoPipeline.CheckScaling);
         results.Check("video: late bytes from a failed probe cannot enter the replacement stream", LinuxVideoPipeline.CheckLateDrain);
         results.Check("recording: pause retires both tracks without waiting for accepted exports", LinuxRecorder.CheckPause);
+        results.Check("audio: independent inputs never mix or accept retired callbacks", LinuxAudioPipeline.CheckSeparateInputs);
         results.Check("audio: startup and resume pad only to the first captured AAC frame", LinuxRecorder.CheckAudioStart);
         results.Check("export: Pause during a Hybrid read refuses the pending HEVC save", LinuxRecorder.CheckPendingExport);
         results.Check("export: a blocked destination reports the I/O error and allows retry", LinuxRecorder.CheckExportFailure);
@@ -967,6 +968,44 @@ internal static partial class LinuxSelfTest
         Own(desktop, "org.freedesktop.ScreenSaver");
         desktop.StartDispatch();
         return LinuxPortal.IsScreenLocked() ? null : "the lock screen went unnoticed";
+    }
+}
+
+internal sealed partial class LinuxAudioPipeline
+{
+    internal static string? CheckSeparateInputs()
+    {
+        var sources = ParseSources("Source #1\nName: sink.monitor\nSource #2\nName: loopback\nMonitor of Sink: sink\n" +
+            "Source #3\nName: mic\nMonitor of Sink: n/a\nSource #4\nName: @DEFAULT_MONITOR@");
+        foreach (var invalid in new[] { null, "", "default", "missing", "sink.monitor", "loopback", "@DEFAULT_MONITOR@" })
+            if (IsMicrophone(invalid, sources)) return "a missing or loopback microphone was accepted";
+        if (!IsMicrophone("mic", sources)) return "valid microphone missing";
+        var micArgs = FfmpegInput("mic", null).ArgumentList;
+        if (micArgs.Count(a => a == "-i") != 1 || micArgs[micArgs.IndexOf("-i") + 1] != "mic" ||
+            micArgs.Contains("-filter_complex") || micArgs.Contains("@DEFAULT_MONITOR@"))
+            return "the microphone command includes a second source";
+        var mixed = FfmpegInput("sink.monitor", "mic").ArgumentList;
+        if (mixed.Count(a => a == "-i") != 2 || !mixed.Any(a => a.Contains("amix=inputs=2")))
+            return "mixed mode lost its mixer";
+
+        var stopwatch = Stopwatch.StartNew();
+        using var system = new LinuxAudioPipeline(stopwatch) { startRing = new RingBuffer(32, false) };
+        using var mic = new LinuxAudioPipeline(stopwatch, microphoneOnly: true) { startRing = new RingBuffer(32, false) };
+        var speaker = system.NextSource();
+        var retired = mic.NextSource();
+        system.Publish(speaker, [1], 0);
+        mic.Publish(retired, [2], 0.125);
+        var live = mic.NextSource();
+        mic.clock.Restart();
+        mic.Publish(retired, [3], 90);
+        mic.Publish(live, [4], 1.5);
+        system.Publish(speaker, [5], 0.025);
+        var sound = system.startRing.Packets;
+        var voice = mic.startRing.Packets;
+        return sound.Count == 2 && voice.Count == 2 && sound[0].Span[0] == 1 && sound[1].Span[0] == 5 &&
+            sound[1].CaptureClockSeconds == 1024.0 / 48000 && voice[0].CaptureClockSeconds == 0.125 &&
+            voice[1].CaptureClockSeconds == 1.5 && voice[1].Span[0] == 4
+            ? null : "an audio pipeline received the other source's time or stale packets";
     }
 }
 
