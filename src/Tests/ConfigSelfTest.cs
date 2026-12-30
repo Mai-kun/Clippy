@@ -36,6 +36,7 @@ internal static class ConfigSelfTest
         results.Check("Config: presets preserve manual settings and unrelated options across restarts", VideoPresets);
         results.Check("Config: monitor selection survives upgrade and unrelated settings changes", MonitorSettings);
         results.Check("Config: tray theme defaults, normalization and fallback", TrayThemeSettings);
+        results.Check("Config: audio mode and menu icons preserve older settings", AudioModeAndMenuIcons);
         results.Check("Config: a broken file is kept and reported", BrokenFile);
         results.Check("Config: a value that had to be corrected is reported", CorrectionsAreReported);
         results.Check("Config: the storage limit never moves to another folder", LimitStaysWithItsFolder);
@@ -400,6 +401,43 @@ internal static class ConfigSelfTest
             Expect(File.ReadAllText(path), shared.Replace("6", "12"), "preserved Windows selection");
         });
 #endif
+    }
+
+    private static void AudioModeAndMenuIcons()
+    {
+        const string legacy = """
+            { "RecordMicrophone": true, "IgnoreDiscord": true, "VideoBitrateMbps": 20,
+              "TrayTheme": "dark", "BufferStorageMode": "hybrid", "ShortClipHotkey": "F6" }
+            """;
+        WithConfigFile(legacy, path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect((config.AudioMode, config.SeparateAudioTracks, config.TrayMenuIcons), ("mixed", false, true), "upgrade defaults");
+            config.Save();
+            Expect(File.ReadAllText(path), legacy, "no implicit migration");
+            File.WriteAllText(path, legacy.Replace("}", ", \"TrayMenuIcons\": false }"));
+            config.Update(c => c.AudioMode = "separate");
+            var saved = ClippyConfig.LoadFrom(path);
+            Expect((saved.SeparateAudioTracks, saved.TrayMenuIcons, saved.Problem), (true, false, (string?)null), "mode and icon opt-out");
+            Expect((saved.RecordMicrophone, saved.IgnoreDiscord, saved.VideoBitrateMbps, saved.TrayTheme, saved.BufferStorageMode, saved.ShortClipHotkey),
+                (true, true, 20, "dark", "hybrid", "F6"), "unrelated settings");
+        });
+
+        WithConfigFile("""{ "AudioMode": " SePaRaTe " }""", path =>
+        {
+            var config = ClippyConfig.LoadFrom(path);
+            Expect((config.AudioMode, config.RecordMicrophone), ("separate", false), "mode never enables the microphone");
+        });
+
+        foreach (var value in new[] { "\"unknown\"", "null", "true" })
+        {
+            WithConfigFile($"{{ \"AudioMode\": {value}, \"TrayMenuIcons\": 0, \"IgnoreDiscord\": false }}", path =>
+            {
+                var config = ClippyConfig.LoadFrom(path);
+                Expect((config.AudioMode, config.TrayMenuIcons, config.IgnoreDiscord), ("mixed", true, false), "invalid fields");
+                Expect(config.Problem?.Contains("AudioMode") == true && config.Problem.Contains("TrayMenuIcons"), true, "both errors reported");
+            });
+        }
     }
 
     private static void TrayThemeSettings()

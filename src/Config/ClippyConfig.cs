@@ -74,6 +74,9 @@ public sealed class ClippyConfig
     /// <summary>Preferred tray menu theme, read from config.json at startup. "system" follows the desktop.</summary>
     public string TrayTheme { get; set; } = "system";
 
+    /// <summary>Show icons beside native tray actions when supported by the desktop.</summary>
+    public bool TrayMenuIcons { get; set; } = true;
+
 #if WINDOWS
     /// <summary>Empty follows the primary display. Every other value requires an exact device interface path.</summary>
     public string WindowsMonitor { get; set; } = "";
@@ -201,6 +204,12 @@ public sealed class ClippyConfig
     /// </summary>
     public string AudioEncoder { get; set; } = "media_foundation";
 
+    /// <summary>"mixed" keeps a single track. "separate" stores enabled sources independently.</summary>
+    public string AudioMode { get; set; } = "mixed";
+
+    [JsonIgnore]
+    public bool SeparateAudioTracks => string.Equals(AudioMode, "separate", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// The audio render device whose loopback gets recorded. "default" (the default) follows the
     /// system's default output; any other value is the endpoint's ID or exact friendly name, as
@@ -218,10 +227,8 @@ public sealed class ClippyConfig
     public bool IgnoreDiscord { get; set; } = true;
 
     /// <summary>
-    /// Mix the microphone over the system sound into the same audio track. Off by default: a
-    /// commentary track is a deliberate choice, not something a screen recorder should assume. A
-    /// microphone that fails to open leaves the system sound alone: Windows keeps trying, Linux goes without
-    /// for that run.
+    /// Record the microphone only when explicitly enabled. AudioMode controls whether it is mixed
+    /// with the system sound or recorded as a separate track.
     /// </summary>
     public bool RecordMicrophone { get; set; } = false;
 
@@ -440,6 +447,8 @@ public sealed class ClippyConfig
             () => NotificationType = "overlay");
         TrayTheme = TrayTheme.Trim().ToLowerInvariant();
         Check(nameof(TrayTheme), TrayTheme is "system" or "light" or "dark", () => TrayTheme = "system");
+        AudioMode = AudioMode.Trim().ToLowerInvariant();
+        Check(nameof(AudioMode), AudioMode is "mixed" or "separate", () => AudioMode = "mixed");
         if (string.IsNullOrWhiteSpace(MicrophoneDevice))
             MicrophoneDevice = "default";
 
