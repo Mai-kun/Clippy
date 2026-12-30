@@ -189,7 +189,7 @@ internal sealed partial class ScreenCapture
     private void ReleaseDevice()
     {
         pixels = [];
-        try { ReleaseStagingTexture(); }
+        try { ReleaseVideoSurfaces(); }
         finally { ReleaseDeviceSet(ref d3d11Device, ref d3d11Context, ref direct3DDevice); }
     }
 

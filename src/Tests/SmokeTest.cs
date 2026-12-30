@@ -63,6 +63,7 @@ internal static class SmokeTest
             results.Check("Tray menu: Windows theme selection and native fallback", TrayMenuTheme);
             WindowsMenuLifetime.Run(results);
             results.Check("Monitor: automatic, explicit, unavailable and restored displays", MonitorSelection);
+            results.Check("Video: D3D11 scales BGRA frames on WARP and replaces pool inputs", ScaleVideo);
             results.Check("Export notification: custom sound path resolution", CustomSoundPath);
             results.Check("Folder picker: runs on an STA thread", FolderPickerApartment);
             results.Check("Update: waits for the clip being written", UpdateWaitsForExport);
@@ -376,6 +377,45 @@ private static void FolderPickerApartment()
                             $"{od.DesktopCoordinates.Bottom - od.DesktopCoordinates.Top}, attached={od.AttachedToDesktop}");
                     }
                 }
+            }
+        }
+    }
+
+    private static void ScaleVideo()
+    {
+        D3D11.D3D11CreateDevice(IntPtr.Zero, DriverType.Warp, DeviceCreationFlags.BgraSupport,
+            [FeatureLevel.Level_11_0], out var device, out _, out var context).CheckError();
+        using (device)
+        using (context)
+        using (var scaler = new D3D11Scaler(device, context, 8, 6, 3))
+        using (var read = device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm,
+            8, 6, 1, 1, BindFlags.None, ResourceUsage.Staging, CpuAccessFlags.Read)))
+        {
+            // Only the test reads pixels back. Mark each quadrant and change the colors
+            // across pools to catch stale input, incorrect channel order or flipped UVs.
+            uint[] colors = [0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff];
+            uint[] data = new uint[16 * 12];
+            foreach (var bind in new[] { BindFlags.ShaderResource, BindFlags.None })
+            {
+                for (int i = 0; i < data.Length; ++i)
+                    data[i] = colors[(i % 16 / 8) + (i / 96) * 2];
+                using var source = device.CreateTexture2D<uint>(data, Format.B8G8R8A8_UNorm, 16, 12, bindFlags: bind);
+                scaler.Draw(source);
+                scaler.Draw(source);
+                context.CopyResource(read, scaler.Output);
+                var mapped = context.Map(read, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+                try
+                {
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        int offset = (i / 2 * 5 * (int)mapped.RowPitch) + (i % 2 * 7 * 4);
+                        if ((uint)System.Runtime.InteropServices.Marshal.ReadInt32(mapped.DataPointer, offset) != colors[i])
+                            throw new InvalidOperationException($"Unexpected color in corner {i} ({bind}).");
+                    }
+                }
+                finally { context.Unmap(read, 0); }
+                scaler.ReleaseInputs();
+                Array.Reverse(colors);
             }
         }
     }

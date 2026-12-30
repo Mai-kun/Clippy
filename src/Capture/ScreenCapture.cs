@@ -335,6 +335,9 @@ internal sealed partial class ScreenCapture : IDisposable
     /// sharp. That is what <see cref="RepeatStillPicture"/> is for.
     /// </remarks>
     private readonly int activeFrameRate;
+    private readonly string activeResolution;
+    private D3D11Scaler? scaler;
+    private bool scaledHeldFrame;
 
     /// <summary>
     /// Opens nothing, so that it cannot fail or take long: the tray icon, which is how Clippy says what is
@@ -348,6 +351,7 @@ internal sealed partial class ScreenCapture : IDisposable
         activeHevc = this.config.UseHevc;
         // A pending tray choice must not affect a replacement encoder before Restart.
         activeFrameRate = this.config.VideoFrameRate;
+        activeResolution = this.config.VideoResolution;
         limiter = new(1.0 / activeFrameRate);
         repeater = new(1.0 / activeFrameRate);
         this.outputDirectory = outputDirectory;
@@ -437,6 +441,8 @@ internal sealed partial class ScreenCapture : IDisposable
         using var frame = heldFrame;
         var target = item;
         (framePool, session, heldFrame, item) = (null, null, null, null);
+        scaledHeldFrame = false;
+        scaler?.ReleaseInputs();
         if (events is null) return;
         try
         {
@@ -896,6 +902,7 @@ internal sealed partial class ScreenCapture : IDisposable
     {
         heldFrame?.Dispose();
         heldFrame = frame;
+        scaledHeldFrame = false;
     }
 
     /// <summary>Gives one picture to the encoder, in the form that encoder takes. The caller holds sync.</summary>
@@ -910,7 +917,27 @@ internal sealed partial class ScreenCapture : IDisposable
         // The texture is opened here and released immediately after: the encoder reads it where it
         // lives, and heldFrame is what keeps the surface from being recycled.
         long prepare = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
-        using var texture = CaptureInterop.GetTexture(frame.Surface);
+        using var source = scaledHeldFrame ? null : CaptureInterop.GetTexture(frame.Surface);
+        if (scaler is not null && !scaledHeldFrame)
+        {
+            try
+            {
+                scaler.Draw(source!);
+                scaledHeldFrame = true;
+            }
+            catch (Exception ex)
+            {
+                deviceLost = captureLost = true;
+                problem = $"GPU scaling to {activeResolution} failed. Choose Native and Restart.";
+                if (!failureShown)
+                {
+                    failureShown = true;
+                    Tell("Not Recording", problem, notRecording: true);
+                }
+                throw new InvalidOperationException($"{problem} {ex.Message}", ex);
+            }
+        }
+        var texture = scaler?.Output ?? source!;
         if (prepare != 0) CaptureTrace.Write(14, prepare, Stopwatch.GetTimestamp());
 
         // The capture and the direct encoder work on the same D3D11 device, so that one takes the texture
@@ -983,7 +1010,8 @@ internal sealed partial class ScreenCapture : IDisposable
                         if (failureShown)
                             Tell("Recording Resumed", "Screen capture is working again.");
                         failureShown = false;
-                        UpdateService.LogDiagnostic($"Capture: recording at {videoWidth}x{videoHeight}.");
+                        var output = VideoSize.Fit(videoWidth, videoHeight, activeResolution);
+                        UpdateService.LogDiagnostic($"Capture: recording at {output.Width}x{output.Height}.");
                     }
                     if (IsActive(current) && !TopologyPending) KeepAlive();
                     return;
@@ -1161,12 +1189,13 @@ internal sealed partial class ScreenCapture : IDisposable
         if (deviceLost)
         {
             var size = target.Size;
+            var output = VideoSize.Fit(size.Width, size.Height, activeResolution);
             void Open(out ID3D11Device device, out ID3D11DeviceContext context) =>
-                CreateD3D11Device(size.Width, size.Height, out device, out context);
+                CreateD3D11Device(output.Width, output.Height, out device, out context);
 
             ReplaceDevice(ref d3d11Device, ref d3d11Context, ref direct3DDevice,
-                Open, CaptureInterop.CreateDirect3DDevice, ReleaseStagingTexture);
-            RestartVideoPipeline(size.Width, size.Height);
+                Open, CaptureInterop.CreateDirect3DDevice, ReleaseVideoSurfaces);
+            RestartVideoPipeline(size.Width, size.Height, output);
         }
 
         if (Paused || Interrupted || stopped.IsSet)
@@ -1272,7 +1301,7 @@ internal sealed partial class ScreenCapture : IDisposable
     ///
     /// Called with the capture lock already held, like the rest of OnFrameArrived.
     /// </summary>
-    private void RestartVideoPipeline(int newWidth, int newHeight)
+    private void RestartVideoPipeline(int newWidth, int newHeight, (int Width, int Height) output)
     {
         long start = CaptureTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
         if (videoPath is not null && videoRing is { } ring)
@@ -1281,9 +1310,23 @@ internal sealed partial class ScreenCapture : IDisposable
             encoder?.Dispose();
             if (Paused || Interrupted || stopped.IsSet)
                 return;
-            var replacement = StartVideoEncoder(videoPath, newWidth, newHeight);
+            D3D11Scaler? next = null;
+            if (output != (newWidth, newHeight))
+            {
+                try
+                {
+                    next = new D3D11Scaler(d3d11Device!, d3d11Context!, output.Width, output.Height, FramePoolBufferCount);
+                }
+                catch (Exception ex)
+                {
+                    throw new NoEncoderException($"GPU scaling to {activeResolution} unavailable. Choose Native and Restart.",
+                        $"D3D11 scaling failed ({ex.GetType().Name}: {ex.Message}).");
+                }
+            }
+            IVideoEncoder? replacement = null;
             try
             {
+                replacement = StartVideoEncoder(videoPath, output.Width, output.Height);
                 if (Paused || Interrupted || stopped.IsSet)
                     return;
 
@@ -1299,14 +1342,17 @@ internal sealed partial class ScreenCapture : IDisposable
                 }
 
                 replacement.StartDrain(ring);
+                scaler = next;
                 encoder = replacement;
             }
             finally
             {
+                if (!ReferenceEquals(scaler, next))
+                    next?.Dispose();
                 if (!ReferenceEquals(encoder, replacement))
-                    replacement.Dispose();
+                    replacement?.Dispose();
             }
-            Console.WriteLine($"Encoding {newWidth}x{newHeight} into the ring.");
+            Console.WriteLine($"Encoding {newWidth}x{newHeight} at {output.Width}x{output.Height} into the ring.");
         }
 
         videoWidth = newWidth;
@@ -1515,6 +1561,14 @@ internal sealed partial class ScreenCapture : IDisposable
     }
 
     /// <summary>Has to come before the device it was created on goes.</summary>
+    private void ReleaseVideoSurfaces()
+    {
+        using var previous = scaler;
+        scaler = null;
+        scaledHeldFrame = false;
+        ReleaseStagingTexture();
+    }
+
     private void ReleaseStagingTexture()
     {
         using var texture = stagingTexture;
