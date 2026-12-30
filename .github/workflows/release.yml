@@ -223,14 +223,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      # Native AOT on linux-x64 needs a C compiler for the link step and zlib headers for the
-      # compression backing .NET's own zlib usage. The --test-mp4 selftest skips its deep checks
-      # without ffprobe, which comes with ffmpeg, so the last line fails the job when it is missing.
-      - name: Enable AOT prerequisites
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang zlib1g-dev libpipewire-0.3-dev libfdk-aac-dev ffmpeg
-          ffprobe -version
+      - name: Set up Linux build and test prerequisites
+        run: bash .github/scripts/setup-linux.sh --aot
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable

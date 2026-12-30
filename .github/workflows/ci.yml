@@ -65,11 +65,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Install the libraries and ffprobe
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libpipewire-0.3-dev libfdk-aac-dev ffmpeg
-          ffprobe -version
+      - name: Set up Linux build and test prerequisites
+        run: bash .github/scripts/setup-linux.sh
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
