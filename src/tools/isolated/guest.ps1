@@ -40,6 +40,8 @@ function Invoke-UpgradeRehearsal {
     $exe = "$app\Clippy.exe"
     $config = "$app\config.json"
     $clip = "$app\clips\renamed-highlight.mp4"
+    $savedClip = "$app\clips\clip_2026-01-01_01-01-01.mp4"
+    $monitor = '\\?\DISPLAY#QUALIFICATION#EXPLICIT'
     $silent = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /DIR=$app"
     Invoke-Probe install "$silent /TASKS=!autostart,!desktopicon /LOG=$out\install.txt" "$work\setup.exe"
     if ($r.install -or !(Test-Path "$app\unins000.exe")) { throw 'Baseline install failed' }
@@ -48,14 +50,17 @@ function Invoke-UpgradeRehearsal {
     $candidate = (Get-FileHash "$work\Clippy.exe").Hash
     if ($candidate -eq $r.previousHash) { throw 'Baseline already contains the candidate executable' }
 
-    # No TrayTheme in the old file. A renamed sentinel checks byte preservation only.
+    # No FPS or resolution in the old file. Both clips are byte sentinels.
     @{
         BufferStorageMode='hybrid'; ShortClipHotkey='F6'; LongClipHotkey='F7'
+        WindowsMonitor=$monitor
         VideoBitrateMbps=20; CheckForUpdates=$false; NotificationType='none'
         PlaySoundNotification=$false; OutputFolder='clips'
     } | ConvertTo-Json | Set-Content $config -Encoding Ascii
     $null = New-Item -ItemType Directory "$app\clips" -Force
     'test-owned clip sentinel' | Set-Content $clip -Encoding Ascii
+    'test-owned saved clip' | Set-Content $savedClip -Encoding Ascii
+    $savedHash = (Get-FileHash $savedClip).Hash
     $configHash = (Get-FileHash $config).Hash
     $clipHash = (Get-FileHash $clip).Hash
 
@@ -81,10 +86,14 @@ function Invoke-UpgradeRehearsal {
     if ($r.storage -ne 'hybrid' -or ($r.hotkeys -join ',') -ne 'F6,F7') { throw 'Changed replay settings' }
     $r.configPreserved = (Get-FileHash $config).Hash -eq $configHash
     $r.clipPreserved = (Get-FileHash $clip).Hash -eq $clipHash
+    $r.savedClipPreserved = (Get-FileHash $savedClip).Hash -eq $savedHash
+    $r.monitorPreserved = $settings.WindowsMonitor -ceq $monitor
+    if (!$r.savedClipPreserved -or !$r.monitorPreserved) { throw 'Upgrade changed monitor or saved clip' }
     if (!$r.configPreserved -or !$r.clipPreserved) { throw 'Upgrade changed user data' }
 
     Invoke-Probe uninstall "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=$out\uninstall.txt" "$app\unins000.exe"
-    if ((Test-Path $exe) -or (Get-FileHash $config).Hash -ne $configHash -or (Get-FileHash $clip).Hash -ne $clipHash) {
+    if ((Test-Path $exe) -or (Get-FileHash $config).Hash -ne $configHash -or
+            (Get-FileHash $clip).Hash -ne $clipHash -or (Get-FileHash $savedClip).Hash -ne $savedHash) {
         throw 'Uninstall left the recorder or changed user data'
     }
 }
