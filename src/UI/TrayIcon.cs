@@ -343,6 +343,8 @@ public sealed partial class TrayIcon : IDisposable
     internal Action? monitorSelected;
     private WindowsDisplay[] monitors = [];
     private bool menuOpen;
+    private nint pendingAudioMenu;
+    private const int WM_INITMENUPOPUP = 0x0117;
 
     /// <summary>Set by ScreenCapture.RunVideo so a pick from the Audio Device menu retargets the
     /// live loopback, not just the config file. Invoked with the endpoint's ID.</summary>
@@ -637,6 +639,16 @@ public sealed partial class TrayIcon : IDisposable
             return message == WM_DEVICECHANGE ? 1 : 0;
         }
 
+        if (message == WM_INITMENUPOPUP && wParam != 0 && wParam == pendingAudioMenu)
+        {
+            // One snapshot per popup session, even when the pointer leaves and returns.
+            pendingAudioMenu = 0;
+            AppendAudioSubmenu(wParam);
+            AppendMicrophoneSubmenu(wParam);
+            AppendMenu(wParam, MF_STRING | (config.IgnoreDiscord ? MF_CHECKED : 0), IDC_IGNORE_DISCORD, "Ignore Discord Sound");
+            return 0;
+        }
+
         if (message == WM_TRAY)
         {
             // A message box pumps messages. A second menu would open a second question over the first.
@@ -717,6 +729,7 @@ public sealed partial class TrayIcon : IDisposable
         }
         finally
         {
+            pendingAudioMenu = 0;
             menuOpen = false;
             DestroyMenu(menu);
         }
@@ -1034,9 +1047,10 @@ public sealed partial class TrayIcon : IDisposable
         Submenu(audio, "Audio Mode",
             new(TraySettings.MixedAudio, TraySettings.AudioModeLabel(activeSeparate, separate, false), !separate),
             new(TraySettings.SeparateTracks, TraySettings.AudioModeLabel(activeSeparate, separate, true), separate));
-        AppendAudioSubmenu(audio);
-        AppendMicrophoneSubmenu(audio);
-        AppendMenu(audio, MF_STRING | (config.IgnoreDiscord ? MF_CHECKED : 0), IDC_IGNORE_DISCORD, "Ignore Discord Sound");
+        // Enumerate endpoints only when Windows is about to show Audio Settings.
+        pendingAudioMenu = audio;
+        audioDevices = [];
+        microphones = [];
 
         var hotkeys = Submenu(menu, "Hotkeys");
         icons?.AddLast(menu, Glyph.Hotkeys);

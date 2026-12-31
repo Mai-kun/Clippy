@@ -505,6 +505,13 @@ internal static class TraySelfTest
                     labels?.Add(label);
                     if (sub != 0)
                     {
+                        if (label == "Audio Settings")
+                        {
+                            Expect(GetMenuItemCount(sub), 1, "defer endpoint discovery until Audio Settings opens");
+                            Tray.WndProc(0, 0x0117, sub, 0);
+                            Tray.WndProc(0, 0x0117, sub, 0);
+                            Expect(GetMenuItemCount(sub), 4, "populate device menus once per session");
+                        }
                         Read(sub, label);
                         continue;
                     }

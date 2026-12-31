@@ -107,6 +107,8 @@ internal static class WindowsMenuLifetime
                 var menu = tray.BuildMenu(icons: icons);
                 if (menu == 0)
                     throw new InvalidOperationException($"BuildMenu failed on menu {i} of {count}.");
+                // Exercise lazy device submenus too, as if Audio Settings had opened.
+                tray.WndProc(0, 0x0117, GetSubMenu(menu, 11), 0);
                 // Windows recursively destroys all submenus owned by the root.
                 if (!DestroyMenu(menu))
                     throw new Win32Exception(Marshal.GetLastPInvokeError(), $"DestroyMenu failed on menu {i} of {count}.");
@@ -126,6 +128,9 @@ internal static class WindowsMenuLifetime
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern int GetGuiResources(nint process, int flags);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetSubMenu(nint menu, int position);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyMenu(nint menu);
