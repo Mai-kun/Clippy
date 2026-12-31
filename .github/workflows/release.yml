@@ -244,18 +244,20 @@ jobs:
           fail_on_unmatched_files: true
           overwrite_files: false
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
-          name: Clippy ${{ github.ref_name }} — Video Configuration & Quality Presets
+          name: Clippy ${{ github.ref_name }} — Audio & Native Tray Enhancements
           body: |
-            Choose your recording settings from the native **Video Settings** tray menu.
+            **Audio Settings → Audio Mode** now offers two choices.
 
-            - Set a recording target of **30 or 60 FPS**.
-            - Choose **Native, 1080p, 900p, 720p or 480p**. Clippy preserves the source aspect ratio and never upscales.
-            - Apply **Performance** (720p, 30 FPS, 3 Mbps), **Balanced** (Native, 60 FPS, 6 Mbps) or **Quality** (Native, 60 FPS, 12 Mbps). Choose **Custom** to restore your last manual combination.
-            - Windows scales video on the GPU. Linux integrates scaling with the capture backends.
-            - Existing settings and custom bitrates are preserved. Only RAM remains the default.
+            - **Mixed** remains the default. System sound and an enabled microphone share one AAC track.
+            - **Separate Tracks** saves system sound and an enabled microphone as independent AAC tracks in one MP4. Many players play only one selected track at a time. Use the player's audio track selector to switch between them.
 
-            **Windows:** Save any replay you want to keep, then choose **Restart** to apply pending video settings. Restart clears unsaved history.
+            Save any replay you want to keep before choosing **Restart** to apply an audio mode change. In Separate Tracks, turning microphone recording on or off starts fresh replay history.
 
-            **Software encoding:** The Mbps values are hardware targets. CPU encoding uses CRF 20, so changing only the bitrate does not change software encoding quality.
+            **Native tray menus**
+
+            - Optional menu icons help identify common actions. To hide them, set `"TrayMenuIcons": false` in config.json and restart. This preference is available only in the configuration file.
+            - Windows keeps native rendering when forced dark menus are unsupported, including on the tested Windows 11 build 26300. Linux panels control how icons appear.
+
+            This release improves compatibility with recent FFmpeg versions and preserves existing recording settings, Only RAM as the default and Hybrid storage support.
           draft: false
           generate_release_notes: false
