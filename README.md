@@ -84,7 +84,7 @@ Next to `Clippy.exe` (on Linux in `~/.local/share/Clippy`) you'll find `config.e
 | `LogsFolder` | `logs` | Folder for the logs of ffmpeg. At startup only the 10 newest session logs are kept; no other file in the folder is touched. Clippy's own logs are always in `logs` next to the program |
 | `TrayTheme` | `system` | Config only. After **Restart**, Windows requests the system (`system`), light (`light`) or dark (`dark`) menu appearance. High contrast and unsupported builds, including Windows 11 build 26300 and later, keep native defaults. The Linux desktop controls rendering. |
 | `TrayMenuIcons` | `true` | Set to `false` in config.json and choose **Restart** to hide menu icons. Windows omits them in high contrast or if contrast detection fails. Linux panels may hide or restyle them. The Clippy tray icon stays the same. |
-| `TrayMenuAnimations` | `false` | Windows requests an unanimated root popup. Set to `true` and restart to restore system behavior. Windows controls fade effects and submenu delays. |
+| `TrayMenuAnimations` | `false` | On Windows, Clippy requests no animation for the root popup. [TPM_NOANIMATION](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackpopupmenuex) still applies when menu fading is enabled. Set to `true` and restart to restore system behavior. Nested submenu animation was not independently verified. |
 | `BufferStorageMode` | `ram_only` | Replay storage, either `ram_only` or `hybrid` |
 | `MaxBufferMemoryMB` | `1024` | Shared video and audio buffer limit in MiB for Only RAM (1–4096) |
 | `ShortClipSeconds` | `30` | Short clip length (F8), greater than 0 and up to 1800 seconds |
