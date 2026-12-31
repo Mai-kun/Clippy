@@ -752,33 +752,12 @@ public sealed partial class TrayIcon : IDisposable
         Add(IDC_CHECK_UPDATES, TraySettings.UpdateLabel(UpdateService.AvailableTag), Glyph.Update);
         Add(IDC_RESTART, "Restart", Glyph.Restart);
         Add(IDC_EXIT, "Exit", Glyph.Exit);
-        PreferLeftCascade(menu);
         return menu;
 
         void Add(uint id, string label, Glyph glyph, uint flags = MF_STRING)
         {
             if (AppendMenu(menu, flags, id, label) && flags != MF_GRAYED)
                 icons?.AddLast(menu, glyph);
-        }
-    }
-
-    [LibraryImport("user32.dll")] private static partial nint GetSubMenu(nint menu, int position);
-    [LibraryImport("user32.dll")] private static partial int GetMenuItemCount(nint menu);
-    [LibraryImport("user32.dll")] private static unsafe partial int SetMenuItemInfoW(nint menu, uint index, int byPosition, MenuIcons.Item* item);
-
-    // Apply after construction so newly appended commands cannot inherit ordering
-    // flags. All submenu headers are plain strings. USER32 still handles edge fallback.
-    private static unsafe void PreferLeftCascade(nint menu)
-    {
-        const uint MIIM_FTYPE = 0x100, MFT_RIGHTORDER = 0x2000;
-        var item = new MenuIcons.Item { Size = (uint)sizeof(MenuIcons.Item), Mask = MIIM_FTYPE, Type = MFT_RIGHTORDER };
-        int count = GetMenuItemCount(menu);
-        for (int i = 0; i < count; i++)
-        {
-            var child = GetSubMenu(menu, i);
-            if (child == 0) continue;
-            SetMenuItemInfoW(menu, (uint)i, 1, &item);
-            PreferLeftCascade(child);
         }
     }
 

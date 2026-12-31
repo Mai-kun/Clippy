@@ -113,6 +113,8 @@ public sealed partial class TrayIcon
             internal nint Bitmap;
         }
 
+        [LibraryImport("user32.dll")] private static partial int GetMenuItemCount(nint menu);
+        [LibraryImport("user32.dll")] private static partial int SetMenuItemInfoW(nint menu, uint index, int byPosition, Item* item);
         [LibraryImport("gdi32.dll")] private static partial nint CreateDIBSection(nint dc, int* info, uint usage, out nint bits, nint section, uint offset);
         [LibraryImport("gdi32.dll")] private static partial int DeleteObject(nint bitmap);
     }
