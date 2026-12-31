@@ -259,5 +259,9 @@ jobs:
             - Windows keeps native rendering when forced dark menus are unsupported, including on the tested Windows 11 build 26300. Linux panels control how icons appear.
 
             This release improves compatibility with recent FFmpeg versions and preserves existing recording settings, Only RAM as the default and Hybrid storage support.
+
+            **Linux audio timing**
+
+            Audio timing can vary with PulseAudio buffering. In virtual PulseAudio tests, Mixed mode sometimes lagged video, including on v1.20.0. One synthetic microphone run in Separate Tracks showed a 2.26-second timestamp gap. It did not recur with a remapped source. The cause remains unconfirmed, and physical Linux audio synchronization was not verified.
           draft: false
           generate_release_notes: false
