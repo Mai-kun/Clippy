@@ -492,6 +492,13 @@ internal static class TraySelfTest
                 {
                     // A popup stores its child count in the high byte, overlapping MF_SEPARATOR.
                     var sub = GetSubMenu(from, i);
+                    var item = new TrayIcon.MenuIcons.Item
+                    {
+                        Size = (uint)Marshal.SizeOf<TrayIcon.MenuIcons.Item>(), Mask = 0x100 // MIIM_FTYPE
+                    };
+                    if (!GetMenuItemInfoW(from, (uint)i, true, ref item) ||
+                        ((item.Type & 0x2000) != 0) != (sub != 0))
+                        throw new InvalidOperationException($"Unexpected cascade direction in {parent} at row {i}, type {item.Type:X}.");
                     var state = GetMenuState(from, (uint)i, MF_BYPOSITION);
                     if (sub == 0 && (state & MF_SEPARATOR) != 0)
                     {
@@ -537,6 +544,8 @@ internal static class TraySelfTest
 
         [DllImport("user32.dll")] private static extern int GetMenuItemCount(nint menu);
         [DllImport("user32.dll")] private static extern uint GetMenuItemID(nint menu, int position);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern bool GetMenuItemInfoW(nint menu, uint index, bool byPosition, ref TrayIcon.MenuIcons.Item item);
         [DllImport("user32.dll")] private static extern nint GetSubMenu(nint menu, int position);
         [DllImport("user32.dll")] private static extern uint GetMenuState(nint menu, uint item, uint flags);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
