@@ -244,24 +244,11 @@ jobs:
           fail_on_unmatched_files: true
           overwrite_files: false
           # ${{ github.ref_name }} is the tag, so v1.2.3 names the release v1.2.3.
-          name: Clippy ${{ github.ref_name }} — Audio & Native Tray Enhancements
+          name: Clippy ${{ github.ref_name }} — Tray Responsiveness Update
           body: |
-            **Audio Settings → Audio Mode** now offers two choices.
-
-            - **Mixed** remains the default. System sound and an enabled microphone share one AAC track.
-            - **Separate Tracks** saves system sound and an enabled microphone as independent AAC tracks in one MP4. Many players play only one selected track at a time. Use the player's audio track selector to switch between them.
-
-            Save any replay you want to keep before choosing **Restart** to apply an audio mode change. In Separate Tracks, turning microphone recording on or off starts fresh replay history.
-
-            **Native tray menus**
-
-            - Optional menu icons help identify common actions. To hide them, set `"TrayMenuIcons": false` in config.json and restart. This preference is available only in the configuration file.
-            - Windows keeps native rendering when forced dark menus are unsupported, including on the tested Windows 11 build 26300. Linux panels control how icons appear.
-
-            This release improves compatibility with recent FFmpeg versions and preserves existing recording settings, Only RAM as the default and Hybrid storage support.
-
-            **Linux audio timing**
-
-            Audio timing can vary with PulseAudio buffering. In virtual PulseAudio tests, Mixed mode sometimes lagged video, including on v1.20.0. One synthetic microphone run in Separate Tracks showed a 2.26-second timestamp gap. It did not recur with a remapped source. The cause remains unconfirmed, and physical Linux audio synchronization was not verified.
+            - Reduced Windows tray menu construction and opening latency.
+            - Deferred audio device enumeration until **Audio Settings** is opened.
+            - Added an optional native menu animation preference. Clippy requests no animation for the main Windows tray popup by default. To restore system behavior, set `"TrayMenuAnimations": true` in config.json and restart Clippy.
+            - Preserved native menu appearance and navigation.
           draft: false
           generate_release_notes: false
