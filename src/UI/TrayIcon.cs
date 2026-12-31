@@ -61,6 +61,7 @@ public sealed partial class TrayIcon : IDisposable
     private const uint MF_CHECKED = 0x00000008;
     private const uint MF_GRAYED = 0x00000001;
     private const uint TPM_RIGHTBUTTON = 0x0002;
+    private const uint TPM_NOANIMATION = 0x4000;
     private const uint TPM_RETURNCMD = 0x0100;
 
     private const uint IDC_OPEN_FOLDER = 1001;
@@ -689,6 +690,8 @@ public sealed partial class TrayIcon : IDisposable
         return DefWindowProc(hWnd, message, wParam, lParam);
     }
 
+    internal uint PopupFlags => TPM_RIGHTBUTTON | TPM_RETURNCMD | (config.TrayMenuAnimations ? 0u : TPM_NOANIMATION);
+
     private void ShowContextMenu()
     {
         using var icons = CreateMenuIcons();
@@ -707,7 +710,7 @@ public sealed partial class TrayIcon : IDisposable
             SetForegroundWindow(window);
             uint id;
             using (WindowsMenuTheme.Apply(config.TrayTheme))
-                id = (uint)TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, point.x, point.y, window, 0);
+                id = (uint)TrackPopupMenuEx(menu, PopupFlags, point.x, point.y, window, 0);
             PostMessage(window, WM_NULL, 0, 0);
 
             OnMenuClicked(id);

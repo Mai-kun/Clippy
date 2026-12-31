@@ -64,6 +64,12 @@ internal static class WindowsMenuLifetime
             finally { DestroyMenu(menu); }
         }
 
+        if (tray.PopupFlags != 0x4102)
+            throw new InvalidOperationException("The root popup should request no animation by default.");
+        config.TrayMenuAnimations = true;
+        if (tray.PopupFlags != 0x0102)
+            throw new InvalidOperationException("Native popup animation opt-in changed command tracking.");
+
         config.TrayMenuIcons = false;
         if (tray.CreateMenuIcons(96, () => throw new InvalidOperationException("Disabled icons checked accessibility.")) != null)
             throw new InvalidOperationException("Icon opt-out ignored.");

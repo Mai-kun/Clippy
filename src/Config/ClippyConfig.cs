@@ -78,6 +78,9 @@ public sealed class ClippyConfig
     public bool TrayMenuIcons { get; set; } = true;
 
 #if WINDOWS
+    /// <summary>Allow native popup animations instead of requesting TPM_NOANIMATION.</summary>
+    public bool TrayMenuAnimations { get; set; }
+
     /// <summary>Empty follows the primary display. Every other value requires an exact device interface path.</summary>
     public string WindowsMonitor { get; set; } = "";
 
